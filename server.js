@@ -1056,11 +1056,28 @@ const corsOptions = {
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "Cache-Control", "X-Permanent-Delete", "x-company-code", "companyCode", "X-Company-Code", "X-Page-Path", "X-Client-App", "X-CIIS-Auth-Mode"],
-  exposedHeaders: ["Content-Disposition"]
+  allowedHeaders: ["Content-Type", "Authorization", "Cache-Control", "X-Permanent-Delete", "x-company-code", "companyCode", "X-Company-Code", "X-Page-Path", "X-Client-App", "X-CIIS-Auth-Mode", "x-ciis-api-key", "Mcp-Session-Id", "MCP-Protocol-Version"],
+  exposedHeaders: ["Content-Disposition", "WWW-Authenticate", "Mcp-Session-Id"]
 };
 
-app.use(cors(corsOptions));
+const mcpOAuthPublicCors = cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-ciis-api-key', 'Mcp-Session-Id', 'MCP-Protocol-Version'],
+  exposedHeaders: ['WWW-Authenticate', 'Mcp-Session-Id'],
+});
+
+const strictCorsMiddleware = cors(corsOptions);
+app.use((req, res, next) => {
+  const url = String(req.originalUrl || '');
+  const isPortalManagedMcpRoute =
+    url.startsWith('/api/mcp/keys') ||
+    url.startsWith('/api/mcp/oauth/sessions');
+  if (!isPortalManagedMcpRoute && (url.startsWith('/.well-known/') || url.startsWith('/api/mcp'))) {
+    return mcpOAuthPublicCors(req, res, next);
+  }
+  return strictCorsMiddleware(req, res, next);
+});
 
 const compression = require("compression");
 app.use(compression({
@@ -1307,7 +1324,30 @@ app.use("/api/client-tasks", require("./HR-CDS/routes/clientTask.js"));
 
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/export-reports', require('./HR-CDS/routes/exportReportRoute.js'));
-// Model Context Protocol (MCP) Server for ChatGPT / Claude / External AI
+// Model Context Protocol (MCP) Server & OAuth 2.1 Discovery for ChatGPT / Claude / External AI
+const {
+  oauthRouter: mcpOAuthRouter,
+  getProtectedResourceMetadata: mcpProtectedResourceMetadata,
+  getAuthorizationServerMetadata: mcpAuthServerMetadata,
+} = require('./mcp/oauthRouter.js');
+const mcpOAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 80,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.method === 'GET' || req.method === 'OPTIONS',
+  message: { error: 'too_many_requests', error_description: 'Too many OAuth attempts. Please wait and try again.' },
+});
+
+app.get('/.well-known/oauth-protected-resource', mcpOAuthPublicCors, mcpProtectedResourceMetadata);
+app.get('/.well-known/oauth-protected-resource/api/mcp', mcpOAuthPublicCors, mcpProtectedResourceMetadata);
+app.get('/.well-known/oauth-authorization-server', mcpOAuthPublicCors, mcpAuthServerMetadata);
+app.get('/.well-known/oauth-authorization-server/api/mcp', mcpOAuthPublicCors, mcpAuthServerMetadata);
+app.get('/.well-known/openid-configuration', mcpOAuthPublicCors, mcpAuthServerMetadata);
+app.get('/api/mcp/.well-known/oauth-protected-resource', mcpOAuthPublicCors, mcpProtectedResourceMetadata);
+app.get('/api/mcp/.well-known/oauth-authorization-server', mcpOAuthPublicCors, mcpAuthServerMetadata);
+app.use('/api/mcp/oauth', mcpOAuthLimiter, mcpOAuthRouter);
+
 app.use('/api/mcp', require('./mcp/sseHandler.js'));
 app.use('/api/mcp', require('./routes/apiKeyRoutes.js'));
 app.use('/api/mcp', require('./mcp/chatgptActionRouter.js'));
