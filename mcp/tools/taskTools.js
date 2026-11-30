@@ -382,14 +382,27 @@ function normalizeStatusForModel(status, isProjectTask) {
   return s;
 }
 
-async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, companyCode, allowLatestFallback = false }) {
+async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, companyCode, allowLatestFallback = false, selfUserId = null }) {
+  const selfTaskFilter = selfUserId
+    ? { $or: [{ assignedUsers: selfUserId }, { createdBy: selfUserId }] }
+    : {};
+  const isOwnedProjectTask = (pt) => {
+    if (!selfUserId) return true;
+    const uid = String(selfUserId);
+    return (
+      String(pt.assignedTo?._id || pt.assignedTo || '') === uid ||
+      String(pt.createdBy?._id || pt.createdBy || '') === uid ||
+      (pt.assignedUsers || []).some(u => String(u?._id || u) === uid)
+    );
+  };
+
   if (taskId) {
     const cleanId = String(taskId).trim();
     if (!cleanId.match(/^[0-9a-fA-F]{24}$/)) {
       throw new Error(`Invalid taskId '${cleanId}'.`);
     }
 
-    const task = await Task.findOne({ _id: cleanId, companyCode });
+    const task = await Task.findOne({ _id: cleanId, companyCode, ...selfTaskFilter });
     if (task) {
       return { kind: 'task', task };
     }
@@ -397,17 +410,17 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     const project = await Project.findOne({ companyCode, 'tasks._id': cleanId });
     if (project) {
       const subTask = project.tasks.id(cleanId) || project.tasks.find(t => String(t._id) === cleanId);
-      if (subTask) {
+      if (subTask && isOwnedProjectTask(subTask)) {
         return { kind: 'projectTask', project, subTask };
       }
     }
 
     // Never fall back to an unrelated task when an explicit taskId was provided.
-    throw new Error(`Task '${cleanId}' not found in company ${companyCode}.`);
+    throw new Error(`Task '${cleanId}' not found in your accessible workspace.`);
   }
 
   let assigneeUser = null;
-  if (assigneeNameOrEmail) {
+  if (assigneeNameOrEmail && !selfUserId) {
     const cleanAssignee = String(assigneeNameOrEmail).trim();
     assigneeUser = await User.findOne({
       companyCode,
@@ -423,7 +436,7 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
 
   if (taskTitle) {
     const titleRegex = new RegExp(escapeRegex(String(taskTitle).trim()), 'i');
-    const taskQuery = { companyCode, title: titleRegex };
+    const taskQuery = { companyCode, title: titleRegex, ...selfTaskFilter };
     if (assigneeUser) {
       taskQuery.assignedUsers = assigneeUser._id;
     }
@@ -438,6 +451,7 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     for (const proj of projects) {
       for (const pt of (proj.tasks || [])) {
         if (!titleRegex.test(pt.title || '')) continue;
+        if (!isOwnedProjectTask(pt)) continue;
         if (assigneeUser) {
           const uid = String(assigneeUser._id);
           const isAssigned = String(pt.assignedTo) === uid || (pt.assignedUsers || []).some(u => String(u._id || u) === uid);
@@ -453,18 +467,18 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     }
 
     throw new Error(
-      `Task matching '${taskTitle}'${assigneeNameOrEmail ? ` assigned to '${assigneeNameOrEmail}'` : ''} not found in company ${companyCode}.`
+      `Task matching '${taskTitle}'${assigneeNameOrEmail ? ` assigned to '${assigneeNameOrEmail}'` : ''} not found in your accessible tasks.`
     );
   }
 
   if (allowLatestFallback) {
-    const latestTask = await Task.findOne({ companyCode }).sort({ createdAt: -1 });
+    const latestTask = await Task.findOne({ companyCode, ...selfTaskFilter }).sort({ createdAt: -1 });
     if (latestTask) {
       return { kind: 'task', task: latestTask };
     }
   }
 
-  throw new Error(`No task found to update in company ${companyCode}.`);
+  throw new Error(`No accessible task found to update.`);
 }
 
 /**
@@ -515,13 +529,16 @@ const taskTools = [
 
       let assigneeLabel = 'Khud ke liye (self)';
       if (taskType === 'assigned') {
+        if (!ctx.permissions.canAssignTeamTasks) {
+          throw new Error('Permission Denied: Your role can only preview and create personal tasks for yourself.');
+        }
         assigneeLabel = assigneeNameOrEmail || 'Unassigned';
         if (assigneeNameOrEmail) {
           const user = await User.findOne({
             companyCode: ctx.companyCode,
             $or: [
-              { email: { $regex: new RegExp(`^${assigneeNameOrEmail.trim()}$`, 'i') } },
-              { name: { $regex: new RegExp(assigneeNameOrEmail.trim(), 'i') } }
+              { email: { $regex: new RegExp(`^${escapeRegex(assigneeNameOrEmail.trim())}$`, 'i') } },
+              { name: { $regex: new RegExp(escapeRegex(assigneeNameOrEmail.trim()), 'i') } }
             ]
           }).select('name email');
           if (user) {
@@ -656,7 +673,7 @@ const taskTools = [
 
   {
     name: 'assign_task',
-    description: 'Assigns a task to another team member or employee in the CIIS database. [VOICE MODE READY: Fully supported in Claude Voice Mode and live voice calls. Always call this tool when the user speaks an assignment request. If user mentions attachments or screenshots in voice mode, set hasAttachment: true or pass attachmentPaths: ["latest_screenshot"] — the server automatically retrieves the latest screenshot/clipboard image from their desktop without requiring manual file upload.] IMPORTANT: First call this tool with confirmed: false (or omitted) to display the CIIS Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after the user explicitly confirms.',
+    description: 'Assigns a task to another team member or employee in the CIIS database. Call list_team_members first if you need to see or verify active team member names/emails. [VOICE MODE READY: Fully supported in Claude Voice Mode and live voice calls. Always call this tool when the user speaks an assignment request. If user mentions attachments or screenshots in voice mode, set hasAttachment: true or pass attachmentPaths: ["latest_screenshot"] — the server automatically retrieves the latest screenshot/clipboard image from their desktop without requiring manual file upload.] IMPORTANT: First call this tool with confirmed: false (or omitted) to display the CIIS Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after the user explicitly confirms.',
     parameters: {
       type: 'object',
       properties: {
@@ -763,8 +780,67 @@ const taskTools = [
   },
 
   {
+    name: 'list_team_members',
+    description: 'Lists active team members / employees in your own CIIS company workspace (name, email, department, role) for selecting project members or task assignees. GATED: Strictly requires Admin / Owner / HR / Manager permissions and never exposes other companies or sensitive payroll/credential data.',
+    parameters: {
+      type: 'object',
+      properties: {
+        search: { type: 'string', description: 'Optional partial name, email, or department filter' },
+        department: { type: 'string', description: 'Optional department name filter' },
+        limit: { type: 'number', default: 50, description: 'Max members to return (max 100)' }
+      }
+    },
+    permissionCheck: (ctx) => ctx.permissions.canAssignTeamTasks,
+    handler: async (args, ctx) => {
+      if (!ctx.permissions.canAssignTeamTasks) {
+        throw new Error('Permission Denied: Your role does not have permission to view the company team directory.');
+      }
+
+      const { search = '', department = '', limit = 50 } = args || {};
+      const query = {
+        companyCode: ctx.companyCode,
+        isActive: { $ne: false },
+        companyRole: { $not: /^client$/i }
+      };
+
+      if (department && String(department).trim()) {
+        query.department = { $regex: new RegExp(escapeRegex(String(department).trim()), 'i') };
+      }
+
+      if (search && String(search).trim()) {
+        const sRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
+        query.$or = [
+          { name: sRegex },
+          { email: sRegex },
+          { department: sRegex }
+        ];
+      }
+
+      const maxLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+      const users = await User.find(query)
+        .select('_id name email department companyRole jobRole')
+        .sort({ name: 1 })
+        .limit(maxLimit)
+        .lean();
+
+      return {
+        companyCode: ctx.companyCode,
+        total: users.length,
+        members: users.map(u => ({
+          id: u._id,
+          name: u.name,
+          email: u.email,
+          department: u.department || 'General',
+          role: u.companyRole || 'employee',
+          jobRole: u.jobRole || ''
+        }))
+      };
+    }
+  },
+
+  {
     name: 'create_project',
-    description: 'Creates a brand new Project in the CIIS database with description, dates, priority, status, and team members. [VOICE MODE READY: Fully supported in Claude Voice Mode and text chat.] IMPORTANT: First call with confirmed: false (or omitted) to display the CIIS Project Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after user explicitly confirms.',
+    description: 'Creates a brand new Project in the CIIS database with description, dates, priority, status, and team members. Call list_team_members first whenever the user wants to pick or confirm team members from the directory. [VOICE MODE READY: Fully supported in Claude Voice Mode and text chat.] IMPORTANT: First call with confirmed: false (or omitted) to display the CIIS Project Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after user explicitly confirms.',
     parameters: {
       type: 'object',
       properties: {
@@ -1029,7 +1105,8 @@ const taskTools = [
       const query = { companyCode: ctx.companyCode };
 
       let assigneeIds = null;
-      if (assignee) {
+      const canQueryOthers = Boolean(ctx.permissions.isAdmin || ctx.permissions.isManager);
+      if (assignee && canQueryOthers) {
         const cleanAssignee = String(assignee).trim();
         const matchedUsers = await User.find({
           companyCode: ctx.companyCode,
@@ -1044,7 +1121,7 @@ const taskTools = [
         }
       }
 
-      if (!ctx.permissions.isAdmin && !ctx.permissions.isManager) {
+      if (!canQueryOthers) {
         query.assignedUsers = ctx.user._id;
       } else if (assigneeIds) {
         query.assignedUsers = { $in: assigneeIds };
@@ -1189,7 +1266,8 @@ const taskTools = [
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: false
+        allowLatestFallback: false,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       if (found.kind === 'projectTask') {
@@ -1294,7 +1372,8 @@ const taskTools = [
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: !taskId && !taskTitle
+        allowLatestFallback: !taskId && !taskTitle,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       if (found.kind === 'projectTask') {
@@ -1435,7 +1514,8 @@ const taskTools = [
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: !taskId && !taskTitle
+        allowLatestFallback: !taskId && !taskTitle,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       const attached = processAttachments([filePath || 'latest_screenshot'], ctx.user._id);

@@ -216,6 +216,57 @@ test('CIIS MCP Server Architecture, Security & Tool Gating Tests', async (t) => 
     assert.ok(res.downloadUrl.includes('format=pdf'));
   });
 
+  // 9. Team Directory Tool & Strict Company/Role Isolation
+  await t.test('Execution & Security: list_team_members works for Admin (own company only) and blocks regular employee', async () => {
+    const adminRes = await executeTool('list_team_members', { limit: 20 }, adminAuth);
+    assert.strictEqual(adminRes.companyCode, adminAuth.companyCode);
+    assert.ok(Array.isArray(adminRes.members) && adminRes.members.length > 0);
+    adminRes.members.forEach(m => {
+      assert.ok(m.name);
+      assert.strictEqual(m.password, undefined);
+    });
+
+    await assert.rejects(
+      () => executeTool('list_team_members', {}, empAuth),
+      /Permission Denied/i
+    );
+  });
+
+  // 10. Strict Employee Isolation on Reports & JobRole Escalation Prevention
+  await t.test('Security Guard: Employee cannot export company project/client reports or escalate via jobRole', async () => {
+    await assert.rejects(
+      () => executeTool('export_portal_report', { reportType: 'projects_master' }, empAuth),
+      /Permission Denied/i
+    );
+    await assert.rejects(
+      () => executeTool('export_portal_report', { reportType: 'client_tasks' }, empAuth),
+      /Permission Denied/i
+    );
+
+    const { buildMcpAuthContext } = require('../mcp/auth');
+    const empWithManagerTitle = buildMcpAuthContext({
+      user: {
+        _id: 'emp-title-1',
+        name: 'Sales Rep',
+        companyRole: 'employee',
+        jobRole: 'Sales Manager',
+        companyCode: 'TECH334753'
+      },
+      companyCode: 'TECH334753'
+    });
+    assert.strictEqual(empWithManagerTitle.permissions.isManager, false);
+    assert.strictEqual(empWithManagerTitle.permissions.canAssignTeamTasks, false);
+    assert.strictEqual(empWithManagerTitle.permissions.isAdmin, false);
+
+    assert.throws(
+      () => buildMcpAuthContext({
+        user: { _id: 'client-1', companyRole: 'client', companyCode: 'TECH334753' },
+        companyCode: 'TECH334753'
+      }),
+      /Client accounts cannot access internal/i
+    );
+  });
+
   // Cleanup test API keys
   await ApiKey.deleteMany({ _id: { $in: [adminKeyDoc._id, empKeyDoc._id] } });
   await mongoose.disconnect();

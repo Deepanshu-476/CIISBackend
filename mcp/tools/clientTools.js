@@ -198,6 +198,9 @@ const clientTools = [
     },
     permissionCheck: (ctx) => ctx.permissions.canManageClientServices,
     handler: async (args, ctx) => {
+      if (!ctx.permissions.canManageClientServices) {
+        throw new Error('Permission denied: Your role does not have permission to create client service tasks.');
+      }
       const { clientNameOrId, serviceName, title, description = '', dueDate, priority = 'Medium', assigneeNameOrEmail, confirmed = false } = args;
 
       const client = await Client.findOne({
@@ -386,6 +389,9 @@ const clientTools = [
     },
     permissionCheck: (ctx) => ctx.permissions.canManageClients,
     handler: async (args, ctx) => {
+      if (!ctx.permissions.canManageClients) {
+        throw new Error('Permission denied: Your role does not have permission to view client plans.');
+      }
       const { activeOnly = true } = args;
       const query = { companyCode: ctx.companyCode };
       if (activeOnly) query.isActive = true;
@@ -418,6 +424,9 @@ const clientTools = [
     },
     permissionCheck: (ctx) => ctx.permissions.canManageClientServices,
     handler: async (args, ctx) => {
+      if (!ctx.permissions.canManageClientServices) {
+        throw new Error('Permission denied: Your role does not have permission to view client tasks.');
+      }
       const { clientNameOrId, status = 'all' } = args;
       const client = await Client.findOne({
         companyCode: ctx.companyCode,
@@ -467,6 +476,9 @@ const clientTools = [
     },
     permissionCheck: (ctx) => ctx.permissions.canManageClients,
     handler: async (args, ctx) => {
+      if (!ctx.permissions.canManageClients) {
+        throw new Error('Permission denied: Your role does not have permission to view clients.');
+      }
       const clients = await Client.find({ companyCode: ctx.companyCode })
         .select('client email phone activePlan status createdAt')
         .sort({ createdAt: -1 })

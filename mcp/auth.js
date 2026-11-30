@@ -3,7 +3,20 @@ const Company = require('../models/Company');
 const McpOAuthToken = require('../models/McpOAuthToken');
 
 function buildMcpAuthContext({ user, companyCode, companyId, keyName, allowedPages = null, authMethod = 'api_key' }) {
-  const role = String(user.companyRole || user.role || user.jobRole || user.userType || '').toLowerCase();
+  const role = String(user.companyRole || user.role || user.userType || 'employee').toLowerCase().trim();
+  if (role === 'client') {
+    const err = new Error('Client accounts cannot access internal employee MCP workspace tools.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const normalizedCompanyCode = String(companyCode || user.companyCode || '').toUpperCase().trim();
+  if (!normalizedCompanyCode) {
+    const err = new Error('Company workspace code is missing for this account.');
+    err.statusCode = 403;
+    throw err;
+  }
+
   const isSuperAdmin = user.isSuperAdmin === true;
   const isOwner = user.isOwner === true || role.includes('owner');
   const isAdmin = isSuperAdmin || isOwner || role.includes('admin') || role.includes('director');
@@ -35,7 +48,7 @@ function buildMcpAuthContext({ user, companyCode, companyId, keyName, allowedPag
   return {
     user,
     userId: String(user._id || user.id),
-    companyCode: String(companyCode || user.companyCode || '').toUpperCase(),
+    companyCode: normalizedCompanyCode,
     companyId: companyId || user.company,
     permissions,
     keyName,
