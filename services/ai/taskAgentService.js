@@ -852,7 +852,8 @@ function isCrmTaskUpdate(text) {
 
   const explicitTransition = TASK_STATUS_TRANSITION.test(clean) &&
     /\b(?:move|change|update|set|switch|kar\s*do|karo|badlo)\b/i.test(clean);
-  return explicitTransition || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
+  const namedStatusChange = /^(?:mark|set|make)\s+.+?\s+(?:(?:as|to)\s+)?(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)[\s.!?]*$/i.test(clean);
+  return explicitTransition || namedStatusChange || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
 }
 
 function getIstDayRange(now = new Date()) {
@@ -2944,6 +2945,8 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       if (sc > bestScore) {
         bestScore = sc;
         best = item;
+      } else if (sc === bestScore) {
+        best = null;
       }
     }
     return bestScore >= 60 ? best : null;
@@ -3042,13 +3045,13 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   }
 
   // Live DB search for general TaskModel (prefer user's own / assigned tasks, with token fallback):
-  if (!updatedDoc && isDbReady && TaskModel && typeof TaskModel.findOne === 'function') {
+  if (!updatedDoc && isDbReady && userId && companyCodeFilter && typeof TaskModel?.find === 'function') {
     try {
       const baseQuery = {
         isActive: { $ne: false },
-        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
+        companyCode: companyCodeFilter
       };
-      const userScopeQuery = userId ? {
+      const userScopeQuery = {
         ...baseQuery,
         $or: [
           { createdBy: userId },
@@ -3057,16 +3060,18 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
           { 'assignedUsers.user': userId },
           { user: userId }
         ]
-      } : baseQuery;
+      };
 
       const titleRegex = new RegExp(escapeRegex(taskCandidate), 'i');
-      let tTask = await TaskModel.findOne({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 });
-      if (!tTask && typeof TaskModel.find === 'function') {
-        const recentOwn = await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
-        tTask = pickBestScoredMatch(recentOwn, t => t.title || t.name);
-      }
-      if (!tTask && userId) {
-        tTask = await TaskModel.findOne({ ...baseQuery, title: titleRegex }).sort({ createdAt: -1 });
+      const namedOwn = await TaskModel.find({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 }).limit(80);
+      const ownCandidates = namedOwn.length
+        ? namedOwn
+        : await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
+      let tTask = pickBestScoredMatch(ownCandidates, t => t.title || t.name);
+      if (!tTask && context.scope?.isOwner && !ownCandidates.some(t => scoreTitleMatch(t.title || t.name, taskCandidate))) {
+        const exactTitle = new RegExp(`^${escapeRegex(taskCandidate)}$`, 'i');
+        const companyMatches = await TaskModel.find({ ...baseQuery, title: exactTitle }).limit(2);
+        tTask = pickBestScoredMatch(companyMatches, t => t.title || t.name);
       }
       if (tTask) {
         applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
@@ -6372,7 +6377,7 @@ const lastAskedField = currentDraft.asked.length > 0
   // NATURAL LANGUAGE REPORT EXPORT HANDLER (Attendance, Tasks, Projects, Clients)
   // Evaluated before chit-chat, CRM queries, or Groq deflection
   // --------------------------------------------------------------------------
-  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
+  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
     isCrmTaskUpdate(trimmedMessage);
   if (!actionHandled && trimmedMessage && !explicitTaskUpdate && isExportQuery(trimmedMessage) && !isDraftInProgress) {
     try {
@@ -6479,7 +6484,7 @@ const lastAskedField = currentDraft.asked.length > 0
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 3: Intelligent CRM Read Queries (tasks, projects, clients)
   // --------------------------------------------------------------------------
-  if (!actionHandled && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
+  if (!actionHandled && !explicitTaskUpdate && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
     const crmResult = await handleCrmQuery(trimmedMessage, req, deps, userLang, {
       accessibleProjects,
       accessibleClients,

@@ -108,6 +108,27 @@ describe('AI Task Agent Suite', () => {
     assert.match(listing.reply, /1\. \*\*Invoice Review\*\* — \*pending\*/);
   });
 
+  it('updates the exact personal task in a named command and stops on equally good matches', async () => {
+    const partial = { _id: new mongoose.Types.ObjectId(), title: 'Invoice Review Draft', taskFor: 'self', overallStatus: 'pending' };
+    const exact = { _id: new mongoose.Types.ObjectId(), title: 'Invoice Review', taskFor: 'self', overallStatus: 'pending' };
+    const deps = {
+      getScopeInfo: async () => mockScope,
+      accessibleClients: [{ _id: 'client-1', client: 'An unrelated client', company: 'Review Digital' }],
+      tasks: [partial, exact],
+    };
+    const result = await parseTaskRequest({ req: mockReq, message: 'Mark my task Invoice Review as completed', language: 'en' }, deps);
+    assert.equal(result.taskUpdated, true, result.reply);
+    assert.equal(exact.overallStatus, 'completed');
+    assert.equal(partial.overallStatus, 'pending');
+    assert.doesNotMatch(result.reply, /Client:/);
+
+    const duplicate = { ...partial, _id: new mongoose.Types.ObjectId() };
+    const ambiguous = await parseTaskRequest({ req: mockReq, message: 'Mark my task Invoice Review Draft as completed', language: 'en' }, { ...deps, tasks: [partial, duplicate] });
+    assert.ok(!ambiguous.taskUpdated);
+    assert.equal(partial.overallStatus, 'pending');
+    assert.equal(duplicate.overallStatus, 'pending');
+  });
+
   it('1. missing title -> needs_input asks title in Hinglish and Hindi speech', async () => {
     const result = await parseTaskRequest({
       req: mockReq,
