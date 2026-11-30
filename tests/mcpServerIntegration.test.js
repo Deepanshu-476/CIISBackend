@@ -267,6 +267,57 @@ test('CIIS MCP Server Architecture, Security & Tool Gating Tests', async (t) => 
     );
   });
 
+  // 11. Client Service Task Creation & Normalized Status Filtering
+  await t.test('Execution: create_client_service_task saves valid lowercase status and list_client_tasks queries it cleanly', async () => {
+    const Client = require('../HR-CDS/models/Client');
+    const ClientTask = require('../HR-CDS/models/ClientTask');
+
+    const tempClient = await Client.create({
+      client: '__MCP_Temp_Client__',
+      company: '__MCP_Temp_Co__',
+      city: 'Delhi',
+      companyCode: adminAuth.companyCode,
+      projectManager: [adminAuth.user?.name || 'Admin'],
+      services: ['Web Development'],
+      status: 'Active'
+    });
+
+    try {
+      const previewRes = await executeTool('create_client_service_task', {
+        clientNameOrId: tempClient._id.toString(),
+        serviceName: 'web development',
+        title: 'MCP Client Testing Task',
+        priority: 'Medium',
+        dueDate: '2026-12-03'
+      }, adminAuth);
+      assert.strictEqual(previewRes.requiresConfirmation, true);
+
+      const createRes = await executeTool('create_client_service_task', {
+        clientNameOrId: tempClient._id.toString(),
+        serviceName: 'web development',
+        title: 'MCP Client Testing Task',
+        priority: 'Medium',
+        dueDate: '2026-12-03',
+        confirmed: true
+      }, adminAuth);
+
+      assert.strictEqual(createRes.success, true);
+      assert.strictEqual(createRes.task.title, 'MCP Client Testing Task');
+      assert.strictEqual(createRes.task.service, 'Web Development');
+      assert.strictEqual(createRes.task.status, 'pending');
+
+      const listed = await executeTool('list_client_tasks', {
+        clientNameOrId: tempClient._id.toString(),
+        status: 'Pending'
+      }, adminAuth);
+      assert.strictEqual(listed.total, 1);
+      assert.strictEqual(listed.tasks[0].title, 'MCP Client Testing Task');
+    } finally {
+      await ClientTask.deleteMany({ clientId: tempClient._id });
+      await Client.deleteOne({ _id: tempClient._id });
+    }
+  });
+
   // Cleanup test API keys
   await ApiKey.deleteMany({ _id: { $in: [adminKeyDoc._id, empKeyDoc._id] } });
   await mongoose.disconnect();

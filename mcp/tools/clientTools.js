@@ -3,6 +3,34 @@ const ClientTask = require('../../HR-CDS/models/ClientTask');
 const ClientPlan = require('../../HR-CDS/models/ClientPlan');
 const User = require('../../models/User');
 
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeClientTaskStatus(statusValue) {
+  const raw = String(statusValue || 'pending').trim().toLowerCase();
+  if (raw === 'in progress' || raw === 'in-progress' || raw === 'in_progress') return 'in-progress';
+  if (raw === 'on hold' || raw === 'onhold' || raw === 'on-hold') return 'onhold';
+  if (raw === 'completed' || raw === 'done') return 'completed';
+  if (raw === 'overdue') return 'overdue';
+  if (raw === 'reopen' || raw === 're-open') return 'reopen';
+  return 'pending';
+}
+
+async function findClientByNameOrId(companyCode, clientNameOrId) {
+  const clean = String(clientNameOrId || '').trim();
+  const isObjId = /^[0-9a-fA-F]{24}$/.test(clean);
+  const regex = new RegExp(escapeRegex(clean), 'i');
+  return Client.findOne({
+    companyCode,
+    $or: [
+      ...(isObjId ? [{ _id: clean }] : []),
+      { client: { $regex: regex } },
+      { company: { $regex: regex } }
+    ]
+  });
+}
+
 function renderEntityPreviewCard(headerTitle, rows) {
   const lines = [
     '┌────────────────────────────────────────────────────────┐',
@@ -191,6 +219,7 @@ const clientTools = [
         description: { type: 'string', description: 'Task description' },
         dueDate: { type: 'string', description: 'Due date in YYYY-MM-DD format' },
         priority: { type: 'string', enum: ['Low', 'Medium', 'High'], default: 'Medium' },
+        status: { type: 'string', enum: ['pending', 'in-progress', 'completed', 'onhold', 'reopen'], default: 'pending', description: 'Task status (defaults to pending)' },
         assigneeNameOrEmail: { type: 'string', description: 'Optional assignee' },
         confirmed: { type: 'boolean', default: false, description: 'Set to true ONLY after user confirms the Preview Card.' }
       },
@@ -201,15 +230,9 @@ const clientTools = [
       if (!ctx.permissions.canManageClientServices) {
         throw new Error('Permission denied: Your role does not have permission to create client service tasks.');
       }
-      const { clientNameOrId, serviceName, title, description = '', dueDate, priority = 'Medium', assigneeNameOrEmail, confirmed = false } = args;
+      const { clientNameOrId, serviceName, title, description = '', dueDate, priority = 'Medium', status = 'pending', assigneeNameOrEmail, confirmed = false } = args;
 
-      const client = await Client.findOne({
-        companyCode: ctx.companyCode,
-        $or: [
-          { _id: clientNameOrId.match(/^[0-9a-fA-F]{24}$/) ? clientNameOrId : null },
-          { client: { $regex: new RegExp(clientNameOrId.trim(), 'i') } }
-        ].filter(Boolean)
-      });
+      const client = await findClientByNameOrId(ctx.companyCode, clientNameOrId);
 
       if (!client) {
         throw new Error(`Client matching '${clientNameOrId}' was not found in company ${ctx.companyCode}.`);
@@ -217,24 +240,50 @@ const clientTools = [
 
       let assignedUser = ctx.user;
       if (assigneeNameOrEmail) {
+        const cleanAssignee = String(assigneeNameOrEmail).trim();
         const found = await User.findOne({
           companyCode: ctx.companyCode,
           $or: [
-            { email: { $regex: new RegExp(`^${assigneeNameOrEmail.trim()}$`, 'i') } },
-            { name: { $regex: new RegExp(assigneeNameOrEmail.trim(), 'i') } }
+            { email: { $regex: new RegExp(`^${escapeRegex(cleanAssignee)}$`, 'i') } },
+            { name: { $regex: new RegExp(escapeRegex(cleanAssignee), 'i') } }
           ]
         });
         if (found) assignedUser = found;
       }
 
+      const normalizedStatus = normalizeClientTaskStatus(status);
+      const normalizedPriority = priority.charAt(0).toUpperCase() + priority.slice(1).toLowerCase();
+
+      // Resolve matching active subscription & canonical service name when present
+      const activeSub = Array.isArray(client.subscription)
+        ? client.subscription.find(s => String(s.status || '').toLowerCase() === 'active') || client.subscription[client.subscription.length - 1]
+        : null;
+      const servicePool = [
+        ...(Array.isArray(client.services) ? client.services : []),
+        ...(Array.isArray(activeSub?.servicesSnapshot) ? activeSub.servicesSnapshot.map(s => s?.service).filter(Boolean) : []),
+      ];
+      const matchedService = servicePool.find(
+        s => String(s).trim().toLowerCase() === String(serviceName).trim().toLowerCase()
+      ) || String(serviceName).trim();
+
+      let parsedDueDate = null;
+      if (dueDate) {
+        const candidate = new Date(dueDate);
+        if (!Number.isNaN(candidate.getTime())) {
+          parsedDueDate = candidate;
+        }
+      }
+      const effectiveDueDate = parsedDueDate || (activeSub?.endDate ? new Date(activeSub.endDate) : new Date(Date.now() + 86400000 * 3));
+
       if (confirmed !== true) {
         const previewCard = renderEntityPreviewCard('CIIS CLIENT TASK PREVIEW CARD', [
           ['Title', title],
           ['Client', client.client],
-          ['Service', serviceName],
+          ['Service', matchedService],
           ['Assignee', `${assignedUser.name} (${assignedUser.email || ''})`],
-          ['Priority', priority],
-          ['Due Date', dueDate || '3 days from now'],
+          ['Priority', normalizedPriority],
+          ['Status', normalizedStatus],
+          ['Due Date', effectiveDueDate.toISOString().slice(0, 10)],
           ['Description', description || '—']
         ]);
 
@@ -249,29 +298,43 @@ const clientTools = [
 
       const clientTask = await ClientTask.create({
         clientId: client._id,
-        service: serviceName.trim(),
+        subscriptionId: activeSub?._id || null,
+        subscriptionNo: activeSub?.subscriptionNo || null,
+        planId: activeSub?.planId || client.activeClientPlan || null,
+        planName: activeSub?.planName || '',
+        service: matchedService,
         name: title.trim(),
-        title: title.trim(),
-        description: description.trim(),
-        priority: priority.charAt(0).toUpperCase() + priority.slice(1).toLowerCase(),
-        status: 'Pending',
+        description: String(description || title).trim(),
+        priority: normalizedPriority,
+        status: normalizedStatus,
+        completed: normalizedStatus === 'completed',
+        completedAt: normalizedStatus === 'completed' ? new Date() : null,
         assigneeId: assignedUser._id,
-        assignee: assignedUser.name,
-        createdBy: ctx.user._id,
-        dueDate: dueDate ? new Date(dueDate) : new Date(Date.now() + 86400000 * 3)
+        assignee: assignedUser.name || assignedUser.email || 'Admin',
+        dueDate: effectiveDueDate,
+        dueDateSource: parsedDueDate ? 'manual' : (activeSub?.endDate ? 'subscription' : 'manual'),
+        activityLogs: [{
+          action: 'created',
+          description: `Task "${title.trim()}" created via MCP`,
+          user: ctx.user._id,
+          userName: ctx.user.name || ctx.user.email || 'Admin',
+          createdAt: new Date()
+        }]
       });
 
+      const savedTitle = clientTask.name || title.trim();
       return {
         success: true,
-        message: `Task '${clientTask.title}' created successfully under service '${serviceName}' for client '${client.client}'.`,
+        message: `Task '${savedTitle}' created successfully under service '${clientTask.service}' for client '${client.client}'.`,
         task: {
           id: clientTask._id,
           client: client.client,
           service: clientTask.service,
-          title: clientTask.title,
+          title: savedTitle,
           assignedTo: assignedUser.name,
           priority: clientTask.priority,
-          status: clientTask.status
+          status: clientTask.status,
+          dueDate: clientTask.dueDate
         }
       };
     }
@@ -418,7 +481,7 @@ const clientTools = [
       type: 'object',
       properties: {
         clientNameOrId: { type: 'string', description: 'Client name or ID' },
-        status: { type: 'string', enum: ['Pending', 'In Progress', 'Completed', 'all'], default: 'all' }
+        status: { type: 'string', enum: ['pending', 'in-progress', 'completed', 'overdue', 'onhold', 'reopen', 'Pending', 'In Progress', 'Completed', 'all'], default: 'all' }
       },
       required: ['clientNameOrId']
     },
@@ -428,20 +491,16 @@ const clientTools = [
         throw new Error('Permission denied: Your role does not have permission to view client tasks.');
       }
       const { clientNameOrId, status = 'all' } = args;
-      const client = await Client.findOne({
-        companyCode: ctx.companyCode,
-        $or: [
-          { _id: clientNameOrId.match(/^[0-9a-fA-F]{24}$/) ? clientNameOrId : null },
-          { client: { $regex: new RegExp(clientNameOrId.trim(), 'i') } }
-        ].filter(Boolean)
-      });
+      const client = await findClientByNameOrId(ctx.companyCode, clientNameOrId);
 
       if (!client) {
         throw new Error(`Client matching '${clientNameOrId}' not found.`);
       }
 
       const query = { clientId: client._id };
-      if (status !== 'all') query.status = status;
+      if (status && String(status).toLowerCase() !== 'all') {
+        query.status = normalizeClientTaskStatus(status);
+      }
 
       const tasks = await ClientTask.find(query)
         .populate('assigneeId', 'name email')
