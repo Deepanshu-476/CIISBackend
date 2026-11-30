@@ -1,5 +1,5 @@
-const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest } = require('../utils/companyTaskStatus');
-const { ensureTaskStatusAttendance } = require('../utils/taskAttendance');
+const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, hasCompanyTaskWriteGrant } = require('../utils/companyTaskStatus');
+const { ensureTaskStatusAttendance, hasTaskAttendance } = require('../utils/taskAttendance');
 const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress } = require('../utils/taskCheckpoints');
 const { Project, TASK_STATUS, PROJECT_STATUS, PRIORITY_LEVELS, NOTIFICATION_TYPES } = require("../models/Project");
 const multer = require("multer");
@@ -230,6 +230,15 @@ const isPendingTaskPastDue = (task = {}) => {
   if (normalizeTaskStatus(task.status) !== "pending" || !task.dueDate) return false;
   const dueDate = new Date(task.dueDate);
   return !Number.isNaN(dueDate.getTime()) && dueDate < new Date();
+};
+
+// Open = still needs work. Late = overdue, or pending past its due date (same rule as the stats).
+const OPEN_TASK_STATUSES = ["pending", "in-progress", "onhold", "overdue", "reopen"];
+const isOpenSummaryTask = (task = {}) => OPEN_TASK_STATUSES.includes(normalizeTaskStatus(task.status || "pending"));
+const isLateSummaryTask = (task = {}, now = new Date()) => {
+  const status = normalizeTaskStatus(task.status || "pending");
+  if (status === "overdue") return true;
+  return status === "pending" && Boolean(task.dueDate) && new Date(task.dueDate) < now;
 };
 
 const syncTaskStatusWithDueDate = (task) => {
@@ -857,7 +866,8 @@ exports.listProjects = async (req, res) => {
     if (summaryMode) {
       const [summaryProjects, total] = await Promise.all([
         Project.find(query)
-          .select('projectName description company companyCode branch status startDate endDate priority pdfFile createdBy createdAt updatedAt tasks._id tasks.status users')
+          .select('projectName description company companyCode branch status startDate endDate priority pdfFile createdBy createdAt updatedAt tasks._id tasks.status tasks.dueDate users')
+          .populate('users', 'name email')
           .sort({ createdAt: -1 })
           .skip(skip)
           .limit(limit)
@@ -865,8 +875,14 @@ exports.listProjects = async (req, res) => {
         Project.countDocuments(query)
       ]);
 
+      const summaryNow = new Date();
       const items = summaryProjects.map(project => ({
         ...project,
+        openTaskCount: (project.tasks || []).filter(isOpenSummaryTask).length,
+        overdueTaskCount: (project.tasks || []).filter(task => isLateSummaryTask(task, summaryNow)).length,
+        nextDueDate: ((project.tasks || [])
+          .filter(task => isOpenSummaryTask(task) && task.dueDate && new Date(task.dueDate) >= summaryNow)
+          .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate))[0] || {}).dueDate || null,
         pdfFile: normalizeProjectPdfFile(project),
         taskCount: Array.isArray(project.tasks) ? project.tasks.length : 0,
         completedTaskCount: Array.isArray(project.tasks)
@@ -1043,8 +1059,9 @@ exports.getProjectById = async (req, res) => {
     // Run project metadata query and task aggregation in parallel
     const [project, aggResults] = await Promise.all([
       Project.findById(id)
-        .select('projectName description company companyCode branch users status startDate endDate priority pdfFile createdBy createdAt updatedAt')
+        .select('projectName description company companyCode branch users managers status startDate endDate priority pdfFile createdBy createdAt updatedAt')
         .populate('users', PROJECT_USER_POPULATE_FIELDS)
+        .populate('managers', PROJECT_USER_POPULATE_FIELDS)
         .populate('createdBy', PROJECT_USER_POPULATE_FIELDS)
         .populate('branch', 'name branchCode')
         .lean(),
@@ -1212,6 +1229,7 @@ exports.getProjectById = async (req, res) => {
                   status: "$$st.status",
                   pdfFile: "$$st.pdfFile",
                   checkpoints: "$$st.checkpoints",
+                  extensionRequests: "$$st.extensionRequests",
                   reminderSettings: "$$st.reminderSettings",
                   remarks: "$$st.remarks",
                   createdBy: "$$st.createdBy",
@@ -1267,7 +1285,8 @@ exports.getProjectById = async (req, res) => {
         { path: 'assignedTo', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' },
         { path: 'assignedUsers', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' },
         { path: 'createdBy', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' },
-        { path: 'remarks.createdBy', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' }
+        { path: 'remarks.createdBy', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' },
+        { path: 'extensionRequests.requestedBy', select: PROJECT_TASK_USER_POPULATE_FIELDS, model: 'User' }
       ]);
     }
 
@@ -1288,6 +1307,8 @@ exports.getProjectById = async (req, res) => {
         completed: memberTasks.filter(t => normalizeTaskStatus(t.status) === 'completed').length,
         pending: memberTasks.filter(t => normalizeTaskStatus(t.status) === 'pending' && (!t.dueDate || new Date(t.dueDate) >= now)).length,
         inProgress: memberTasks.filter(t => ['in-progress', 'in progress'].includes(normalizeTaskStatus(t.status))).length,
+        open: memberTasks.filter(isOpenSummaryTask).length,
+        overdue: memberTasks.filter(t => isLateSummaryTask(t, now)).length,
       };
     });
 
@@ -1311,11 +1332,37 @@ exports.getProjectById = async (req, res) => {
       pdfFile: normalizeTaskPdfFile(t, project),
     }));
 
+    // What the viewer may do, so the screen can explain a locked action before it is tried.
+    const [canManageLateTasks, hasAttendanceToday] = await Promise.all([
+      hasCompanyTaskWriteGrant(req).catch(() => false),
+      hasTaskAttendance(req.user).catch(() => false),
+    ]);
+    const canManageProject = Boolean(
+      isCompanyAdmin || isCreator ||
+      (project.managers || []).some(m => idsEqual(m?._id || m, req.user.id))
+    );
+    const openTasks = tasksSummary.filter(isOpenSummaryTask).length;
+    const lateTasks = tasksSummary.filter(t => isLateSummaryTask(t, now)).length;
+    const nextDueTask = tasksSummary
+      .filter(t => isOpenSummaryTask(t) && t.dueDate && new Date(t.dueDate) >= now)
+      .sort((a, b) => new Date(a.dueDate) - new Date(b.dueDate))[0];
+
     res.status(200).json({
       success: true,
       ...project,
       pdfFile: normalizeProjectPdfFile(project),
       tasks: normalizedTasks,
+      viewer: {
+        id: req.user.id,
+        canManageLateTasks: Boolean(canManageLateTasks),
+        canManageProject: Boolean(canManageProject || canManageLateTasks),
+        hasAttendanceToday: Boolean(hasAttendanceToday),
+      },
+      summary: {
+        openTasks,
+        lateTasks,
+        nextDueDate: nextDueTask?.dueDate || null,
+      },
       stats: agg.stats || {
         totalTasks: 0,
         completedTasks: 0,
@@ -2993,3 +3040,203 @@ function mutationId(req, scope) {
   const digest = require('node:crypto').createHash('sha256').update(`${req.user.id}:${scope}:${String(key).slice(0, 200)}`).digest('hex');
   return new mongoose.Types.ObjectId(digest.slice(0, 24));
 }
+
+// ---------------------------------------------------------------------------
+// Late tasks: "Ask for more time" (assignee) and approve / reject (manager)
+// ---------------------------------------------------------------------------
+
+const isTaskLateNow = (task, now = new Date()) => isLateSummaryTask(task, now);
+
+const getProjectManagerIds = (project) => [
+  ...(project.managers || []).map(normalizeId),
+  normalizeId(project.createdBy),
+].filter(Boolean);
+
+exports.requestTaskExtension = async (req, res) => {
+  try {
+    const { projectId, taskId } = req.params;
+    const days = Math.round(Number(req.body?.days));
+    const reason = String(req.body?.reason || "").trim().slice(0, 500);
+
+    if (!Number.isFinite(days) || days < 1 || days > 60) {
+      return res.status(400).json({ success: false, message: "Ask for 1 to 60 extra days." });
+    }
+
+    const project = await Project.findById(projectId);
+    if (!project) return res.status(404).json({ success: false, message: "Project not found" });
+
+    const task = project.tasks.id(taskId);
+    if (!task) return res.status(404).json({ success: false, message: "Task not found" });
+
+    if (!isTaskAssignedToUser(task, req.user.id)) {
+      return res.status(403).json({ success: false, message: "Only the person doing this task can ask for more time." });
+    }
+
+    if (!isTaskLateNow(task)) {
+      return res.status(409).json({ success: false, message: "This task is not late, so there is nothing to extend." });
+    }
+
+    if ((task.extensionRequests || []).some(item => item.status === "pending")) {
+      return res.status(409).json({ success: false, message: "You already asked for more time. Wait for your manager." });
+    }
+
+    const requestedDueDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+    task.extensionRequests.push({ requestedBy: req.user.id, days, reason, requestedDueDate });
+    task.activityLogs.push({
+      type: "update",
+      description: `Asked for ${days} more day${days === 1 ? "" : "s"}`,
+      performedBy: req.user.id,
+      remark: reason || undefined,
+    });
+    project.markModified("tasks");
+    await project.save();
+
+    const managerIds = getProjectManagerIds(project).filter(id => id !== String(req.user.id));
+    if (managerIds.length) {
+      await notifyDirectUsers({
+        userIds: managerIds,
+        targetPath: `/ciisUser/project/${project._id}`,
+        type: 'task_extension_requested',
+        title: 'More time requested',
+        message: `${req.user.name || 'An employee'} asked for ${days} more day${days === 1 ? '' : 's'} on "${task.title}"`,
+        actor: req.user.id,
+        data: { projectId: project._id, taskId: task._id, projectName: project.projectName },
+        priority: 'medium',
+      });
+    }
+
+    const saved = project.tasks.id(taskId);
+    return res.status(201).json({
+      success: true,
+      message: "Your manager has been asked for more time.",
+      extensionRequests: saved.extensionRequests,
+    });
+  } catch (error) {
+    console.error("Error requesting task extension:", error);
+    return res.status(500).json({ success: false, message: "Could not send the request for more time." });
+  }
+};
+
+// Route is guarded by authorizeCompanyTaskWrite, the same permission that may change late tasks.
+exports.decideTaskExtension = async (req, res) => {
+  try {
+    const { projectId, taskId, requestId } = req.params;
+    const approve = req.body?.approve === true || req.body?.approve === "true";
+
+    const project = await Project.findById(projectId);
+    if (!project) return res.status(404).json({ success: false, message: "Project not found" });
+    if (!isCompanyTaskWrite(req, project)) {
+      return res.status(403).json({ success: false, message: "Task belongs to another company" });
+    }
+
+    const task = project.tasks.id(taskId);
+    if (!task) return res.status(404).json({ success: false, message: "Task not found" });
+
+    const request = (task.extensionRequests || []).find(item => idsEqual(item._id, requestId));
+    if (!request) return res.status(404).json({ success: false, message: "Request not found" });
+    if (request.status !== "pending") {
+      return res.status(409).json({ success: false, message: "This request was already answered." });
+    }
+
+    request.status = approve ? "approved" : "rejected";
+    request.decidedBy = req.user.id;
+    request.decidedAt = new Date();
+
+    if (approve) {
+      task.dueDate = request.requestedDueDate;
+      if (task.dueDateTime) task.dueDateTime = request.requestedDueDate;
+      syncTaskStatusWithDueDate(task);
+    }
+
+    task.activityLogs.push({
+      type: "update",
+      description: approve
+        ? `More time approved: new due date ${request.requestedDueDate.toISOString().slice(0, 10)}`
+        : "Request for more time was rejected",
+      performedBy: req.user.id,
+    });
+    task.updatedAt = new Date();
+    project.markModified("tasks");
+    await project.save();
+
+    await notifyDirectUsers({
+      userIds: [normalizeId(request.requestedBy)].filter(id => id && id !== String(req.user.id)),
+      targetPath: `/ciisUser/project/${project._id}`,
+      type: 'task_extension_decided',
+      title: approve ? 'More time approved' : 'More time not approved',
+      message: approve
+        ? `You have ${request.days} more day${request.days === 1 ? '' : 's'} for "${task.title}"`
+        : `Your request for more time on "${task.title}" was not approved`,
+      actor: req.user.id,
+      data: { projectId: project._id, taskId: task._id, projectName: project.projectName },
+      priority: 'medium',
+    });
+
+    return res.status(200).json({ success: true, message: approve ? "New due date saved." : "Request rejected." });
+  } catch (error) {
+    console.error("Error deciding task extension:", error);
+    return res.status(500).json({ success: false, message: "Could not answer the request." });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Project end date and closing ("Set new date" / "Close when done")
+// ---------------------------------------------------------------------------
+
+exports.updateProjectSchedule = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { endDate, close } = req.body || {};
+
+    const project = await Project.findById(id).select('projectName company companyCode users managers createdBy status startDate endDate tasks.status');
+    if (!project) return res.status(404).json({ success: false, message: "Project not found" });
+
+    const canManage = projectBelongsToUserCompany(project, req.user) && (
+      isProjectAdmin(req.user) ||
+      idsEqual(project.createdBy, req.user.id) ||
+      (project.managers || []).some(m => idsEqual(m, req.user.id)) ||
+      await hasCompanyTaskWriteGrant(req).catch(() => false)
+    );
+    if (!canManage) {
+      return res.status(403).json({ success: false, message: "Only the project manager can change the end date or close the project." });
+    }
+
+    const update = {};
+    if (endDate !== undefined) {
+      const nextEnd = new Date(endDate);
+      if (Number.isNaN(nextEnd.getTime())) {
+        return res.status(400).json({ success: false, message: "Choose a valid end date." });
+      }
+      if (project.startDate && nextEnd < new Date(project.startDate)) {
+        return res.status(400).json({ success: false, message: "End date cannot be before the start date." });
+      }
+      update.endDate = nextEnd;
+    }
+
+    if (close === true || close === "true") {
+      const openCount = (project.tasks || []).filter(isOpenSummaryTask).length;
+      if (openCount > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `${openCount} task${openCount === 1 ? " is" : "s are"} still open. Finish or cancel them before closing.`,
+        });
+      }
+      update.status = "completed";
+    }
+
+    if (!Object.keys(update).length) {
+      return res.status(400).json({ success: false, message: "Nothing to change." });
+    }
+
+    await Project.updateOne({ _id: project._id }, { $set: update });
+    return res.status(200).json({
+      success: true,
+      message: update.status === "completed" ? "Project closed." : "End date updated.",
+      endDate: update.endDate || project.endDate,
+      status: update.status || project.status,
+    });
+  } catch (error) {
+    console.error("Error updating project schedule:", error);
+    return res.status(500).json({ success: false, message: "Could not update the project." });
+  }
+};
