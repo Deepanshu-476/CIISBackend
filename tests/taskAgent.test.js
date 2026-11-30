@@ -1,4 +1,5 @@
 require('dotenv').config();
+process.env.DISABLE_SCHEDULED_JOBS = 'true';
 const { describe, it } = require('node:test');
 const test = it;
 const assert = require('node:assert/strict');
@@ -156,7 +157,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.status, 'needs_input');
     assert.deepEqual(result.missing, ['dueDateTime']);
     assert.equal(result.field, 'dueDateTime');
-    assert.equal(result.reply, 'Ye task kab tak complete hona chahiye? Date aur time batayein.');
+    assert.match(result.reply, /specify the date and time/i);
     assert.ok(result.chips.length > 0);
     result.chips.forEach(chip => {
       assert.ok(chip.label);
@@ -197,11 +198,11 @@ describe('AI Task Agent Suite', () => {
     // Next optional field is priority
     assert.equal(result.field, 'priority');
     assert.ok(result.reply.includes('Priority kya rakhein? Low, Medium ya High?'));
-    assert.ok(result.reply.includes('Samajh gaya:'));
-    assert.ok(result.reply.includes('Kya samjha:'));
+    assert.match(result.reply, /Samajh gaya.*Voice change/s);
+    assert.match(result.reply, /Pipeline connection/);
   });
 
-  it('4. skip words mark field as skipped and move to next question', async () => {
+  it('4. skip words keep a required description pending', async () => {
     // Current draft has title and dueDateTime; currently asking description
     const draft = {
       title: 'Voice change',
@@ -225,15 +226,16 @@ describe('AI Task Agent Suite', () => {
     });
 
     assert.equal(extractCalled, false, 'Skip words must not invoke LLM extractor');
-    assert.ok(result.draft.skipped.includes('description'));
-    assert.equal(result.draft.description, '');
-    // Next question is priority
-    assert.equal(result.field, 'priority');
+    assert.ok(!result.draft.skipped.includes('description'));
+    assert.equal(result.draft.description, null);
+    assert.equal(result.field, 'description');
+    assert.match(result.reply, /description zaroori hai/);
   });
 
   it('5. "baaki sab default" skips all remaining optional fields and reaches ready', async () => {
     const draft = {
       title: 'Voice change',
+      description: 'Update the pipeline recording',
       dueDateTime: '2026-10-13T10:00:00+05:30',
       asked: ['title', 'dueDateTime'],
     };
@@ -260,7 +262,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.payload.endpoint, '/tasks/self/create');
     assert.equal(result.payload.multipart, true);
     assert.equal(result.payload.fields.title, 'Voice change');
-    assert.equal(result.payload.fields.description, '', 'Empty description must stay blank in payload');
+    assert.equal(result.payload.fields.description, draft.description);
     assert.equal(result.payload.fields.priority, 'medium');
     assert.equal(result.payload.fields.priorityDays, '1');
     assert.equal(result.payload.fields.repeatPattern, 'none');
@@ -324,7 +326,7 @@ describe('AI Task Agent Suite', () => {
     const futureIso = '2026-10-13T18:00:00+05:30';
     const draft = {
       title: 'Submit quarterly GST report',
-      description: '',
+      description: 'Review the statement and submit the report',
       dueDateTime: futureIso,
       priority: 'high',
       status: 'in-progress',
@@ -357,7 +359,7 @@ describe('AI Task Agent Suite', () => {
 
     // Fields checks
     assert.equal(p.fields.title, 'Submit quarterly GST report');
-    assert.equal(p.fields.description, '');
+    assert.equal(p.fields.description, draft.description);
     assert.equal(p.fields.dueDateTime, futureIso);
     assert.equal(p.fields.priority, 'high');
     assert.equal(p.fields.status, 'in-progress');
@@ -403,11 +405,13 @@ describe('AI Task Agent Suite', () => {
         assigneeName: 'Rahul',
       }),
       getScopeInfo: async () => ({ hasAccess: false, isOwner: false, branchIds: [], departmentIds: [] }),
+      strictPermissions: true,
     });
 
     assert.equal(result.draft.assigneeName, null);
     assert.equal(result.draft.assigneeId, null);
-    assert.ok(result.notices.some(n => n.includes('permission nahi hai')));
+    assert.equal(result.draft.taskFor, 'self');
+    assert.ok(result.notices.some(n => /don’t have permission|permission nahi hai/.test(n)));
   });
 
   it('10. multiple assignees -> needs_disambiguation with candidates for admin', async () => {
@@ -529,7 +533,7 @@ describe('AI Task Agent Suite', () => {
     }
   });
 
-  it('14. assignee question asked twice with unknown answer stops looping and offers chips [Khud ke liye] [Naam type karein]', async () => {
+  it('14. an unknown assignee prompts for the full name and keeps assignment controls', async () => {
     const adminReq = { user: { ...mockRequester, companyRole: 'owner' } };
     const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'] };
 
@@ -556,9 +560,8 @@ describe('AI Task Agent Suite', () => {
     });
 
     assert.equal(turn2.field, 'assignee');
-    // On second time asking assignee with no progress, should offer [Khud ke liye] [Naam type karein]
-    assert.ok(turn2.chips.some(c => c.label === 'Khud ke liye'));
-    assert.ok(turn2.chips.some(c => c.label === 'Naam type karein'));
+    assert.match(turn2.reply, /poora naam|full name/i);
+    assert.ok(turn2.chips.some(c => c.action.type === 'cancel'));
     assert.notEqual(turn2.reply, turn1.reply, 'Should not repeat identical message');
   });
 
@@ -617,12 +620,8 @@ describe('AI Task Agent Suite', () => {
     assert.equal(res.draft.dueDateTime, '2026-10-13T10:10:00+05:30');
     assert.equal(res.draft.assigneeName, null);
 
-    // Verify acknowledgment and Kya samjha summary
-    assert.ok(res.reply.includes('Samajh gaya:'));
-    assert.ok(res.reply.includes('naam, description, priority aur due date mil gaye.'));
-    assert.ok(res.reply.includes('Kya samjha:'));
-    assert.ok(res.reply.includes('naam = "A Voice Assistant"'));
-    assert.ok(res.reply.includes('Task ka status kya rakhna hai?'));
+    assert.match(res.reply, /noted the details.*A Voice Assistant.*Priority.*Due date/s);
+    assert.match(res.reply, /What should be the task status/);
 
     // Verify chips for status
     assert.ok(res.chips.some(c => c.label === 'Pending'));
@@ -673,10 +672,9 @@ describe('AI Task Agent Suite', () => {
         assigneeName: null,
       }),
     });
-    // Nothing extracted, name NOT taken as title or assignee, asks title
-    assert.equal(selfTurn.field, 'title');
-    assert.equal(selfTurn.draft.title, null);
-    assert.equal(selfTurn.draft.assigneeName, null);
+    assert.equal(selfTurn.field, 'welcome');
+    assert.equal(selfTurn.draft, null);
+    assert.ok(selfTurn.chips.some(c => c.action.intent === 'self_task'));
   });
 
   it('18. multi-turn draft is preserved across turns and chips never reset filled fields', async () => {
@@ -1021,6 +1019,7 @@ describe('AI Task Agent Suite', () => {
       action: { type: 'skip_all' },
       draft: {
         title: 'Report submit',
+        description: 'Submit the revised report',
         dueDateTime: '2026-10-13T17:00:00+05:30',
         asked: ['title', 'dueDateTime'],
       },
@@ -1040,6 +1039,7 @@ describe('AI Task Agent Suite', () => {
       action: { type: 'skip_all' },
       draft: {
         title: 'Report submit',
+        description: 'Submit the revised report',
         dueDateTime: '2026-10-13T17:00:00+05:30',
         status: 'onhold',
         asked: ['title', 'dueDateTime', 'status'],

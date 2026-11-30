@@ -115,7 +115,7 @@ async function runTests() {
     }
   ];
 
-  const dummyReq = { user: { _id: '123', name: 'Test User', companyCode: 'TEST' } };
+  const adminReq = { user: { _id: '123', name: 'Test User', companyCode: 'TEST', companyRole: 'admin' } };
   const dummyDeps = {
     accessibleProjects: [
       { _id: 'proj1', projectName: 'Alpha Project' },
@@ -139,7 +139,7 @@ async function runTests() {
 
     const res = await handleExportRequest({
       message: tc.msg,
-      req: dummyReq,
+      req: adminReq,
       deps: dummyDeps,
       currentDraft: dummyDraft,
       isEn: false
@@ -159,6 +159,16 @@ async function runTests() {
     console.log(`[PASS] "${tc.msg.slice(0, 42)}..." -> ${res.chips[0].label}`);
     passed++;
   }
+
+  const employeeResult = await handleExportRequest({
+    message: 'admin ko ajj ki sheet chiaye',
+    req: { user: { ...adminReq.user, companyRole: 'employee' } },
+    deps: dummyDeps,
+    currentDraft: dummyDraft,
+    isEn: false
+  });
+  assert.ok(employeeResult.chips.some(chip => chip.action?.url?.includes('attendance?type=self&date=today')));
+  assert.ok(employeeResult.chips.every(chip => !chip.action?.url?.includes('type=all')));
 
   const negativeCases = ['task banao', 'create personal task', 'kisi ko task assign karna', 'skip', 'high'];
   for (const neg of negativeCases) {

@@ -1,5 +1,5 @@
 const { id } = require('./projectChatEvents');
-const { resolveMember, collectClientManagerValues, internal } = require('./clientChatService');
+const { resolveMember, collectClientManagerValues } = require('./clientChatService');
 
 async function chatListAccess(companyId, userId) {
   const company = await require('../../models/Company').findById(companyId).select('companyCode').lean();
@@ -15,12 +15,12 @@ async function chatListAccess(companyId, userId) {
         { 'tasks.assignedTo': userId }, { 'tasks.assignedUsers': userId }] },
     ] }).select('_id').lean(),
     Client.find({ companyCode: company.companyCode, status: { $ne: 'Inactive' } })
-      .select('_id userId client company projectManager projectManagers assignedTo accountManager status').lean(),
-    User.find({ company: companyId, isActive: { $ne: false } })
-      .select('_id name email companyRole role jobRoleName employeeType').lean(),
+      .select('_id userId client company projectManager projectManagers assignedTo accountManager department team status').lean(),
+    User.find({ company: companyId })
+      .select('_id name email companyRole role jobRoleName employeeType department departmentName team isActive').lean(),
   ]);
   // An inactive user must never retain access through an old conversation.
-  const currentUser = users.find(user => id(user) === id(userId));
+  const currentUser = users.find(user => id(user) === id(userId) && user.isActive !== false);
   if (!currentUser) return { projects: [], clients: [] };
   const nameParts = String(currentUser.name || '').trim().split(/\s+/).filter(p => p.length >= 3);
   const aliasValues = [id(currentUser), currentUser.email, currentUser.name, ...nameParts].filter(Boolean);
@@ -44,13 +44,10 @@ async function chatListAccess(companyId, userId) {
   return {
     projects: projects.map(project => project._id),
     clients: clients.filter(client => {
-      const candidates = users.filter(user => internal(user, client));
-      const matchesUser = value => id(resolveMember(value, candidates)) === id(userId);
+      const matchesUser = value => id(resolveMember(value, users, client, { logUnmatched: false })) === id(userId);
       const managerValues = collectClientManagerValues(client);
       return managerValues.some(matchesUser) ||
-        (tasksByClient.get(id(client)) || []).some(task => task.assigneeId
-          ? candidates.some(user => id(user) === id(task.assigneeId) && id(user) === id(userId))
-          : matchesUser(task.assignee));
+        (tasksByClient.get(id(client)) || []).some(task => matchesUser(task.assigneeId || task.assignee));
     }).map(client => client._id),
   };
 }
