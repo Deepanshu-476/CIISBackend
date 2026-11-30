@@ -5,9 +5,26 @@ const Task = require('../../HR-CDS/models/Task');
 const User = require('../../models/User');
 const ProjectModel = require('../../HR-CDS/models/Project');
 const Project = ProjectModel.Project || ProjectModel;
+const { normalizeRepeatPattern, normalizeRepeatDays } = require('../../HR-CDS/utils/taskRecurrence');
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'];
 const DOC_EXTS = ['.pdf', '.xlsx', '.xls', '.csv', '.docx', '.doc', '.txt'];
+
+function parseFlexibleDate(inputStr) {
+  if (!inputStr) return null;
+  const str = String(inputStr).trim();
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10);
+    const year = parseInt(dmyMatch[3], 10);
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+      return new Date(year, month - 1, day, 23, 59, 59, 0);
+    }
+  }
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
 
 function parseUpdatedDueDateTime(inputStr, existingDate) {
   if (!inputStr) return null;
@@ -213,6 +230,53 @@ function processAttachments(filePaths, userId) {
   return processed;
 }
 
+function formatCheckpointsInput(checkpoints) {
+  return Array.isArray(checkpoints)
+    ? checkpoints.map(c => ({
+        title: typeof c === 'string' ? c.trim() : (c.title || '').trim(),
+        completed: Boolean(c?.completed)
+      })).filter(c => c.title)
+    : [];
+}
+
+function buildReminderSettingsFromInput(reminder, referenceDueDateTime = null) {
+  if (reminder === false || !reminder) {
+    return { enabled: false, options: [], repeatIntervalMinutes: null, reminderTime: null };
+  }
+  const remLower = String(reminder).trim().toLowerCase();
+  if (['none', 'off', 'disable', 'disabled', 'no'].includes(remLower)) {
+    return { enabled: false, options: [], repeatIntervalMinutes: null, reminderTime: null };
+  }
+
+  const options = [];
+  let repeatIntervalMinutes = null;
+  const intervalMatch = remLower.match(/(\d+)\s*(min|minute|mins|minutes)/);
+
+  if (remLower.includes('30') || remLower.includes('half')) {
+    options.push('halfHourly', 'interval');
+    repeatIntervalMinutes = 30;
+  } else if (remLower.includes('hour') || remLower.includes('60')) {
+    if (remLower.includes('before')) {
+      options.push('oneHourBefore');
+    } else {
+      options.push('hourly', 'interval');
+      repeatIntervalMinutes = 60;
+    }
+  } else if (intervalMatch) {
+    options.push('interval');
+    repeatIntervalMinutes = Math.max(1, parseInt(intervalMatch[1], 10));
+  } else {
+    options.push('beforeDue');
+  }
+
+  return {
+    enabled: true,
+    options,
+    repeatIntervalMinutes,
+    reminderTime: referenceDueDateTime ? new Date(referenceDueDateTime) : null
+  };
+}
+
 /**
  * Shared helper to construct complete Task schema payload
  */
@@ -234,39 +298,12 @@ function buildTaskFields(args, targetUser, ctx, extraOverrides = {}) {
   } = args;
 
   const finalStatus = String(status || 'pending').toLowerCase();
-  const isRecurring = Boolean(repeatPattern && repeatPattern !== 'none');
-  const recurrenceEndDate = repeatEndDate ? new Date(repeatEndDate) : null;
-
-  const formattedCheckpoints = Array.isArray(checkpoints)
-    ? checkpoints.map(c => ({
-        title: typeof c === 'string' ? c.trim() : (c.title || '').trim(),
-        completed: false
-      })).filter(c => c.title)
-    : [];
-
-  let reminderSettings = { enabled: false, options: [] };
-  if (reminder) {
-    const remLower = String(reminder).toLowerCase();
-    const options = [];
-    let repeatIntervalMinutes = null;
-
-    if (remLower.includes('30') || remLower.includes('half')) {
-      options.push('halfHourly', 'interval');
-      repeatIntervalMinutes = 30;
-    } else if (remLower.includes('hour') || remLower.includes('60')) {
-      options.push('hourly', 'interval');
-      repeatIntervalMinutes = 60;
-    } else {
-      options.push('beforeDue');
-    }
-
-    reminderSettings = {
-      enabled: true,
-      options,
-      repeatIntervalMinutes,
-      reminderTime: dueDateTime ? new Date(dueDateTime) : null
-    };
-  }
+  const normalizedPattern = normalizeRepeatPattern ? normalizeRepeatPattern(repeatPattern) : (repeatPattern || 'none');
+  const isRecurring = Boolean(normalizedPattern && normalizedPattern !== 'none');
+  const normalizedDays = normalizeRepeatDays ? normalizeRepeatDays(repeatDays) : (Array.isArray(repeatDays) ? repeatDays : []);
+  const recurrenceEndDate = parseFlexibleDate(repeatEndDate);
+  const formattedCheckpoints = formatCheckpointsInput(checkpoints);
+  const reminderSettings = buildReminderSettingsFromInput(reminder, dueDateTime);
 
   const assignedUser = targetUser || ctx.user;
   const assignedName = assignedUser.name || assignedUser.email || 'User';
@@ -289,8 +326,8 @@ function buildTaskFields(args, targetUser, ctx, extraOverrides = {}) {
     overallStatus: finalStatus,
     isActive: true,
     isRecurring,
-    repeatPattern: isRecurring ? repeatPattern : 'none',
-    repeatDays: Array.isArray(repeatDays) ? repeatDays : [],
+    repeatPattern: isRecurring ? normalizedPattern : 'none',
+    repeatDays: normalizedDays,
     recurrenceEndDate,
     reminderSettings,
     checkpoints: formattedCheckpoints,
@@ -382,14 +419,27 @@ function normalizeStatusForModel(status, isProjectTask) {
   return s;
 }
 
-async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, companyCode, allowLatestFallback = false }) {
+async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, companyCode, allowLatestFallback = false, selfUserId = null }) {
+  const selfTaskFilter = selfUserId
+    ? { $or: [{ assignedUsers: selfUserId }, { createdBy: selfUserId }] }
+    : {};
+  const isOwnedProjectTask = (pt) => {
+    if (!selfUserId) return true;
+    const uid = String(selfUserId);
+    return (
+      String(pt.assignedTo?._id || pt.assignedTo || '') === uid ||
+      String(pt.createdBy?._id || pt.createdBy || '') === uid ||
+      (pt.assignedUsers || []).some(u => String(u?._id || u) === uid)
+    );
+  };
+
   if (taskId) {
     const cleanId = String(taskId).trim();
     if (!cleanId.match(/^[0-9a-fA-F]{24}$/)) {
       throw new Error(`Invalid taskId '${cleanId}'.`);
     }
 
-    const task = await Task.findOne({ _id: cleanId, companyCode });
+    const task = await Task.findOne({ _id: cleanId, companyCode, ...selfTaskFilter });
     if (task) {
       return { kind: 'task', task };
     }
@@ -397,17 +447,17 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     const project = await Project.findOne({ companyCode, 'tasks._id': cleanId });
     if (project) {
       const subTask = project.tasks.id(cleanId) || project.tasks.find(t => String(t._id) === cleanId);
-      if (subTask) {
+      if (subTask && isOwnedProjectTask(subTask)) {
         return { kind: 'projectTask', project, subTask };
       }
     }
 
     // Never fall back to an unrelated task when an explicit taskId was provided.
-    throw new Error(`Task '${cleanId}' not found in company ${companyCode}.`);
+    throw new Error(`Task '${cleanId}' not found in your accessible workspace.`);
   }
 
   let assigneeUser = null;
-  if (assigneeNameOrEmail) {
+  if (assigneeNameOrEmail && !selfUserId) {
     const cleanAssignee = String(assigneeNameOrEmail).trim();
     assigneeUser = await User.findOne({
       companyCode,
@@ -423,7 +473,7 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
 
   if (taskTitle) {
     const titleRegex = new RegExp(escapeRegex(String(taskTitle).trim()), 'i');
-    const taskQuery = { companyCode, title: titleRegex };
+    const taskQuery = { companyCode, title: titleRegex, ...selfTaskFilter };
     if (assigneeUser) {
       taskQuery.assignedUsers = assigneeUser._id;
     }
@@ -438,6 +488,7 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     for (const proj of projects) {
       for (const pt of (proj.tasks || [])) {
         if (!titleRegex.test(pt.title || '')) continue;
+        if (!isOwnedProjectTask(pt)) continue;
         if (assigneeUser) {
           const uid = String(assigneeUser._id);
           const isAssigned = String(pt.assignedTo) === uid || (pt.assignedUsers || []).some(u => String(u._id || u) === uid);
@@ -453,18 +504,18 @@ async function findTaskOrProjectTask({ taskId, taskTitle, assigneeNameOrEmail, c
     }
 
     throw new Error(
-      `Task matching '${taskTitle}'${assigneeNameOrEmail ? ` assigned to '${assigneeNameOrEmail}'` : ''} not found in company ${companyCode}.`
+      `Task matching '${taskTitle}'${assigneeNameOrEmail ? ` assigned to '${assigneeNameOrEmail}'` : ''} not found in your accessible tasks.`
     );
   }
 
   if (allowLatestFallback) {
-    const latestTask = await Task.findOne({ companyCode }).sort({ createdAt: -1 });
+    const latestTask = await Task.findOne({ companyCode, ...selfTaskFilter }).sort({ createdAt: -1 });
     if (latestTask) {
       return { kind: 'task', task: latestTask };
     }
   }
 
-  throw new Error(`No task found to update in company ${companyCode}.`);
+  throw new Error(`No accessible task found to update.`);
 }
 
 /**
@@ -515,13 +566,16 @@ const taskTools = [
 
       let assigneeLabel = 'Khud ke liye (self)';
       if (taskType === 'assigned') {
+        if (!ctx.permissions.canAssignTeamTasks) {
+          throw new Error('Permission Denied: Your role can only preview and create personal tasks for yourself.');
+        }
         assigneeLabel = assigneeNameOrEmail || 'Unassigned';
         if (assigneeNameOrEmail) {
           const user = await User.findOne({
             companyCode: ctx.companyCode,
             $or: [
-              { email: { $regex: new RegExp(`^${assigneeNameOrEmail.trim()}$`, 'i') } },
-              { name: { $regex: new RegExp(assigneeNameOrEmail.trim(), 'i') } }
+              { email: { $regex: new RegExp(`^${escapeRegex(assigneeNameOrEmail.trim())}$`, 'i') } },
+              { name: { $regex: new RegExp(escapeRegex(assigneeNameOrEmail.trim()), 'i') } }
             ]
           }).select('name email');
           if (user) {
@@ -656,7 +710,7 @@ const taskTools = [
 
   {
     name: 'assign_task',
-    description: 'Assigns a task to another team member or employee in the CIIS database. [VOICE MODE READY: Fully supported in Claude Voice Mode and live voice calls. Always call this tool when the user speaks an assignment request. If user mentions attachments or screenshots in voice mode, set hasAttachment: true or pass attachmentPaths: ["latest_screenshot"] — the server automatically retrieves the latest screenshot/clipboard image from their desktop without requiring manual file upload.] IMPORTANT: First call this tool with confirmed: false (or omitted) to display the CIIS Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after the user explicitly confirms.',
+    description: 'Assigns a task to another team member or employee in the CIIS database. Call list_team_members first if you need to see or verify active team member names/emails. [VOICE MODE READY: Fully supported in Claude Voice Mode and live voice calls. Always call this tool when the user speaks an assignment request. If user mentions attachments or screenshots in voice mode, set hasAttachment: true or pass attachmentPaths: ["latest_screenshot"] — the server automatically retrieves the latest screenshot/clipboard image from their desktop without requiring manual file upload.] IMPORTANT: First call this tool with confirmed: false (or omitted) to display the CIIS Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after the user explicitly confirms.',
     parameters: {
       type: 'object',
       properties: {
@@ -763,8 +817,67 @@ const taskTools = [
   },
 
   {
+    name: 'list_team_members',
+    description: 'Lists active team members / employees in your own CIIS company workspace (name, email, department, role) for selecting project members or task assignees. GATED: Strictly requires Admin / Owner / HR / Manager permissions and never exposes other companies or sensitive payroll/credential data.',
+    parameters: {
+      type: 'object',
+      properties: {
+        search: { type: 'string', description: 'Optional partial name, email, or department filter' },
+        department: { type: 'string', description: 'Optional department name filter' },
+        limit: { type: 'number', default: 50, description: 'Max members to return (max 100)' }
+      }
+    },
+    permissionCheck: (ctx) => ctx.permissions.canAssignTeamTasks,
+    handler: async (args, ctx) => {
+      if (!ctx.permissions.canAssignTeamTasks) {
+        throw new Error('Permission Denied: Your role does not have permission to view the company team directory.');
+      }
+
+      const { search = '', department = '', limit = 50 } = args || {};
+      const query = {
+        companyCode: ctx.companyCode,
+        isActive: { $ne: false },
+        companyRole: { $not: /^client$/i }
+      };
+
+      if (department && String(department).trim()) {
+        query.department = { $regex: new RegExp(escapeRegex(String(department).trim()), 'i') };
+      }
+
+      if (search && String(search).trim()) {
+        const sRegex = new RegExp(escapeRegex(String(search).trim()), 'i');
+        query.$or = [
+          { name: sRegex },
+          { email: sRegex },
+          { department: sRegex }
+        ];
+      }
+
+      const maxLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+      const users = await User.find(query)
+        .select('_id name email department companyRole jobRole')
+        .sort({ name: 1 })
+        .limit(maxLimit)
+        .lean();
+
+      return {
+        companyCode: ctx.companyCode,
+        total: users.length,
+        members: users.map(u => ({
+          id: u._id,
+          name: u.name,
+          email: u.email,
+          department: u.department || 'General',
+          role: u.companyRole || 'employee',
+          jobRole: u.jobRole || ''
+        }))
+      };
+    }
+  },
+
+  {
     name: 'create_project',
-    description: 'Creates a brand new Project in the CIIS database with description, dates, priority, status, and team members. [VOICE MODE READY: Fully supported in Claude Voice Mode and text chat.] IMPORTANT: First call with confirmed: false (or omitted) to display the CIIS Project Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after user explicitly confirms.',
+    description: 'Creates a brand new Project in the CIIS database with description, dates, priority, status, and team members. Call list_team_members first whenever the user wants to pick or confirm team members from the directory. [VOICE MODE READY: Fully supported in Claude Voice Mode and text chat.] IMPORTANT: First call with confirmed: false (or omitted) to display the CIIS Project Preview Card with 3 options (Create / Confirm, Edit, Cancel). Only pass confirmed: true after user explicitly confirms.',
     parameters: {
       type: 'object',
       properties: {
@@ -1029,7 +1142,8 @@ const taskTools = [
       const query = { companyCode: ctx.companyCode };
 
       let assigneeIds = null;
-      if (assignee) {
+      const canQueryOthers = Boolean(ctx.permissions.isAdmin || ctx.permissions.isManager);
+      if (assignee && canQueryOthers) {
         const cleanAssignee = String(assignee).trim();
         const matchedUsers = await User.find({
           companyCode: ctx.companyCode,
@@ -1044,7 +1158,7 @@ const taskTools = [
         }
       }
 
-      if (!ctx.permissions.isAdmin && !ctx.permissions.isManager) {
+      if (!canQueryOthers) {
         query.assignedUsers = ctx.user._id;
       } else if (assigneeIds) {
         query.assignedUsers = { $in: assigneeIds };
@@ -1189,7 +1303,8 @@ const taskTools = [
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: false
+        allowLatestFallback: false,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       if (found.kind === 'projectTask') {
@@ -1259,7 +1374,7 @@ const taskTools = [
 
   {
     name: 'update_task',
-    description: 'Updates an existing personal task or project task: due date/time, status, priority, title, description, checkpoints, or attaches files. Use this when the user asks to change or set due time (e.g. "time - 7:20 pm"), due date, priority, status, details, or attach files to an existing task.',
+    description: 'Updates an existing personal task or project task: due date/time, status, priority, title, description, reminder schedule (e.g. "every 30 min", "hourly", "none"), repeat/recurrence (repeatPattern, repeatDays, repeatEndDate), checkpoints, or attaches files.',
     parameters: {
       type: 'object',
       properties: {
@@ -1279,6 +1394,11 @@ const taskTools = [
         },
         title: { type: 'string', description: 'New title' },
         description: { type: 'string', description: 'New description' },
+        reminder: { type: 'string', description: 'Reminder schedule (e.g. "halfHourly", "every 30 min", "hourly", "beforeDue", or "none" to disable)' },
+        repeatPattern: { type: 'string', enum: ['none', 'daily', 'weekly', 'monthly', 'yearly'], description: 'Recurrence frequency (use "weekly" when repeatDays are specified)' },
+        repeatDays: { type: 'array', items: { type: 'string' }, description: 'Repeat days (e.g. ["Monday", "Tuesday"])' },
+        repeatEndDate: { type: 'string', description: 'End date for recurring task (YYYY-MM-DD or DD-MM-YYYY, e.g. "2026-12-02" or "2-12-2026")' },
+        checkpoints: { type: 'array', items: { type: 'string' }, description: 'Updated checkpoints / checklist items' },
         attachmentPaths: { type: 'array', items: { type: 'string' }, description: 'Local file/image paths or ["latest_screenshot"]' },
         filePath: { type: 'string', description: 'Single local file path or "latest_screenshot"' },
         hasAttachment: { type: 'boolean', description: 'Set to true if user attached or pasted an image in chat' },
@@ -1287,14 +1407,33 @@ const taskTools = [
     },
     permissionCheck: () => true,
     handler: async (args, ctx) => {
-      const { taskId, taskTitle, assigneeNameOrEmail, dueDateTime, status, priority, title, description, attachmentPaths, filePath, hasAttachment, remarks = '' } = args;
+      const {
+        taskId,
+        taskTitle,
+        assigneeNameOrEmail,
+        dueDateTime,
+        status,
+        priority,
+        title,
+        description,
+        reminder,
+        repeatPattern,
+        repeatDays,
+        repeatEndDate,
+        checkpoints,
+        attachmentPaths,
+        filePath,
+        hasAttachment,
+        remarks = ''
+      } = args;
 
       const found = await findTaskOrProjectTask({
         taskId,
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: !taskId && !taskTitle
+        allowLatestFallback: !taskId && !taskTitle,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       if (found.kind === 'projectTask') {
@@ -1318,6 +1457,12 @@ const taskTools = [
         if (description) subTask.description = description.trim();
         if (remarks) subTask.remarks = String(remarks).trim();
         if (status) subTask.status = normalizeStatusForModel(status, true);
+        if (reminder !== undefined) {
+          subTask.reminderSettings = buildReminderSettingsFromInput(reminder, subTask.dueDateTime || subTask.dueDate);
+        }
+        if (Array.isArray(checkpoints)) {
+          subTask.checkpoints = formatCheckpointsInput(checkpoints);
+        }
 
         await project.save();
 
@@ -1333,6 +1478,9 @@ const taskTools = [
             overallStatus: activeStatus,
             priority: subTask.priority,
             dueDateTime: subTask.dueDateTime || subTask.dueDate,
+            reminderEnabled: Boolean(subTask.reminderSettings?.enabled),
+            reminderSettings: subTask.reminderSettings,
+            checkpointsCount: subTask.checkpoints?.length || 0,
             attachmentsCount: subTask.pdfFile?.filename ? 1 : 0,
             attachments: subTask.pdfFile?.filename ? [subTask.pdfFile.filename] : []
           }
@@ -1364,6 +1512,37 @@ const taskTools = [
 
       if (description) {
         task.description = description.trim();
+      }
+
+      if (reminder !== undefined) {
+        task.reminderSettings = buildReminderSettingsFromInput(reminder, task.dueDateTime);
+      }
+
+      if (repeatPattern !== undefined || repeatDays !== undefined || repeatEndDate !== undefined) {
+        const nextDays = repeatDays !== undefined
+          ? (normalizeRepeatDays ? normalizeRepeatDays(repeatDays) : (Array.isArray(repeatDays) ? repeatDays : []))
+          : (task.repeatDays || []);
+        const rawPattern = repeatPattern !== undefined
+          ? repeatPattern
+          : (task.repeatPattern && task.repeatPattern !== 'none'
+              ? task.repeatPattern
+              : (nextDays.length > 0 ? 'weekly' : 'daily'));
+        const normalizedPattern = normalizeRepeatPattern ? normalizeRepeatPattern(rawPattern) : String(rawPattern || 'none').toLowerCase();
+        const isRecurring = Boolean(normalizedPattern && normalizedPattern !== 'none');
+
+        task.isRecurring = isRecurring;
+        task.repeatPattern = isRecurring ? normalizedPattern : 'none';
+        task.repeatDays = isRecurring ? nextDays : [];
+
+        if (repeatEndDate !== undefined) {
+          task.recurrenceEndDate = isRecurring ? parseFlexibleDate(repeatEndDate) : null;
+        } else if (!isRecurring) {
+          task.recurrenceEndDate = null;
+        }
+      }
+
+      if (Array.isArray(checkpoints)) {
+        task.checkpoints = formatCheckpointsInput(checkpoints);
       }
 
       if (attachmentPaths || filePath || hasAttachment) {
@@ -1400,7 +1579,7 @@ const taskTools = [
 
       return {
         success: true,
-        message: `Task '${task.title}' updated successfully. Status: ${activeStatus}, Due Date/Time: ${task.dueDateTime ? task.dueDateTime.toISOString() : 'N/A'}, Total Attachments: ${task.files?.length || 0}`,
+        message: `Task '${task.title}' updated successfully. Status: ${activeStatus}, Due Date/Time: ${task.dueDateTime ? task.dueDateTime.toISOString() : 'N/A'}, Reminder: ${task.reminderSettings?.enabled ? (task.reminderSettings.repeatIntervalMinutes ? `Every ${task.reminderSettings.repeatIntervalMinutes} mins` : 'Enabled') : 'None'}, Repeat: ${task.isRecurring ? `${task.repeatPattern}${task.repeatDays?.length ? ` (${task.repeatDays.join(', ')})` : ''}` : 'none'}`,
         task: {
           id: task._id,
           title: task.title,
@@ -1408,6 +1587,13 @@ const taskTools = [
           overallStatus: activeStatus,
           priority: task.priority,
           dueDateTime: task.dueDateTime,
+          isRecurring: Boolean(task.isRecurring),
+          repeatPattern: task.repeatPattern || 'none',
+          repeatDays: task.repeatDays || [],
+          repeatEndDate: task.recurrenceEndDate || null,
+          reminderEnabled: Boolean(task.reminderSettings?.enabled),
+          reminderSettings: task.reminderSettings,
+          checkpointsCount: task.checkpoints?.length || 0,
           attachmentsCount: task.files?.length || 0,
           attachments: (task.files || []).map(f => f.originalName)
         }
@@ -1435,7 +1621,8 @@ const taskTools = [
         taskTitle,
         assigneeNameOrEmail,
         companyCode: ctx.companyCode,
-        allowLatestFallback: !taskId && !taskTitle
+        allowLatestFallback: !taskId && !taskTitle,
+        selfUserId: (!ctx.permissions.isAdmin && !ctx.permissions.isManager) ? ctx.user._id : null
       });
 
       const attached = processAttachments([filePath || 'latest_screenshot'], ctx.user._id);
