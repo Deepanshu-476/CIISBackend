@@ -4,6 +4,14 @@ const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
 const { consumeSttBudget, getEmployeeTokenUsageSummary } = require('../middleware/aiTaskBudget');
 
+const emitTokenUsageUpdate = (user, tokenUsage) => {
+  try {
+    const userId = user?._id || user?.id;
+    if (!userId || !tokenUsage || !global?.io) return;
+    global.io.to(`user:${String(userId)}`).emit('ai:usage-updated', { tokenUsage });
+  } catch (_) {}
+};
+
 
 
 exports.parseTask = async (req, res, deps = {}) => {
@@ -46,11 +54,16 @@ exports.parseTask = async (req, res, deps = {}) => {
       action,
     }, activeDeps);
 
-    if (result && typeof result === 'object' && !result.tokenUsage) {
-      try {
-        const tokenUsage = await getEmployeeTokenUsageSummary(req.user);
-        if (tokenUsage) result.tokenUsage = tokenUsage;
-      } catch (_) {}
+    if (result && typeof result === 'object') {
+      if (!result.tokenUsage) {
+        try {
+          const tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+          if (tokenUsage) result.tokenUsage = tokenUsage;
+        } catch (_) {}
+      }
+      if (result.tokenUsage) {
+        emitTokenUsageUpdate(req.user, result.tokenUsage);
+      }
     }
 
     return res.status(200).json(result);
@@ -144,11 +157,18 @@ exports.transcribe = async (req, res, deps = {}) => {
       console.error('consumeSttBudget error:', budgetErr?.message || budgetErr);
     }
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       text: result.text || '',
       duration: result.duration,
       language: result.language,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     if (error?.code === 'STT_NO_SPEECH') {
@@ -230,9 +250,16 @@ exports.parseCsvTasks = async (req, res) => {
     const { parseBulkTasksCsv } = require('../services/ai/bulkTaskCsvService');
     const result = await parseBulkTasksCsv(csvBuffer, taskType, companyId, null, req.file?.originalname || '');
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       data: result,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     console.error('parseCsvTasks error:', error);
@@ -267,11 +294,18 @@ exports.createBulkTasks = async (req, res) => {
       req,
     });
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(201).json({
       success: true,
       message: `${result.count} tasks successfully create ho gaye!`,
       count: result.count,
       tasks: result.tasks,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     console.error('createBulkTasks error:', error);

@@ -4913,6 +4913,7 @@ const lastAskedField = currentDraft.asked.length > 0
             case 'set_team_members': {
         actionHandled = true;
         const rawMembers = Array.isArray(action.members) ? action.members : [];
+        const rawUserIds = Array.isArray(action.userIds) ? action.userIds : [];
         let compUsers = deps.companyUsers || [];
         if ((!compUsers || compUsers.length === 0) && mongoose?.connection?.readyState === 1 && (deps.User || mongoose.models.User)) {
           try {
@@ -4922,8 +4923,11 @@ const lastAskedField = currentDraft.asked.length > 0
           } catch {}
         }
         const addedList = [];
-        rawMembers.forEach(m => {
-          const mId = typeof m === 'object' ? String(m.id || m._id || m.userId || '') : '';
+        const seenMemberKeys = new Set();
+        rawMembers.forEach((m, idx) => {
+          const mId = typeof m === 'object'
+            ? String(m.id || m._id || m.userId || rawUserIds[idx] || '')
+            : String(rawUserIds[idx] || '');
           const mName = typeof m === 'object' ? (m.name || m.label || '') : String(m);
           const matchedUser = (compUsers || []).find(u =>
             (mId && String(u._id || u.id) === mId) ||
@@ -4931,7 +4935,9 @@ const lastAskedField = currentDraft.asked.length > 0
           );
           const finalName = matchedUser?.name || mName;
           const finalId = String(matchedUser?._id || matchedUser?.id || mId || '');
-          if (finalName) {
+          const dedupeKey = finalId || finalName.toLowerCase();
+          if (finalName && !seenMemberKeys.has(dedupeKey)) {
+            seenMemberKeys.add(dedupeKey);
             addedList.push({
               id: finalId,
               name: finalName,
@@ -4956,6 +4962,19 @@ const lastAskedField = currentDraft.asked.length > 0
         } else if (currentDraft.intent === 'task_assigned_user') {
           currentDraft.assignees = addedList;
           currentDraft.assignedUsers = addedList.map(m => m.id).filter(Boolean);
+          currentDraft.assigneeLedger = addedList.map(m => ({
+            rawName: m.name,
+            displayName: m.name,
+            userId: m.id,
+            status: 'resolved',
+            user: {
+              id: m.id,
+              _id: m.id,
+              name: m.name,
+              label: m.label,
+              department: m.department,
+            },
+          }));
           if (addedList.length > 0) {
             currentDraft.assigneeId = addedList[0].id;
             currentDraft.assigneeName = addedList.map(m => m.name).join(', ');

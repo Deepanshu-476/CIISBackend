@@ -17,7 +17,7 @@ const { getRegisterRequestBranchCondition } = require('../../utils/registerReque
 const userInBranches = require('../../utils/branchScope').requireRecordInBranches(req => req.params.id, { message: 'This employee is not in your branches.' });
 const registerRequestInBranches = async (req, res, next) => {
   try {
-    const branchCondition = getRegisterRequestBranchCondition(req.user);
+    const branchCondition = await getRegisterRequestBranchCondition(req.user);
     if (!Object.keys(branchCondition).length) return next();
     if (!require('mongoose').isValidObjectId(req.params.id)) return next();
     const company = req.user?.company;

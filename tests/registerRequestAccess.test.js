@@ -8,7 +8,7 @@ const PagePermission = require('../models/PagePermission');
 const SidebarConfig = require('../models/SidebarConfig');
 const User = require('../models/User');
 const { invalidateSidebarCache } = require('../routes/sidebarConfigs');
-const { getRegisterRequestAccess, REGISTER_REQUEST_PATH } = require('../utils/registerRequestAccess');
+const { getRegisterRequestAccess, getRegisterRequestBranchCondition, REGISTER_REQUEST_PATH } = require('../utils/registerRequestAccess');
 const { activateRegisterRequest, getRegisterRequests, verifyRegisterRequestSection } = require('../HR-CDS/controllers/userControllers');
 const { flush, trackWrites } = require('../utils/activityTracker');
 
@@ -166,4 +166,26 @@ test('Only the successful pending-to-active transition logs who accepted whom', 
   assert.equal(String(acceptedRecords[0].user), String(user._id));
   assert.equal(acceptedRecords[0].path, REGISTER_REQUEST_PATH);
   assert.equal(acceptedRecords[0].summary, 'Accepted registration request for Applicant');
+});
+
+test('Page Management branch and department scopes override the default own-branch limit on Register Request', async t => {
+  const { user } = fixture(t);
+  const otherBranch = id();
+  const scopedDept = id();
+
+  // All Branches / All Departments in Page Management (empty arrays) removes the branch limit.
+  PagePermission.findOne.mock.mockImplementation(() => query({
+    viewUsers: [{ user: user._id }],
+    userAccessScopes: [{ user: user._id, accessType: 'view', branchIds: [], departmentIds: [] }]
+  }));
+  assert.deepEqual(await getRegisterRequestBranchCondition(user), {});
+
+  // Specific branchIds in Page Management allow those branches (plus unbranched requests) even if different from user.branch.
+  PagePermission.findOne.mock.mockImplementation(() => query({
+    viewUsers: [{ user: user._id }],
+    userAccessScopes: [{ user: user._id, accessType: 'view', branchIds: [otherBranch], departmentIds: [scopedDept] }]
+  }));
+  const scopedCondition = await getRegisterRequestBranchCondition(user);
+  assert.equal(scopedCondition.$and[0].$or[0].branch.$in[0], String(otherBranch));
+  assert.equal(scopedCondition.$and[1].$or[0].department.$in[0], String(scopedDept));
 });
