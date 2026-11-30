@@ -5,9 +5,26 @@ const Task = require('../../HR-CDS/models/Task');
 const User = require('../../models/User');
 const ProjectModel = require('../../HR-CDS/models/Project');
 const Project = ProjectModel.Project || ProjectModel;
+const { normalizeRepeatPattern, normalizeRepeatDays } = require('../../HR-CDS/utils/taskRecurrence');
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'];
 const DOC_EXTS = ['.pdf', '.xlsx', '.xls', '.csv', '.docx', '.doc', '.txt'];
+
+function parseFlexibleDate(inputStr) {
+  if (!inputStr) return null;
+  const str = String(inputStr).trim();
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10);
+    const year = parseInt(dmyMatch[3], 10);
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+      return new Date(year, month - 1, day, 23, 59, 59, 0);
+    }
+  }
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
 
 function parseUpdatedDueDateTime(inputStr, existingDate) {
   if (!inputStr) return null;
@@ -213,6 +230,53 @@ function processAttachments(filePaths, userId) {
   return processed;
 }
 
+function formatCheckpointsInput(checkpoints) {
+  return Array.isArray(checkpoints)
+    ? checkpoints.map(c => ({
+        title: typeof c === 'string' ? c.trim() : (c.title || '').trim(),
+        completed: Boolean(c?.completed)
+      })).filter(c => c.title)
+    : [];
+}
+
+function buildReminderSettingsFromInput(reminder, referenceDueDateTime = null) {
+  if (reminder === false || !reminder) {
+    return { enabled: false, options: [], repeatIntervalMinutes: null, reminderTime: null };
+  }
+  const remLower = String(reminder).trim().toLowerCase();
+  if (['none', 'off', 'disable', 'disabled', 'no'].includes(remLower)) {
+    return { enabled: false, options: [], repeatIntervalMinutes: null, reminderTime: null };
+  }
+
+  const options = [];
+  let repeatIntervalMinutes = null;
+  const intervalMatch = remLower.match(/(\d+)\s*(min|minute|mins|minutes)/);
+
+  if (remLower.includes('30') || remLower.includes('half')) {
+    options.push('halfHourly', 'interval');
+    repeatIntervalMinutes = 30;
+  } else if (remLower.includes('hour') || remLower.includes('60')) {
+    if (remLower.includes('before')) {
+      options.push('oneHourBefore');
+    } else {
+      options.push('hourly', 'interval');
+      repeatIntervalMinutes = 60;
+    }
+  } else if (intervalMatch) {
+    options.push('interval');
+    repeatIntervalMinutes = Math.max(1, parseInt(intervalMatch[1], 10));
+  } else {
+    options.push('beforeDue');
+  }
+
+  return {
+    enabled: true,
+    options,
+    repeatIntervalMinutes,
+    reminderTime: referenceDueDateTime ? new Date(referenceDueDateTime) : null
+  };
+}
+
 /**
  * Shared helper to construct complete Task schema payload
  */
@@ -234,39 +298,12 @@ function buildTaskFields(args, targetUser, ctx, extraOverrides = {}) {
   } = args;
 
   const finalStatus = String(status || 'pending').toLowerCase();
-  const isRecurring = Boolean(repeatPattern && repeatPattern !== 'none');
-  const recurrenceEndDate = repeatEndDate ? new Date(repeatEndDate) : null;
-
-  const formattedCheckpoints = Array.isArray(checkpoints)
-    ? checkpoints.map(c => ({
-        title: typeof c === 'string' ? c.trim() : (c.title || '').trim(),
-        completed: false
-      })).filter(c => c.title)
-    : [];
-
-  let reminderSettings = { enabled: false, options: [] };
-  if (reminder) {
-    const remLower = String(reminder).toLowerCase();
-    const options = [];
-    let repeatIntervalMinutes = null;
-
-    if (remLower.includes('30') || remLower.includes('half')) {
-      options.push('halfHourly', 'interval');
-      repeatIntervalMinutes = 30;
-    } else if (remLower.includes('hour') || remLower.includes('60')) {
-      options.push('hourly', 'interval');
-      repeatIntervalMinutes = 60;
-    } else {
-      options.push('beforeDue');
-    }
-
-    reminderSettings = {
-      enabled: true,
-      options,
-      repeatIntervalMinutes,
-      reminderTime: dueDateTime ? new Date(dueDateTime) : null
-    };
-  }
+  const normalizedPattern = normalizeRepeatPattern ? normalizeRepeatPattern(repeatPattern) : (repeatPattern || 'none');
+  const isRecurring = Boolean(normalizedPattern && normalizedPattern !== 'none');
+  const normalizedDays = normalizeRepeatDays ? normalizeRepeatDays(repeatDays) : (Array.isArray(repeatDays) ? repeatDays : []);
+  const recurrenceEndDate = parseFlexibleDate(repeatEndDate);
+  const formattedCheckpoints = formatCheckpointsInput(checkpoints);
+  const reminderSettings = buildReminderSettingsFromInput(reminder, dueDateTime);
 
   const assignedUser = targetUser || ctx.user;
   const assignedName = assignedUser.name || assignedUser.email || 'User';
@@ -289,8 +326,8 @@ function buildTaskFields(args, targetUser, ctx, extraOverrides = {}) {
     overallStatus: finalStatus,
     isActive: true,
     isRecurring,
-    repeatPattern: isRecurring ? repeatPattern : 'none',
-    repeatDays: Array.isArray(repeatDays) ? repeatDays : [],
+    repeatPattern: isRecurring ? normalizedPattern : 'none',
+    repeatDays: normalizedDays,
     recurrenceEndDate,
     reminderSettings,
     checkpoints: formattedCheckpoints,
@@ -1337,7 +1374,7 @@ const taskTools = [
 
   {
     name: 'update_task',
-    description: 'Updates an existing personal task or project task: due date/time, status, priority, title, description, checkpoints, or attaches files. Use this when the user asks to change or set due time (e.g. "time - 7:20 pm"), due date, priority, status, details, or attach files to an existing task.',
+    description: 'Updates an existing personal task or project task: due date/time, status, priority, title, description, reminder schedule (e.g. "every 30 min", "hourly", "none"), repeat/recurrence (repeatPattern, repeatDays, repeatEndDate), checkpoints, or attaches files.',
     parameters: {
       type: 'object',
       properties: {
@@ -1357,6 +1394,11 @@ const taskTools = [
         },
         title: { type: 'string', description: 'New title' },
         description: { type: 'string', description: 'New description' },
+        reminder: { type: 'string', description: 'Reminder schedule (e.g. "halfHourly", "every 30 min", "hourly", "beforeDue", or "none" to disable)' },
+        repeatPattern: { type: 'string', enum: ['none', 'daily', 'weekly', 'monthly', 'yearly'], description: 'Recurrence frequency (use "weekly" when repeatDays are specified)' },
+        repeatDays: { type: 'array', items: { type: 'string' }, description: 'Repeat days (e.g. ["Monday", "Tuesday"])' },
+        repeatEndDate: { type: 'string', description: 'End date for recurring task (YYYY-MM-DD or DD-MM-YYYY, e.g. "2026-12-02" or "2-12-2026")' },
+        checkpoints: { type: 'array', items: { type: 'string' }, description: 'Updated checkpoints / checklist items' },
         attachmentPaths: { type: 'array', items: { type: 'string' }, description: 'Local file/image paths or ["latest_screenshot"]' },
         filePath: { type: 'string', description: 'Single local file path or "latest_screenshot"' },
         hasAttachment: { type: 'boolean', description: 'Set to true if user attached or pasted an image in chat' },
@@ -1365,7 +1407,25 @@ const taskTools = [
     },
     permissionCheck: () => true,
     handler: async (args, ctx) => {
-      const { taskId, taskTitle, assigneeNameOrEmail, dueDateTime, status, priority, title, description, attachmentPaths, filePath, hasAttachment, remarks = '' } = args;
+      const {
+        taskId,
+        taskTitle,
+        assigneeNameOrEmail,
+        dueDateTime,
+        status,
+        priority,
+        title,
+        description,
+        reminder,
+        repeatPattern,
+        repeatDays,
+        repeatEndDate,
+        checkpoints,
+        attachmentPaths,
+        filePath,
+        hasAttachment,
+        remarks = ''
+      } = args;
 
       const found = await findTaskOrProjectTask({
         taskId,
@@ -1397,6 +1457,12 @@ const taskTools = [
         if (description) subTask.description = description.trim();
         if (remarks) subTask.remarks = String(remarks).trim();
         if (status) subTask.status = normalizeStatusForModel(status, true);
+        if (reminder !== undefined) {
+          subTask.reminderSettings = buildReminderSettingsFromInput(reminder, subTask.dueDateTime || subTask.dueDate);
+        }
+        if (Array.isArray(checkpoints)) {
+          subTask.checkpoints = formatCheckpointsInput(checkpoints);
+        }
 
         await project.save();
 
@@ -1412,6 +1478,9 @@ const taskTools = [
             overallStatus: activeStatus,
             priority: subTask.priority,
             dueDateTime: subTask.dueDateTime || subTask.dueDate,
+            reminderEnabled: Boolean(subTask.reminderSettings?.enabled),
+            reminderSettings: subTask.reminderSettings,
+            checkpointsCount: subTask.checkpoints?.length || 0,
             attachmentsCount: subTask.pdfFile?.filename ? 1 : 0,
             attachments: subTask.pdfFile?.filename ? [subTask.pdfFile.filename] : []
           }
@@ -1443,6 +1512,37 @@ const taskTools = [
 
       if (description) {
         task.description = description.trim();
+      }
+
+      if (reminder !== undefined) {
+        task.reminderSettings = buildReminderSettingsFromInput(reminder, task.dueDateTime);
+      }
+
+      if (repeatPattern !== undefined || repeatDays !== undefined || repeatEndDate !== undefined) {
+        const nextDays = repeatDays !== undefined
+          ? (normalizeRepeatDays ? normalizeRepeatDays(repeatDays) : (Array.isArray(repeatDays) ? repeatDays : []))
+          : (task.repeatDays || []);
+        const rawPattern = repeatPattern !== undefined
+          ? repeatPattern
+          : (task.repeatPattern && task.repeatPattern !== 'none'
+              ? task.repeatPattern
+              : (nextDays.length > 0 ? 'weekly' : 'daily'));
+        const normalizedPattern = normalizeRepeatPattern ? normalizeRepeatPattern(rawPattern) : String(rawPattern || 'none').toLowerCase();
+        const isRecurring = Boolean(normalizedPattern && normalizedPattern !== 'none');
+
+        task.isRecurring = isRecurring;
+        task.repeatPattern = isRecurring ? normalizedPattern : 'none';
+        task.repeatDays = isRecurring ? nextDays : [];
+
+        if (repeatEndDate !== undefined) {
+          task.recurrenceEndDate = isRecurring ? parseFlexibleDate(repeatEndDate) : null;
+        } else if (!isRecurring) {
+          task.recurrenceEndDate = null;
+        }
+      }
+
+      if (Array.isArray(checkpoints)) {
+        task.checkpoints = formatCheckpointsInput(checkpoints);
       }
 
       if (attachmentPaths || filePath || hasAttachment) {
@@ -1479,7 +1579,7 @@ const taskTools = [
 
       return {
         success: true,
-        message: `Task '${task.title}' updated successfully. Status: ${activeStatus}, Due Date/Time: ${task.dueDateTime ? task.dueDateTime.toISOString() : 'N/A'}, Total Attachments: ${task.files?.length || 0}`,
+        message: `Task '${task.title}' updated successfully. Status: ${activeStatus}, Due Date/Time: ${task.dueDateTime ? task.dueDateTime.toISOString() : 'N/A'}, Reminder: ${task.reminderSettings?.enabled ? (task.reminderSettings.repeatIntervalMinutes ? `Every ${task.reminderSettings.repeatIntervalMinutes} mins` : 'Enabled') : 'None'}, Repeat: ${task.isRecurring ? `${task.repeatPattern}${task.repeatDays?.length ? ` (${task.repeatDays.join(', ')})` : ''}` : 'none'}`,
         task: {
           id: task._id,
           title: task.title,
@@ -1487,6 +1587,13 @@ const taskTools = [
           overallStatus: activeStatus,
           priority: task.priority,
           dueDateTime: task.dueDateTime,
+          isRecurring: Boolean(task.isRecurring),
+          repeatPattern: task.repeatPattern || 'none',
+          repeatDays: task.repeatDays || [],
+          repeatEndDate: task.recurrenceEndDate || null,
+          reminderEnabled: Boolean(task.reminderSettings?.enabled),
+          reminderSettings: task.reminderSettings,
+          checkpointsCount: task.checkpoints?.length || 0,
           attachmentsCount: task.files?.length || 0,
           attachments: (task.files || []).map(f => f.originalName)
         }

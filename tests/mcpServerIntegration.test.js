@@ -318,6 +318,39 @@ test('CIIS MCP Server Architecture, Security & Tool Gating Tests', async (t) => 
     }
   });
 
+  // 12. update_task Reminder, Repeat Schedule (DD-MM-YYYY) & Checkpoints
+  await t.test('Execution: update_task updates reminderSettings, repeatPattern/repeatDays/repeatEndDate, and checkpoints', async () => {
+    const created = await executeTool('create_personal_task', {
+      title: '__MCP_Update_Reminder_Repeat__',
+      confirmed: true
+    }, empAuth);
+
+    try {
+      const updated = await executeTool('update_task', {
+        taskId: created.task.id.toString(),
+        reminder: 'every 30 min',
+        repeatPattern: 'weekly',
+        repeatDays: ['monday', 'tuesday'],
+        repeatEndDate: '2-12-2026',
+        checkpoints: ['Step 1', 'Step 2']
+      }, empAuth);
+
+      assert.strictEqual(updated.success, true);
+      assert.strictEqual(updated.task.reminderEnabled, true);
+      assert.strictEqual(updated.task.reminderSettings.repeatIntervalMinutes, 30);
+      assert.strictEqual(updated.task.isRecurring, true);
+      assert.strictEqual(updated.task.repeatPattern, 'weekly');
+      assert.strictEqual(updated.task.repeatDays.length, 2);
+      assert.strictEqual(updated.task.checkpointsCount, 2);
+      const endDt = new Date(updated.task.repeatEndDate);
+      assert.strictEqual(endDt.getFullYear(), 2026);
+      assert.strictEqual(endDt.getMonth(), 11); // December (0-indexed)
+      assert.strictEqual(endDt.getDate(), 2);
+    } finally {
+      await Task.deleteOne({ _id: created.task.id });
+    }
+  });
+
   // Cleanup test API keys
   await ApiKey.deleteMany({ _id: { $in: [adminKeyDoc._id, empKeyDoc._id] } });
   await mongoose.disconnect();
