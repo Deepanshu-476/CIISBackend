@@ -428,7 +428,13 @@ function findReferencedClient(text, clients = [], draft = null) {
   }
 
   // PASS 3: Word-boundary Match on Company Name (excluding generic placeholder words like 'test', 'sample', 'ciis', 'ai')
-  const genericCompanyWords = new Set(['test', 'test2', 'demo', 'sample', 'abc', 'xyz', 'company', 'corp', 'solutions', 'technologies', 'services', 'ciis', 'network', 'ai', 'assistant', 'crm', 'testing', 'techsoft']);
+  const genericCompanyWords = new Set([
+    'test', 'test2', 'demo', 'sample', 'abc', 'xyz', 'company', 'corp', 'solutions', 'technologies', 'services',
+    'ciis', 'network', 'ai', 'assistant', 'crm', 'testing', 'techsoft', 'live', 'issue', 'issues', 'fix', 'fixing',
+    'app', 'apps', 'task', 'tasks', 'portal', 'work', 'team', 'project', 'projects', 'digital', 'online', 'media',
+    'labs', 'infotech', 'global', 'india', 'design', 'marketing', 'sales', 'agency', 'studio', 'software', 'web'
+  ]);
+  const mentionsClientOrCompany = /\b(?:client|cleint|clint|company|firm|org|plan|subscription|service|ग्राहक)\b/i.test(text);
   for (const c of clients) {
     const compName = (c.company || '').trim();
     if (!compName || compName.length < 3) continue;
@@ -442,10 +448,18 @@ function findReferencedClient(text, clients = [], draft = null) {
     if (compRegex.test(text)) return c;
   }
 
-  // PASS 4: Token match on non-generic Company Name
+  // PASS 4: Token match on non-generic Company Name (require explicit client/company context if message is a personal/general task command)
+  const genericTokenStopWords = new Set([
+    ...genericCompanyWords,
+    'pvt', 'ltd', 'inc', 'tech', 'private', 'limited', 'enterprises', 'group', 'international', 'systems', 'consultancy'
+  ]);
   for (const c of clients) {
     const compName = (c.company || '').trim();
-    const tokens = compName.split(/[\s,.-]+/).filter(t => t.length >= 3 && !['solutions', 'pvt', 'ltd', 'inc', 'tech', 'technologies', 'private', 'limited', 'services', 'corp', 'company', 'test', 'demo', 'sample', 'ciis', 'network', 'ai', 'assistant', 'crm', 'testing', 'techsoft'].includes(t.toLowerCase()));
+    if (!compName) continue;
+    const tokens = compName.split(/[\s,.-]+/).filter(t => t.length >= 4 && !genericTokenStopWords.has(t.toLowerCase()));
+    if (tokens.length === 0) continue;
+    const isTaskMsgWithoutClient = /\b(?:task|tasks|taks|taask)\b/i.test(text) && !mentionsClientOrCompany;
+    if (isTaskMsgWithoutClient) continue;
     for (const t of tokens) {
       const reg = new RegExp('(?:^|[^a-zA-Z0-9])' + escapeRegex(t) + '(?:[^a-zA-Z0-9]|$)', 'i');
       if (reg.test(text)) return c;
@@ -2789,21 +2803,21 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   // e.g. "hlo1 task ko edit karke priority high kardo"
   let taskCandidate = null;
 
-  // Pattern A: "change the status of <task> to <status>" / "change status of <task> make it <status>"
-  const engStatusOfMatch = commandWithoutRemark.match(/\b(?:change|update|set)?\s*(?:the\s+)?(?:status|priority)\s+of\s+(.+?)(?:\s+task)?\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
+  // Pattern A: "change the status of (the task) <task> (task) to <status>"
+  const engStatusOfMatch = commandWithoutRemark.match(/\b(?:change|update|set)?\s*(?:the\s+)?(?:status|priority)\s+of\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
   if (engStatusOfMatch && engStatusOfMatch[1]) {
     taskCandidate = engStatusOfMatch[1].trim();
   }
 
   // An explicit transition can put the task directly before "from".
   if (!taskCandidate && isTransition) {
-    const transitionTask = commandWithoutRemark.match(/\b(?:move|switch|change|update)\s+(?:the\s+)?(.+?)\s+to\s+(?:pending|in[- ]progress|on[- ]?hold|completed)\b/i);
+    const transitionTask = commandWithoutRemark.match(/\b(?:move|switch|change|update)\s+(?:the\s+)?(?:task\s+)?(.+?)\s+to\s+(?:pending|in[- ]progress|on[- ]?hold|completed)\b/i);
     if (transitionTask && !/\s(?:status|priority)$/i.test(transitionTask[1])) taskCandidate = transitionTask[1];
   }
 
   // Pattern B: "mark <task> (task) as <status>" / "make <task> (task) <status>"
   if (!taskCandidate) {
-    const markMatch = commandWithoutRemark.match(/\b(?:mark|set|make)\s+(?:task\s+)?(.+?)(?:\s+task)?\s+(?:as|to)?\s*(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)\b/i);
+    const markMatch = commandWithoutRemark.match(/\b(?:mark|set|make)\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:as|to)?\s*(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)\b/i);
     if (markMatch && markMatch[1]) {
       const cand = markMatch[1].trim();
       if (!['it', 'the', 'this', 'that', 'task'].includes(cand.toLowerCase())) {
@@ -2812,9 +2826,9 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
   }
 
-  // Pattern C: "change <task> (task) status to <status>" / "update <task> (task) status to <status>"
+  // Pattern C: "change (task) <task> (task) status to <status>" / "update <task> (task) status to <status>"
   if (!taskCandidate) {
-    const changeMatch = commandWithoutRemark.match(/\b(?:change|update|set)\s+(?:the\s+)?(.+?)(?:\s+task)?\s+(?:status|priority)\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
+    const changeMatch = commandWithoutRemark.match(/\b(?:change|update|set)\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:status|priority)\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
     if (changeMatch && changeMatch[1]) {
       taskCandidate = changeMatch[1].trim();
     }
@@ -2878,16 +2892,62 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   }
 
   if (taskCandidate) {
+    if (matchedClient) {
+      const cName = matchedClient.client || matchedClient.name;
+      if (cName) taskCandidate = taskCandidate.replace(new RegExp(`\\b${escapeRegex(cName)}\\b`, 'gi'), ' ');
+      if (matchedClient.company) taskCandidate = taskCandidate.replace(new RegExp(`\\b${escapeRegex(matchedClient.company)}\\b`, 'gi'), ' ');
+      taskCandidate = taskCandidate.replace(/\b(?:client|cleint)\b/gi, ' ');
+    }
+    if (matchedService) {
+      taskCandidate = taskCandidate.replace(new RegExp(escapeRegex(matchedService), 'gi'), ' ');
+    }
     taskCandidate = taskCandidate
       .replace(/^(.+?)\s+project\s+(?:ke|ki|ka|kai|mein|me|in)\s+/i, '')
-      .replace(/^(?:the|of|a|an|my|mere|apne|this|that)\s+/i, '')
-      .replace(/^(?:the|of|a|an|my|mere|apne|this|that)\s+/i, '')
-      .replace(/\s+(?:task\s+)?(?:in|for|of)\s+(?:the\s+)?(.+?)\s+project$/i, '')
-      .replace(/\s+project$/i, '')
-      .replace(/\s+(?:task|kam|kaam)$/i, '')
-      .replace(/^["']|["']$/g, '')
+      .replace(/\s+/g, ' ')
       .trim();
+    let prevCand;
+    do {
+      prevCand = taskCandidate;
+      taskCandidate = taskCandidate
+        .replace(/^(?:the|of|a|an|my|our|mere|meri|mera|apna|apne|this|that|task|taks|tasks|kam|kaam|naam|name|titled|called|for|ke|ki|ka)\s+/i, '')
+        .replace(/\s+(?:task|taks|tasks|kam|kaam)$/i, '')
+        .replace(/\s+(?:task\s+)?(?:in|for|of)\s+(?:the\s+)?(.+?)\s+project$/i, '')
+        .replace(/\s+project$/i, '')
+        .replace(/^["']|["']$/g, '')
+        .trim();
+    } while (taskCandidate && taskCandidate !== prevCand);
   }
+
+  const SEARCH_STOP_WORDS = new Set(['the', 'of', 'a', 'an', 'in', 'on', 'for', 'to', 'and', 'or', 'is', 'my', 'task', 'tasks', 'ka', 'ki', 'ke', 'ko', 'mein', 'me']);
+  const scoreTitleMatch = (title, query) => {
+    const tLow = String(title || '').trim().toLowerCase();
+    const qLow = String(query || '').trim().toLowerCase();
+    if (!tLow || !qLow) return 0;
+    if (tLow === qLow) return 100;
+    if (tLow.includes(qLow)) return 85;
+    const qTokens = qLow.split(/\s+/).filter(w => w.length >= 2 && !SEARCH_STOP_WORDS.has(w));
+    const tTokens = tLow.split(/\s+/).filter(w => w.length >= 2 && !SEARCH_STOP_WORDS.has(w));
+    if (qTokens.length >= 2 && tTokens.length > 0) {
+      const matched = qTokens.filter(qt => tTokens.some(tt => tt === qt || tt.includes(qt) || qt.includes(tt)));
+      const ratio = matched.length / qTokens.length;
+      if (ratio >= 0.75 && matched.length >= 2) {
+        return Math.round(55 + ratio * 25);
+      }
+    }
+    return 0;
+  };
+  const pickBestScoredMatch = (items, getTitle) => {
+    let best = null;
+    let bestScore = 0;
+    for (const item of items) {
+      const sc = scoreTitleMatch(getTitle(item), taskCandidate);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = item;
+      }
+    }
+    return bestScore >= 60 ? best : null;
+  };
 
   const isDbReady = Boolean(mongoose && mongoose.connection && mongoose.connection.readyState === 1);
   const isValidObjectId = (id) => Boolean(id && mongoose && mongoose.Types && mongoose.Types.ObjectId && mongoose.Types.ObjectId.isValid(id));
@@ -2968,10 +3028,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   // 1. FIRST PRIORITY: Personal / Assigned Tasks (TaskModel & deps.tasks)
   // Check memory mock for Task (deps.tasks)
   if (!updatedDoc && Array.isArray(deps.tasks)) {
-    const tTask = deps.tasks.find(t => {
-      if (taskCandidate) return String(t.title || t.name).toLowerCase().includes(taskCandidate.toLowerCase());
-      return false;
-    });
+    const tTask = pickBestScoredMatch(deps.tasks, t => t.title || t.name);
     if (tTask) {
       applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
       if (editTitle) tTask.title = editTitle;
@@ -2984,15 +3041,33 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
   }
 
-  // Live DB search for general TaskModel:
+  // Live DB search for general TaskModel (prefer user's own / assigned tasks, with token fallback):
   if (!updatedDoc && isDbReady && TaskModel && typeof TaskModel.findOne === 'function') {
     try {
-      const tQuery = {
+      const baseQuery = {
         isActive: { $ne: false },
-        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {}),
-        title: { $regex: new RegExp(escapeRegex(taskCandidate), 'i') }
+        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
       };
-      const tTask = await TaskModel.findOne(tQuery).sort({ createdAt: -1 });
+      const userScopeQuery = userId ? {
+        ...baseQuery,
+        $or: [
+          { createdBy: userId },
+          { assignedUsers: userId },
+          { assignedUser: userId },
+          { 'assignedUsers.user': userId },
+          { user: userId }
+        ]
+      } : baseQuery;
+
+      const titleRegex = new RegExp(escapeRegex(taskCandidate), 'i');
+      let tTask = await TaskModel.findOne({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 });
+      if (!tTask && typeof TaskModel.find === 'function') {
+        const recentOwn = await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
+        tTask = pickBestScoredMatch(recentOwn, t => t.title || t.name);
+      }
+      if (!tTask && userId) {
+        tTask = await TaskModel.findOne({ ...baseQuery, title: titleRegex }).sort({ createdAt: -1 });
+      }
       if (tTask) {
         applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
         if (editTitle) tTask.title = editTitle;
@@ -3142,7 +3217,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       const projList = context.accessibleProjects || deps.accessibleProjects || [];
       for (const p of projList) {
         if (Array.isArray(p.tasks)) {
-          const foundTask = p.tasks.find(t => taskCandidate && String(t.title || t.name).toLowerCase().includes(taskCandidate.toLowerCase()));
+          const foundTask = pickBestScoredMatch(p.tasks, t => t.title || t.name);
           if (foundTask) {
             if (targetPriority) foundTask.priority = targetPriority.toLowerCase();
             if (targetStatus) foundTask.status = targetStatus.toLowerCase();
@@ -3242,7 +3317,9 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
 
     const isProjTask = Boolean(updatedDoc.projectName || updatedDoc.projectId);
     const projIdStr = String(updatedDoc.projectId || '');
-    const clientInfo = matchedClient ? ` (Client: **${matchedClient.client || matchedClient.name}**)` : (updatedDoc.projectName ? ` (Project: **${updatedDoc.projectName}**)` : '');
+    const clientInfo = (isClientTask && matchedClient)
+      ? ` (Client: **${matchedClient.client || matchedClient.name}**)`
+      : (isProjTask && updatedDoc.projectName ? ` (Project: **${updatedDoc.projectName}**)` : '');
 
     let rep = isEn
       ? `Task **"${taskTitle}"**${clientInfo} has been successfully updated with ${changeDetailsEn}! ✅`
