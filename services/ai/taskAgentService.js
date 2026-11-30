@@ -836,7 +836,7 @@ function isCrmTaskUpdate(text) {
     /\b(?:create|banao|bana\s*do|banayein|add|naya|nayi|naye|new)\s*(?:a\s+|an\s+|the\s+|my\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan)\b/i.test(clean) ||
     /\b(?:personal\s+task|self\s+task|mera\s+task|apna\s+task)\s*(?:create|banao|bana\s*do|banayein)\b/i.test(clean) ||
     /(?:मेरा|मेरी|मेरे|अपना|अपने)\s*(?:पर्सनल\s*)?टास्क\s*(?:क्रिएट|बनाओ|बना\s*दो|बनाएं|करो)/iu.test(clean) ||
-    /(?:टास्क\s*का\s*नाम|task\s*ka\s*naam|task\s*name)\b/i.test(clean) ||
+    /(?:टास्क\s*का\s*नाम|\btask\s+(?:ka\s+)?(?:naam|name|title)\b)/i.test(clean) ||
     /\b(?:create\s+task|create\s+project|create\s+client|create\s+plan)\b/i.test(clean) ||
     /\b(?:personal\s+task\s+create|task\s+create\s+karo)\b/i.test(clean)
   );
@@ -852,7 +852,8 @@ function isCrmTaskUpdate(text) {
 
   const explicitTransition = TASK_STATUS_TRANSITION.test(clean) &&
     /\b(?:move|change|update|set|switch|kar\s*do|karo|badlo)\b/i.test(clean);
-  return explicitTransition || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
+  const namedStatusChange = /^(?:mark|set|make)\s+.+?\s+(?:(?:as|to)\s+)?(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)[\s.!?]*$/i.test(clean);
+  return explicitTransition || namedStatusChange || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
 }
 
 function getIstDayRange(now = new Date()) {
@@ -1058,7 +1059,7 @@ function isActionOrCreationCommand(text) {
     /\b(?:create|banao|bana\s*do|banayein|add|naya|nayi|naye|new)\s*(?:a\s+|an\s+|the\s+|my\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:personal\s+|self\s+|client\s+)?(?:task|project|client|plan)\b/i.test(clean) ||
     /\b(?:personal\s+task|self\s+task|client\s+task|mera\s+task|apna\s+task)\s*(?:create|banao|bana\s*do|banayein)\b/i.test(clean) ||
     /(?:मेरा|मेरी|मेरे|अपना|अपने)\s*(?:पर्सनल\s*)?टास्क\s*(?:क्रिएट|बनाओ|बना\s*दो|बनाएं|करो)/iu.test(clean) ||
-    /(?:टास्क\s*का\s*नाम|task\s*ka\s*naam|task\s*name)\b/i.test(clean) ||
+    /(?:टास्क\s*का\s*नाम|\btask\s+(?:ka\s+)?(?:naam|name|title)\b)/i.test(clean) ||
     /\b(?:create\s+task|create\s+project|create\s+client|create\s+plan|create\s+client\s+task)\b/i.test(clean) ||
     /\b(?:personal\s+task\s+create|task\s+create\s+karo|client\s+task\s+create)\b/i.test(clean)
   );
@@ -2944,6 +2945,8 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       if (sc > bestScore) {
         bestScore = sc;
         best = item;
+      } else if (sc === bestScore) {
+        best = null;
       }
     }
     return bestScore >= 60 ? best : null;
@@ -3042,13 +3045,13 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   }
 
   // Live DB search for general TaskModel (prefer user's own / assigned tasks, with token fallback):
-  if (!updatedDoc && isDbReady && TaskModel && typeof TaskModel.findOne === 'function') {
+  if (!updatedDoc && isDbReady && userId && companyCodeFilter && typeof TaskModel?.find === 'function') {
     try {
       const baseQuery = {
         isActive: { $ne: false },
-        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
+        companyCode: companyCodeFilter
       };
-      const userScopeQuery = userId ? {
+      const userScopeQuery = {
         ...baseQuery,
         $or: [
           { createdBy: userId },
@@ -3057,16 +3060,18 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
           { 'assignedUsers.user': userId },
           { user: userId }
         ]
-      } : baseQuery;
+      };
 
       const titleRegex = new RegExp(escapeRegex(taskCandidate), 'i');
-      let tTask = await TaskModel.findOne({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 });
-      if (!tTask && typeof TaskModel.find === 'function') {
-        const recentOwn = await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
-        tTask = pickBestScoredMatch(recentOwn, t => t.title || t.name);
-      }
-      if (!tTask && userId) {
-        tTask = await TaskModel.findOne({ ...baseQuery, title: titleRegex }).sort({ createdAt: -1 });
+      const namedOwn = await TaskModel.find({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 }).limit(80);
+      const ownCandidates = namedOwn.length
+        ? namedOwn
+        : await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
+      let tTask = pickBestScoredMatch(ownCandidates, t => t.title || t.name);
+      if (!tTask && context.scope?.isOwner && !ownCandidates.some(t => scoreTitleMatch(t.title || t.name, taskCandidate))) {
+        const exactTitle = new RegExp(`^${escapeRegex(taskCandidate)}$`, 'i');
+        const companyMatches = await TaskModel.find({ ...baseQuery, title: exactTitle }).limit(2);
+        tTask = pickBestScoredMatch(companyMatches, t => t.title || t.name);
       }
       if (tTask) {
         applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
@@ -4908,6 +4913,7 @@ const lastAskedField = currentDraft.asked.length > 0
             case 'set_team_members': {
         actionHandled = true;
         const rawMembers = Array.isArray(action.members) ? action.members : [];
+        const rawUserIds = Array.isArray(action.userIds) ? action.userIds : [];
         let compUsers = deps.companyUsers || [];
         if ((!compUsers || compUsers.length === 0) && mongoose?.connection?.readyState === 1 && (deps.User || mongoose.models.User)) {
           try {
@@ -4917,8 +4923,11 @@ const lastAskedField = currentDraft.asked.length > 0
           } catch {}
         }
         const addedList = [];
-        rawMembers.forEach(m => {
-          const mId = typeof m === 'object' ? String(m.id || m._id || m.userId || '') : '';
+        const seenMemberKeys = new Set();
+        rawMembers.forEach((m, idx) => {
+          const mId = typeof m === 'object'
+            ? String(m.id || m._id || m.userId || rawUserIds[idx] || '')
+            : String(rawUserIds[idx] || '');
           const mName = typeof m === 'object' ? (m.name || m.label || '') : String(m);
           const matchedUser = (compUsers || []).find(u =>
             (mId && String(u._id || u.id) === mId) ||
@@ -4926,7 +4935,9 @@ const lastAskedField = currentDraft.asked.length > 0
           );
           const finalName = matchedUser?.name || mName;
           const finalId = String(matchedUser?._id || matchedUser?.id || mId || '');
-          if (finalName) {
+          const dedupeKey = finalId || finalName.toLowerCase();
+          if (finalName && !seenMemberKeys.has(dedupeKey)) {
+            seenMemberKeys.add(dedupeKey);
             addedList.push({
               id: finalId,
               name: finalName,
@@ -4951,6 +4962,19 @@ const lastAskedField = currentDraft.asked.length > 0
         } else if (currentDraft.intent === 'task_assigned_user') {
           currentDraft.assignees = addedList;
           currentDraft.assignedUsers = addedList.map(m => m.id).filter(Boolean);
+          currentDraft.assigneeLedger = addedList.map(m => ({
+            rawName: m.name,
+            displayName: m.name,
+            userId: m.id,
+            status: 'resolved',
+            user: {
+              id: m.id,
+              _id: m.id,
+              name: m.name,
+              label: m.label,
+              department: m.department,
+            },
+          }));
           if (addedList.length > 0) {
             currentDraft.assigneeId = addedList[0].id;
             currentDraft.assigneeName = addedList.map(m => m.name).join(', ');
@@ -6228,6 +6252,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
+  const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     (currentDraft.title && String(currentDraft.title).trim()) ||
@@ -6371,7 +6396,7 @@ const lastAskedField = currentDraft.asked.length > 0
   // NATURAL LANGUAGE REPORT EXPORT HANDLER (Attendance, Tasks, Projects, Clients)
   // Evaluated before chit-chat, CRM queries, or Groq deflection
   // --------------------------------------------------------------------------
-  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
+  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
     isCrmTaskUpdate(trimmedMessage);
   if (!actionHandled && trimmedMessage && !explicitTaskUpdate && isExportQuery(trimmedMessage) && !isDraftInProgress) {
     try {
@@ -6478,7 +6503,7 @@ const lastAskedField = currentDraft.asked.length > 0
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 3: Intelligent CRM Read Queries (tasks, projects, clients)
   // --------------------------------------------------------------------------
-  if (!actionHandled && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
+  if (!actionHandled && !explicitTaskUpdate && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
     const crmResult = await handleCrmQuery(trimmedMessage, req, deps, userLang, {
       accessibleProjects,
       accessibleClients,
@@ -7636,7 +7661,8 @@ const lastAskedField = currentDraft.asked.length > 0
   }
 
   // Permission enforcement: if user cannot assign others, force to self_task
-  if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user') && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
+  const requestsPersonalTaskAssignment = currentDraft.intent === 'self_task' && !actionHandled && !isDraftInProgress && isExplicitAssignCommand;
+  if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user' || requestsPersonalTaskAssignment) && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
     currentDraft.taskFor = 'self';
     currentDraft.wantsOthers = false;
     currentDraft.intent = 'self_task';
@@ -7646,7 +7672,10 @@ const lastAskedField = currentDraft.asked.length > 0
     currentDraft.assignees = [];
     currentDraft.assignedUsers = [];
     currentDraft.pendingAssigneeNames = [];
-    notices.push('Aapko dusron ko task assign karne ki permission nahi hai, isliye ye aapke liye banaunga.');
+    currentDraft.assigneeLedger = [];
+    notices.push(userLang === 'en'
+      ? 'You don’t have permission to assign tasks to others. This draft is for a personal task.'
+      : 'Aapko dusron ko task assign karne ki permission nahi hai, isliye ye draft personal task ke liye hai.');
   }
 
   // -------------------------------------------------------------
@@ -9555,7 +9584,6 @@ const lastAskedField = currentDraft.asked.length > 0
         ].includes(currentDraft.intent);
 
         if (!isNonPersonalTaskIntent) {
-          const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
           const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
           const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
           if (currentDraft.assigneeName && canAssignOthers && currentDraft.intent === 'self_task' && isExplicitAssignCommand) {
@@ -10150,7 +10178,6 @@ const lastAskedField = currentDraft.asked.length > 0
     }
   } else if ((currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan') || ((currentDraft.intent === 'create_project' || currentDraft.intent === 'create_client') && (currentDraft.asked.includes('members') || currentDraft.asked.includes('projectManager') || lastAskedField === 'members' || lastAskedField === 'projectManager' || (Array.isArray(currentDraft.assigneeLedger) && currentDraft.assigneeLedger.length > 0)))) {
     // 3c. Regular Assignee disambiguation & scope validation (self_task & task_assigned_user, or create_project members / create_client team)
-    const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
     const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
     const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
     const isSelfTask = (!hasExistingAssignee && isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self';
@@ -10986,6 +11013,11 @@ const lastAskedField = currentDraft.asked.length > 0
           ? 'Would you like to assign anyone else or click Done?'
           : 'Aur kisi ko assign karna hai ya Done dabayein?';
         speakTextHi = isEnTurn ? null : 'और किसी को assign करना है या [Done] दबाएं?';
+      } else if (isReAsk) {
+        replyText = ackPrefix + (isEnTurn
+          ? 'Please enter the employee’s full name or select them from the list.'
+          : 'Employee ka poora naam batayein ya list se chun lein.');
+        speechText = isEnTurn ? replyText : 'कर्मचारी का पूरा नाम बताएँ या सूची से चुनें।';
       } else {
         replyText = ackPrefix + (isEnTurn
           ? 'Who should this task be assigned to? Select a team member or type their name:'

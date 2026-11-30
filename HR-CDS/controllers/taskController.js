@@ -31,6 +31,7 @@ const {
   getNextRecurringDate,
   validateRecurrenceSettings,
   getIndiaDayRange,
+  stopTaskRecurrenceSeries,
 } = require('../utils/taskRecurrence');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
 const {
@@ -2376,11 +2377,7 @@ exports.updateTask = async (req, res) => {
     await task.save();
 
     if (hasRecurringUpdate && !task.isRecurring && !oldTask.recurrenceSourceId && oldTask.isRecurring) {
-      await Task.deleteMany({
-        recurrenceSourceId: task._id,
-        overallStatus: 'pending',
-        dueDateTime: { $gt: new Date() }
-      });
+      await stopTaskRecurrenceSeries({ TaskModel: Task, sourceTask: task });
     } else if (task.isRecurring && !task.recurrenceSourceId) {
       try {
         await generateRecurringOccurrences(task);
@@ -2435,32 +2432,28 @@ exports.deleteTask = async (req, res) => {
 exports.stopRecurringTask = async (req, res) => {
   try {
     const { taskId } = req.params;
-    let task = await Task.findById(taskId);
-    if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
-    if (task.recurrenceSourceId) {
-      task = await Task.findById(task.recurrenceSourceId);
-      if (!task) return res.status(404).json({ success: false, error: 'Recurring source task not found' });
+    const requestedTask = await Task.findById(taskId);
+    if (!requestedTask) return res.status(404).json({ success: false, error: 'Task not found' });
+
+    const sourceTask = requestedTask.recurrenceSourceId
+      ? await Task.findById(requestedTask.recurrenceSourceId)
+      : null;
+    const taskToStop = sourceTask || requestedTask;
+
+    const allowCompanyAllEdit = await canManageTaskFromCompanyAll(req, taskToStop);
+    if (taskToStop.createdBy.toString() !== req.user._id.toString() && !allowCompanyAllEdit) {
+      return res.status(403).json({ success: false, error: 'Not authorized' });
     }
-    const allowCompanyAllEdit = await canManageTaskFromCompanyAll(req, task);
-    if (task.createdBy.toString() !== req.user._id.toString() && !allowCompanyAllEdit) return res.status(403).json({ success: false, error: 'Not authorized' });
 
-    const oldTask = task.toObject();
-    task.isRecurring = false;
-    task.repeatPattern = 'none';
-    task.recurringPattern = 'none';
-    task.repeatDays = [];
-    task.nextRecurringDate = null;
-    task.recurrenceStoppedAt = new Date();
-    await task.save();
-
-    await Task.deleteMany({
-      recurrenceSourceId: task._id,
-      overallStatus: 'pending',
-      dueDateTime: { $gt: new Date() }
+    const oldTask = taskToStop.toObject();
+    const stoppedTask = await stopTaskRecurrenceSeries({
+      TaskModel: Task,
+      sourceTask: taskToStop,
+      requestedTask,
     });
 
-    await createActivityLog(req.user, 'recurring_task_stopped', task._id, 'Stopped recurring task', oldTask, task.toObject(), req);
-    res.json({ success: true, message: 'Repeat task stopped successfully', task });
+    await createActivityLog(req.user, 'recurring_task_stopped', taskToStop._id, 'Stopped recurring task', oldTask, taskToStop.toObject(), req);
+    res.json({ success: true, message: 'Repeat task stopped successfully', task: stoppedTask });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

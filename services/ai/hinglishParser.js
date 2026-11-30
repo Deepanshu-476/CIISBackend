@@ -1390,7 +1390,8 @@ function parseHinglishSlots(rawText, now = new Date(), referenceDate = null, las
     const d = new Date(baseTime.getTime() + 365 * 24 * 60 * 60 * 1000);
     slots.recurrenceEndDate = d.toISOString().slice(0, 10) + 'T23:59:59.999Z';
     if (!slots.repeatPattern) slots.repeatPattern = 'daily';
-  } else if (lastAskedField === 'recurrenceEndDate' || /\b(?:repeat\s*(?:end\s*date|ends?|tak)?|end\s*date|until|tak)\b/i.test(normalized)) {
+  } else if (lastAskedField === 'recurrenceEndDate' ||
+      (slots.repeatPattern === 'daily' && /\b(?:end\s*date|ends?|until|tak)\b/i.test(normalized))) {
     const explicitDateMatch = normalized.match(/\b(\d{1,2}\s*[-/.\u2013\u2014]\s*\d{1,2}\s*[-/.\u2013\u2014]\s*\d{2,4}|\d{4}\s*[-/.\u2013\u2014]\s*\d{1,2}\s*[-/.\u2013\u2014]\s*\d{1,2})\b/);
     const dateStr = explicitDateMatch ? explicitDateMatch[1] : normalized;
     const parsedDt = parseHinglishDateTime(dateStr, now);
