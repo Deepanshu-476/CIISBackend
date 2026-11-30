@@ -89,7 +89,11 @@ const loadAuthUser = async (userId) => {
 
   const user = await User.findById(userId)
     .select(AUTH_USER_FIELDS)
-    .populate('company', 'companyName companyCode logo isActive aiApiKeySource customGroqApiKey aiDailyTokenLimit aiDailyCallLimit aiDailySttLimit aiExtraTokens aiExtraCalls aiExtraStt byokDefaultEmployeeDailyTokens byokDefaultEmployeeDailyCalls selectedPlan')
+    .populate({
+      path: 'company',
+      select: 'companyName companyCode logo isActive aiApiKeySource customGroqApiKey aiDailyTokenLimit aiDailyCallLimit aiDailySttLimit aiExtraTokens aiExtraCalls aiExtraStt byokDefaultEmployeeDailyTokens byokDefaultEmployeeDailyCalls selectedPlan',
+      populate: { path: 'selectedPlan', select: 'name aiDailyTokenLimit aiDailyCallLimit aiDailySttLimit aiApiKeySource' }
+    })
     .populate('assignedBranches', 'name branchCode')
     .populate('department', 'name')
     .lean();
@@ -120,6 +124,20 @@ const loadAuthUser = async (userId) => {
 exports.invalidateAuthUser = (userId) => {
   if (userId) authUserCache.delete(String(userId));
   else authUserCache.clear();
+};
+
+exports.invalidateAuthUsersByCompany = (companyId) => {
+  if (!companyId) {
+    authUserCache.clear();
+    return;
+  }
+  const target = String(companyId);
+  for (const [k, entry] of authUserCache.entries()) {
+    const cid = entry?.value?.user?.company?._id || entry?.value?.user?.company;
+    if (cid && String(cid) === target) {
+      authUserCache.delete(k);
+    }
+  }
 };
 
 exports.protect = async (req, res, next) => {
