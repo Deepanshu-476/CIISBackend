@@ -410,4 +410,22 @@ describe('Groq Whisper Transcription Suite', () => {
       }
     );
   });
+
+  it('13. Whisper prompt sent to Groq always stays within 896-character API cap', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
+
+    let capturedPrompt = '';
+    const checkPromptFetch = async (_url, { body }) => {
+      capturedPrompt = body.get('prompt') || '';
+      return Response.json({ text: 'task create karo', language: 'hi' });
+    };
+
+    await transcribeAudio(sampleWav, { language: 'auto' }, { fetchFn: checkPromptFetch });
+    assert.ok(capturedPrompt.length > 0 && capturedPrompt.length <= 896, `Prompt length ${capturedPrompt.length} exceeds 896`);
+
+    const oversized = 'A'.repeat(1200);
+    await transcribeAudio(sampleWav, { language: 'hi' }, { fetchFn: checkPromptFetch, prompt: oversized });
+    assert.ok(capturedPrompt.length <= 896, `Overridden prompt length ${capturedPrompt.length} exceeds 896`);
+  });
 });
