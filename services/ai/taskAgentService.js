@@ -4070,7 +4070,7 @@ async function parseTaskRequest({
 
   const userId = String(req?.user?._id || req?.user?.id || '');
   const userCacheKey = `${cleanCompanyCode}:${userId}`;
-  const cachedMeta = (!deps._noCache && !deps.scope && !deps.accessibleProjects) ? getCachedTenantMeta(userCacheKey) : null;
+  const cachedMeta = (!deps._noCache && !deps.scope && !deps.getScopeInfo && !deps.companyUsers && !deps.accessibleProjects) ? getCachedTenantMeta(userCacheKey) : null;
 
   // Retrieve user scope & accessible projects in parallel (or from short-lived RAM cache)
   let scope = deps.scope || cachedMeta?.scope;
@@ -6479,7 +6479,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
+  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?assign(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|assign\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     currentDraft.pendingToolCall ||
@@ -6652,7 +6652,12 @@ const lastAskedField = currentDraft.asked.length > 0
         history: Array.isArray(req?.body?.history) ? req.body.history : currentDraft?.history,
         userLang,
         now,
-        deps,
+        deps: {
+          ...deps,
+          companyUsers: companyUsers.length > 0 ? companyUsers : deps.companyUsers,
+          accessibleProjects: accessibleProjects.length > 0 ? accessibleProjects : deps.accessibleProjects,
+          accessibleClients: accessibleClients.length > 0 ? accessibleClients : deps.accessibleClients,
+        },
       });
       if (agentResult) {
         return agentResult;
@@ -9622,16 +9627,6 @@ const lastAskedField = currentDraft.asked.length > 0
           }
 
           if (matchedPriority) {
-            currentDraft.priority = matchedPriority;
-            actionHandled = true;
-            if (!currentDraft.asked.includes('priority')) currentDraft.asked.push('priority');
-            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== 'priority');
-          } else {
-            // Unrecognized answer to priority question: STAY ON PRIORITY!
-            // Do NOT let slot filler jump back to title or corrupt draft
-            actionHandled = true;
-            const isEnTurn = (userLang === 'en');
-            const priorAskCount = currentDraft.askCounts['priority'] || 0;
             currentDraft.askCounts['priority'] = priorAskCount + 1;
 
             const fieldConfig = TASK_FIELDS.priority || {};
@@ -9923,11 +9918,11 @@ const lastAskedField = currentDraft.asked.length > 0
         if (!isNonPersonalTaskIntent) {
           const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
           const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
-          if (currentDraft.assigneeName && canAssignOthers && currentDraft.intent === 'self_task' && isExplicitAssignCommand) {
+          if ((currentDraft.assigneeName || isExplicitAssignCommand) && canAssignOthers && currentDraft.intent === 'self_task') {
             currentDraft.intent = 'task_assigned_user';
             currentDraft.taskFor = 'others';
             currentDraft.wantsOthers = true;
-          } else if (!hasExistingAssignee && ((isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || (!canAssignOthers))) {
+          } else if (!hasExistingAssignee && !isExplicitAssignCommand && ((isRepeatInstruction) || currentDraft.intent === 'self_task' || (!canAssignOthers))) {
             currentDraft.intent = 'self_task';
             currentDraft.taskFor = 'self';
             currentDraft.wantsOthers = false;
@@ -10523,7 +10518,7 @@ const lastAskedField = currentDraft.asked.length > 0
     // 3c. Regular Assignee disambiguation & scope validation (self_task & task_assigned_user, or create_project members / create_client team)
     const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
     const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
-    const isSelfTask = (!hasExistingAssignee && isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self';
+    const isSelfTask = (!isExplicitAssignCommand && !hasExistingAssignee) && (isRepeatInstruction || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self');
 
     if (isSelfTask && !isExplicitAssignCommand && !hasExistingAssignee) {
       currentDraft.assigneeName = null;

@@ -103,6 +103,62 @@ function formatToolsForGroq(mcpTools = []) {
 }
 
 /**
+ * Selects core + domain-matched tools per turn to keep Groq token footprint small and prevent 429 ITPM throttling.
+ */
+function selectToolsForTurn(mcpTools = [], message = '', currentDraft = null) {
+  if (currentDraft?.pendingToolCall?.name) {
+    const pendingName = currentDraft.pendingToolCall.name;
+    const matched = mcpTools.filter(t => t.name === pendingName || ['create_personal_task', 'assign_task', 'create_project_task', 'create_client_service_task', 'list_tasks'].includes(t.name));
+    if (matched.length > 0) return matched;
+  }
+
+  const msg = String(message || '').toLowerCase();
+  const alwaysCore = new Set([
+    'create_personal_task',
+    'assign_task',
+    'create_project',
+    'create_project_task',
+    'create_client_service_task',
+    'list_tasks',
+    'update_task_status',
+    'update_task',
+  ]);
+  const wantsTeam = /\b(?:member|team|staff|employee|assign|kisko|kaun|kon|director|list)\b|कौन|मेंबर/iu.test(msg);
+  const wantsClient = /\b(?:client|plan|service|subscription|meta|seo|web|price|package|क्लाइंट)\b/iu.test(msg);
+  const wantsAttendance = /\b(?:attend|present|absent|late|leave|half|clock|checkin|check-in|holiday)\b|हाजिरी|छुट्टी/iu.test(msg);
+  const wantsPerf = /\b(?:perform|workload|load|busy|free|productivity|report|score|rating)\b/iu.test(msg);
+  const wantsExport = /\b(?:export|excel|pdf|csv|download|sheet)\b/iu.test(msg);
+
+  return mcpTools.filter(t => {
+    if (t.name === 'preview_task' || t.name === 'attach_file_to_task') return false;
+    if (alwaysCore.has(t.name)) return true;
+    if (wantsTeam && t.name === 'list_team_members') return true;
+    if (wantsClient && ['create_client', 'create_client_plan', 'get_client_plans', 'list_client_tasks', 'list_clients_overview'].includes(t.name)) return true;
+    if (wantsAttendance && ['get_my_attendance', 'get_attendance_summary', 'get_employee_attendance'].includes(t.name)) return true;
+    if (wantsPerf && ['get_employee_performance', 'get_team_workload'].includes(t.name)) return true;
+    if (wantsExport && t.name === 'export_portal_report') return true;
+    return false;
+  });
+}
+
+function buildWorkspaceDirectoryHint(deps = {}) {
+  const parts = [];
+  if (Array.isArray(deps.companyUsers) && deps.companyUsers.length > 0) {
+    const names = deps.companyUsers.slice(0, 25).map(u => u.name || u.userName).filter(Boolean);
+    if (names.length > 0) parts.push(`Team Members: ${names.join(', ')}`);
+  }
+  if (Array.isArray(deps.accessibleProjects) && deps.accessibleProjects.length > 0) {
+    const projNames = deps.accessibleProjects.slice(0, 15).map(p => p.projectName || p.name).filter(Boolean);
+    if (projNames.length > 0) parts.push(`Projects: ${projNames.join(', ')}`);
+  }
+  if (Array.isArray(deps.accessibleClients) && deps.accessibleClients.length > 0) {
+    const clientNames = deps.accessibleClients.slice(0, 20).map(c => c.client || c.name).filter(Boolean);
+    if (clientNames.length > 0) parts.push(`Clients: ${clientNames.join(', ')}`);
+  }
+  return parts.length > 0 ? `\nWorkspace Directory (use these exact names directly without calling list_team_members first):\n${parts.join('\n')}` : '';
+}
+
+/**
  * Compacts large MCP list outputs so follow-up LLM turns stay fast and within TPM limits.
  */
 function compactToolOutputForLlm(toolName, toolOutput) {
@@ -468,7 +524,8 @@ async function runPortalAgentTurn({
   if (!agentCtx) return null;
 
   const allowedMcpTools = getAvailableTools(agentCtx);
-  const groqTools = formatToolsForGroq(allowedMcpTools);
+  const turnTools = selectToolsForTurn(allowedMcpTools, message, currentDraft);
+  const groqTools = formatToolsForGroq(turnTools);
   if (groqTools.length === 0) return null;
 
   const companyObj = req?.user?.company || null;
@@ -476,10 +533,11 @@ async function runPortalAgentTurn({
   const isEn = userLang === 'en';
   const istNow = getCurrentIstContext(now);
   const draftSummary = summarizeDraftForPrompt(currentDraft);
+  const directoryHint = buildWorkspaceDirectoryHint(deps);
 
   const systemPrompt = `You are the CIIS AI Portal Assistant chatting naturally like ChatGPT with "${userName}" (Role: ${agentCtx.permissions.role}, Company: ${agentCtx.companyCode}).
 Current IST Date/Time: ${istNow}
-Current Open State: ${draftSummary}
+Current Open State: ${draftSummary}${directoryHint}
 
 Core Instructions:
 1. Understand ANY Hinglish, Hindi, or English phrasing — including typos like "kr do", "add kr do isko", "bna do", "ta", "chaneg", "cmpltd", "ho gya".

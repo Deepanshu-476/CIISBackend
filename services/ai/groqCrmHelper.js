@@ -48,8 +48,9 @@ async function callGroqChat({
   if (isClientApiKey && (!customGroqKey || !String(customGroqKey).trim())) return null;
 
   const hasTools = Array.isArray(tools) && tools.length > 0;
+  // Prioritize higher-ITPM tool-capable models first to avoid qwen's strict 7k ITPM 429 cooldowns
   const modelsToTry = hasTools
-    ? [PRIMARY_MODEL, 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile', FALLBACK_MODEL]
+    ? ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', PRIMARY_MODEL, FALLBACK_MODEL]
     : [PRIMARY_MODEL, 'openai/gpt-oss-120b', FALLBACK_MODEL];
 
   try {

@@ -29,6 +29,107 @@ const ENGLISH_PROMPT = `CIIS CRM task and project management, create task, creat
 const BILINGUAL_PROMPT = HINGLISH_CRM_PROMPT;
 const DEFAULT_PROMPT = HINGLISH_CRM_PROMPT;
 
+const REPAIR_SKIP_WORDS = new Set([
+  'task', 'tasks', 'project', 'projects', 'client', 'clients', 'assign', 'create', 'status',
+  'pending', 'completed', 'active', 'planning', 'priority', 'medium', 'high', 'low', 'today',
+  'tomorrow', 'description', 'reminder', 'checkpoint', 'checkpoints', 'testing', 'portal',
+]);
+
+function levenshteinDist(a, b) {
+  if (a === b) return 0;
+  const m = a.length, n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  const dp = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = i - 1;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+/**
+ * Biases Whisper's decoder with real workspace member/project/client names within Groq's 880-char limit.
+ */
+function buildDynamicWhisperPrompt(basePrompt, entityNames = []) {
+  const cleanBase = String(basePrompt || HINGLISH_CRM_PROMPT).trim();
+  const names = Array.from(new Set(
+    (Array.isArray(entityNames) ? entityNames : [])
+      .map(n => String(n || '').replace(/\s+/g, ' ').trim())
+      .filter(n => n.length >= 3 && n.length <= 40)
+  ));
+  if (names.length === 0) return cleanBase.slice(0, MAX_WHISPER_PROMPT_CHARS);
+
+  const prefix = `Workspace names: ${names.slice(0, 25).join(', ')}. `;
+  const combined = `${prefix}${cleanBase}`;
+  return combined.slice(0, MAX_WHISPER_PROMPT_CHARS).trim();
+}
+
+/**
+ * Repairs common phonetic Whisper proper-noun mishears against company member/project/client names.
+ */
+function repairTranscriptEntities(text, entityNames = []) {
+  if (!text || typeof text !== 'string' || !Array.isArray(entityNames) || entityNames.length === 0) {
+    return text;
+  }
+  const cleanEntities = Array.from(new Set(
+    entityNames.map(n => String(n || '').replace(/\s+/g, ' ').trim()).filter(n => n.length >= 5)
+  )).sort((a, b) => b.length - a.length);
+
+  if (cleanEntities.length === 0) return text;
+
+  const tokens = text.split(/(\s+)/);
+  // Process n-grams of words (2-word & 3-word phrases first, then single >=5 char words)
+  const wordIndices = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (!/^\s+$/.test(tokens[i]) && tokens[i]) wordIndices.push(i);
+  }
+
+  const used = new Set();
+  for (const entity of cleanEntities) {
+    const eLow = entity.toLowerCase();
+    const eWords = eLow.split(/\s+/);
+    const n = eWords.length;
+    if (n > wordIndices.length) continue;
+
+    for (let wi = 0; wi <= wordIndices.length - n; wi++) {
+      let overlap = false;
+      for (let k = 0; k < n; k++) {
+        if (used.has(wi + k)) { overlap = true; break; }
+      }
+      if (overlap) continue;
+
+      const slice = wordIndices.slice(wi, wi + n).map(idx => tokens[idx]);
+      const rawPhrase = slice.join(' ');
+      const cleanedLower = rawPhrase.toLowerCase().replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '');
+      if (!cleanedLower || cleanedLower.length < 4) continue;
+      if (n === 1 && REPAIR_SKIP_WORDS.has(cleanedLower)) continue;
+      if (n > 1 && slice.some(w => REPAIR_SKIP_WORDS.has(w.toLowerCase().replace(/[^a-zA-Z0-9]/g, '')))) continue;
+
+      const dist = levenshteinDist(cleanedLower, eLow);
+      const maxAllowed = eLow.length >= 8 ? 2 : 1;
+      if (dist > 0 && dist <= maxAllowed) {
+        const trailingPunctMatch = slice[n - 1].match(/([.,!?]+)$/);
+        const suffix = trailingPunctMatch ? trailingPunctMatch[1] : '';
+        tokens[wordIndices[wi]] = entity + suffix;
+        for (let k = 1; k < n; k++) {
+          tokens[wordIndices[wi + k]] = '';
+          const spaceIdx = wordIndices[wi + k] - 1;
+          if (spaceIdx >= 0 && /^\s+$/.test(tokens[spaceIdx])) tokens[spaceIdx] = '';
+        }
+        for (let k = 0; k < n; k++) used.add(wi + k);
+      }
+    }
+  }
+
+  return tokens.join('').replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Maps a provider error to a standardized internal code and logs a single sanitized line.
  * Never logs API keys, audio data, or transcribed text.
@@ -359,6 +460,7 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
       resolvedPrompt = BILINGUAL_PROMPT;
     }
   }
+  resolvedPrompt = buildDynamicWhisperPrompt(resolvedPrompt, options.entityNames);
 
   const fetchFn = deps.fetchFn || globalThis.fetch;
 
@@ -463,9 +565,10 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
 
     // Check: Text sanity filter (repeated chars > 6, token repetition > 4, prompt leaks)
     const sanitizedText = sanitizeTranscript(effectiveText || rawText);
+    const repairedText = repairTranscriptEntities(sanitizedText, options.entityNames);
 
     return {
-      text: sanitizedText,
+      text: repairedText,
       duration: audioDuration,
       language: data.language,
     };
@@ -477,6 +580,8 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
 module.exports = {
   transcribeAudio,
   sanitizeTranscript,
+  buildDynamicWhisperPrompt,
+  repairTranscriptEntities,
   detectAudioFormat,
   classifyAndLogGroqError,
   getFilenameForMime,

@@ -286,4 +286,49 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.equal(budgetCalls[1].tokensUsed, 350);
     assert.equal(finalTurn.tokenUsage.percentUsed, 4);
   });
+
+  it('includes workspace directory hints and prunes niche tools so assign_task runs in 1 step', async () => {
+    let seenSystemPrompt = '';
+    let seenToolNames = [];
+
+    const res = await parseTaskRequest({
+      req: adminReq,
+      message: 'एक task बनाओ वो task Vansh test को assign करो',
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+      companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
+      accessibleProjects: [{ _id: 'p1', projectName: 'Portal Rebuild' }],
+      accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
+      callGroqChatFn: async ({ messages, tools }) => {
+        seenSystemPrompt = messages[0].content;
+        seenToolNames = tools.map(t => t.function.name);
+        return {
+          content: '',
+          toolCalls: [{
+            id: 'call_assign_direct',
+            function: {
+              name: 'assign_task',
+              arguments: JSON.stringify({
+                title: 'Checking task',
+                assigneeNameOrEmail: 'Vansh Test',
+                confirmed: false,
+              }),
+            },
+          }],
+        };
+      },
+      executeToolFn: async (_name, args) => ({
+        requiresConfirmation: true,
+        previewCard: 'Preview',
+        taskData: { ...args, confirmed: true },
+      }),
+    });
+
+    assert.match(seenSystemPrompt, /Team Members: Vansh Test/);
+    assert.match(seenSystemPrompt, /Projects: Portal Rebuild/);
+    assert.ok(!seenToolNames.includes('get_attendance_summary'));
+    assert.ok(!seenToolNames.includes('export_portal_report'));
+    assert.equal(res.status, 'ready');
+    assert.equal(res.preview.assigneeLabel, 'Vansh Test');
+  });
 });

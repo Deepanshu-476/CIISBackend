@@ -428,4 +428,19 @@ describe('Groq Whisper Transcription Suite', () => {
     await transcribeAudio(sampleWav, { language: 'hi' }, { fetchFn: checkPromptFetch, prompt: oversized });
     assert.ok(capturedPrompt.length <= 896, `Overridden prompt length ${capturedPrompt.length} exceeds 896`);
   });
+
+  it('14. Dynamic Whisper prompt includes company entities <= 880 chars and repairs phonetic mishears', () => {
+    const { buildDynamicWhisperPrompt, repairTranscriptEntities } = require('../services/ai/transcribeService');
+    const prompt = buildDynamicWhisperPrompt(null, ['Vansh Test', 'Bloom and Blush', 'Portal Rebuild']);
+    assert.ok(prompt.length <= 880);
+    assert.match(prompt, /Vansh Test/);
+    assert.match(prompt, /Bloom and Blush/);
+
+    const repaired = repairTranscriptEntities('ek task Wansh text ko assign karo for Bloom n Blush', ['Vansh Test', 'Bloom and Blush']);
+    assert.equal(repaired, 'ek task Vansh Test ko assign karo for Bloom and Blush');
+
+    // Should never corrupt normal CRM words
+    const safeNormal = repairTranscriptEntities('task pending hai status completed kardo', ['Vansh Test']);
+    assert.equal(safeNormal, 'task pending hai status completed kardo');
+  });
 });

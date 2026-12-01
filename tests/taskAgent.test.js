@@ -1545,5 +1545,32 @@ describe('AI Task Agent Suite', () => {
     assert.equal(resLlm.taskUpdated, true);
     assert.equal(taskForLlmFallback.status, 'completed');
   });
+
+  it('assigns to compound name "Vansh Test" cleanly from Devanagari "को assign करो" without defaulting to self', async () => {
+    const vanshId = String(new mongoose.Types.ObjectId());
+    const companyUsers = [
+      { _id: mockReq.user._id, name: 'Test Admin', role: 'admin', companyCode: mockReq.user.companyCode },
+      { _id: vanshId, name: 'Vansh Test', role: 'employee', companyCode: mockReq.user.companyCode },
+    ];
+    const msg = 'अच्छा अभी ने एक task बनाओ वो task Vansh test को assign करो और उसका नाम रखना checking all employee task, description रख देना उसका checking of task of all employees.';
+
+    const res1 = await parseTaskRequest({
+      req: { user: { ...mockReq.user, role: 'admin', companyRole: 'admin' } },
+      message: msg,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, isAdmin: true, hasAccess: true }),
+      companyUsers,
+      extractFn: async () => ({
+        title: 'Checking all employee task',
+        description: 'Checking of task of all employees',
+      }),
+    });
+
+    assert.equal(res1.draft.intent, 'task_assigned_user');
+    assert.equal(res1.draft.taskFor, 'others');
+    assert.equal(res1.draft.assigneeId, vanshId);
+    assert.equal(res1.draft.assigneeName, 'Vansh Test');
+  });
 });
 
