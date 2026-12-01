@@ -1206,5 +1206,91 @@ describe('AI Task Agent Suite', () => {
     assert.equal(jsonBody.draft.assignees.length, 1);
     assert.equal(jsonBody.draft.assignees[0].name, 'Gaurav Verma');
   });
+
+  it('26. Typing "Edit" manually on a ready draft enters awaitingEdit and asks what to change', async () => {
+    const readyDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Kgxitsutbk',
+      description: 'Ice fgkiguf',
+      dueDateTime: '2026-12-01T18:00:00+05:30',
+      priority: 'High',
+      status: 'In Progress',
+      priorityDays: '1',
+      reminder: false,
+      repeatPattern: 'none',
+      checkpoints: [],
+      asked: ['title', 'description', 'dueDateTime', 'priority', 'status', 'priorityDays', 'reminder', 'repeatPattern', 'checkpoints', 'attachments'],
+      skipped: ['attachments'],
+    };
+
+    const resEn = await parseTaskRequest({
+      req: mockReq,
+      message: 'Edit',
+      language: 'en',
+      draft: readyDraft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resEn.status, 'ready');
+    assert.equal(resEn.draft.awaitingEdit, true);
+    assert.match(resEn.reply, /what changes you would like to make/i);
+    assert.ok(Array.isArray(resEn.chips) && resEn.chips.some(c => c.action?.type === 'ask'));
+
+    const resHi = await parseTaskRequest({
+      req: mockReq,
+      message: 'edit karna hai',
+      language: 'hinglish',
+      draft: readyDraft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resHi.status, 'ready');
+    assert.equal(resHi.draft.awaitingEdit, true);
+    assert.match(resHi.reply, /kya changes karne hain/i);
+  });
+
+  it('27. Skip remaining and "baaki sab default" preserve existing attachmentsCount > 0', async () => {
+    const draftWithAttachment = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Attach test',
+      description: 'Check image preservation',
+      dueDateTime: '2026-12-01T18:00:00+05:30',
+      attachmentsCount: 1,
+      asked: ['title', 'description', 'dueDateTime', 'attachments'],
+      skipped: [],
+    };
+
+    const resSkipAction = await parseTaskRequest({
+      req: mockReq,
+      action: { type: 'skip_all' },
+      draft: draftWithAttachment,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resSkipAction.status, 'ready');
+    assert.equal(resSkipAction.draft.attachmentsCount, 1);
+    assert.equal(resSkipAction.preview.attachmentsCount, 1);
+
+    const resSkipText = await parseTaskRequest({
+      req: mockReq,
+      message: 'baaki sab default',
+      draft: draftWithAttachment,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resSkipText.status, 'ready');
+    assert.equal(resSkipText.draft.attachmentsCount, 1);
+    assert.equal(resSkipText.preview.attachmentsCount, 1);
+  });
 });
 

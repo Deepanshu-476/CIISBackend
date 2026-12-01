@@ -186,7 +186,7 @@ function hasExplicitFieldEditIntent(text) {
   if (/(?:title|naam|नाम|description|विवरण|डिस्क्रिप्शन|priority|प्रायोरिटी|status|स्टेटस|due|baje|बजे|time|samay|समय|date|tarikh|tareekh|तारीख|minute|min|मिनट|hour|ghanta|घंटा|reminder|रिमाइंडर|checkpoints|चेकपॉइंट|assign|project)/iu.test(clean)) {
     return true;
   }
-  if (/(?:badlo|badal|change|बदलो|बदल|set\s+karo|rakho|रखो)/iu.test(clean)) {
+  if (/(?:badlo|badal|change|edit|modify|update|बदलो|बदल|एडिट|set\s+karo|rakho|रखो)/iu.test(clean)) {
     return true;
   }
   if (/(?<![\p{L}\p{M}])(?:kal|कल|aaj|आज|tomorrow|today)(?![\p{L}\p{M}])/iu.test(clean)) {
@@ -6044,6 +6044,12 @@ const lastAskedField = currentDraft.asked.length > 0
           if (!currentDraft.skipped.includes('assignee')) currentDraft.skipped.push('assignee');
         }
         allOptional.forEach((fieldKey) => {
+          if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+            (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+            if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+            return;
+          }
           if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
           if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
             if (fieldKey === 'description') currentDraft.description = '';
@@ -7477,6 +7483,45 @@ const lastAskedField = currentDraft.asked.length > 0
     currentDraft.reminderSettings = buildReminderPayload(currentDraft.reminderSettings || currentDraft.reminder);
     const payload = FORM_REGISTRY.create_client_task.buildPayload(currentDraft, req?.user || {});
     const preview = FORM_REGISTRY.create_client_task.buildPreview(currentDraft, req?.user || {});
+
+    const clientTaskFieldKeywords = /(?:title|naam|नाम|description|विवरण|डिस्क्रिप्शन|priority|प्रायोरिटी|due|kal|कल|aaj|आज|tomorrow|today|baje|बजे|time|samay|समय|date|tareekh|tarikh|तारीख|reminder|रिमाइंडर|checkpoints|चेकपॉइंट)/iu.test(trimmedMessage);
+    if (wantsEditPrompt || (!actionHandled && detectedIntent?.type === 'confirm_no' && !clientTaskFieldKeywords)) {
+      currentDraft.awaitingEdit = true;
+      const editReply = isEn
+        ? 'Please tell me what changes you would like to make, and I will update them.'
+        : 'Ji batayein kya changes karne hain? Main kar dungi.';
+      const editChips = isEn ? [
+        { label: 'Change priority', action: { type: 'ask', field: 'priority' } },
+        { label: 'Change date/time', action: { type: 'ask', field: 'dueDateTime' } },
+        { label: 'Change reminder', action: { type: 'ask', field: 'reminder' } },
+        { label: currentDraft.clientTaskId ? 'Yes, assign it' : 'Yes, create it', action: { type: 'confirm' } },
+      ] : [
+        { label: 'Priority badlo', action: { type: 'ask', field: 'priority' } },
+        { label: 'Date/Time badlo', action: { type: 'ask', field: 'dueDateTime' } },
+        { label: 'Reminder badlo', action: { type: 'ask', field: 'reminder' } },
+        { label: currentDraft.clientTaskId ? 'Haan, assign karo' : 'Haan, create karo', action: { type: 'confirm' } },
+      ];
+      return {
+        success: true,
+        status: 'ready',
+        field: 'ready',
+        reply: editReply,
+        speech: editReply,
+        speakText: editReply,
+        draft: currentDraft,
+        missing: [],
+        chips: editChips,
+        candidates: [],
+        notices,
+        canAssignOthers: false,
+        payload,
+        preview,
+        intent: { type: 'confirm_no' },
+        meta: { model: modelName },
+      };
+    }
+
+    currentDraft.awaitingEdit = false;
 
     const readyReply = isEn
       ? (currentDraft.clientTaskId
@@ -9182,6 +9227,12 @@ const lastAskedField = currentDraft.asked.length > 0
           currentDraft.moreDetailsDone = true;
         }
         allOptional.forEach((fieldKey) => {
+          if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+            (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+            if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+            return;
+          }
           if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
           if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
             if (fieldKey === 'description') currentDraft.description = '';
@@ -9219,6 +9270,10 @@ const lastAskedField = currentDraft.asked.length > 0
           const allOptional = ['description', 'priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'checkpoints', 'attachments', 'file', 'pdfFile'];
           allOptional.forEach((f) => {
             if (currentDraft.intent === 'self_task' && f === 'description' && !currentDraft.description) return;
+            if ((f === 'attachments' || f === 'file' || f === 'pdfFile') &&
+              (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+              return;
+            }
             if (!currentDraft.skipped.includes(f)) currentDraft.skipped.push(f);
           });
         }
@@ -9660,6 +9715,12 @@ const lastAskedField = currentDraft.asked.length > 0
             ? ['priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'repeatDays', 'recurrenceEndDate', 'checkpoints', 'attachments', 'file', 'pdfFile']
             : ['description', 'priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'repeatDays', 'recurrenceEndDate', 'checkpoints', 'attachments', 'file', 'pdfFile'];
           allOptional.forEach((fieldKey) => {
+            if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+              (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+              if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+              currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+              return;
+            }
             if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
             if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
               if (fieldKey === 'description') currentDraft.description = '';

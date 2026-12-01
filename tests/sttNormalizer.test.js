@@ -179,7 +179,7 @@ describe('PART 1 & 2: STT Normalizer & Deterministic Intent Suite', () => {
         assert.ok(intent.type === 'confirm_yes' || intent.type === 'create_now');
       }
 
-      const noPhrases = ['nahi', 'no', 'ruko', 'badlo', 'रुको', 'नहीं'];
+      const noPhrases = ['nahi', 'no', 'ruko', 'badlo', 'edit', 'Edit', 'edit karna hai', 'kuch edit karna hai', 'modify', 'change', 'रुको', 'नहीं'];
       for (const p of noPhrases) {
         const intent = detectUserIntent(p);
         assert.ok(intent, `Expected intent for "${p}"`);
