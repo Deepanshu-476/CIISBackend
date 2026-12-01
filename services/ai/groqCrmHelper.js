@@ -6,6 +6,20 @@ const FALLBACK_MODEL = 'openai/gpt-oss-20b';
 
 const path = require('path');
 const { executeWithGroqFallback, getGroqApiKeys } = require('./groqKeyManager');
+const { consumeTaskBudget, getEmployeeTokenUsageSummary } = require('../../middleware/aiTaskBudget');
+
+async function trackGroqTokenUsage(req, tokensUsed, deps = {}) {
+  if (!req?.user?._id || !(Number(tokensUsed) > 0)) return null;
+  try {
+    const consumeFn = deps.consumeTaskBudget || req?._deps?.consumeTaskBudget || consumeTaskBudget;
+    await consumeFn(req, tokensUsed);
+    const summaryFn = deps.getEmployeeTokenUsageSummary || getEmployeeTokenUsageSummary;
+    if (typeof summaryFn === 'function') {
+      return await summaryFn(req.user);
+    }
+  } catch {}
+  return null;
+}
 
 function getGroqApiKey() {
   const keys = getGroqApiKeys();
@@ -125,9 +139,11 @@ async function answerWithGroqCRM({
   clientPlans = [],
   services = [],
   clientTasks = [],
-  language = 'hinglish'
+  language = 'hinglish',
+  req = null,
 }) {
-  const apiKey = getGroqApiKey();
+  const companyObj = req?.user?.company || user?.company || null;
+  const apiKey = companyObj?.aiApiKeySource === 'client' ? companyObj?.customGroqApiKey : getGroqApiKey();
   if (!apiKey || !message || typeof message !== 'string') return null;
 
   const rawName = String(user?.name || user?.userName || '').trim();
@@ -232,7 +248,20 @@ ${taskSummary}
 
 User Query: ${message}`;
 
-  return await callGroq({ systemPrompt, userMessage, maxTokens: 250, temperature: 0.2 });
+  const chatRes = await callGroqChat({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage }
+    ],
+    maxTokens: 250,
+    temperature: 0.2,
+    timeoutMs: 7000,
+    company: req?.user?.company || user?.company || null,
+  });
+  if (chatRes?.usage?.total_tokens && req) {
+    await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
+  }
+  return chatRes?.content || null;
 }
 
 const VALID_UPDATE_STATUSES = new Set(['pending', 'in progress', 'on hold', 'completed', 'planning', 'active', 'cancelled']);
@@ -247,6 +276,7 @@ async function parseCrmUpdateWithGroq({
   taskTitles = [],
   projectNames = [],
   callLlmFn = null,
+  req = null,
 }) {
   if (!message || typeof message !== 'string') return null;
   if (!callLlmFn && getGroqApiKeys().length === 0) return null;
@@ -266,9 +296,25 @@ Rules:
 Accessible Projects: ${projectList.length ? projectList.map(p => `"${p}"`).join(', ') : 'None'}
 User Message: "${message}"`;
 
-  const raw = callLlmFn
-    ? await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList })
-    : await callGroq({ systemPrompt, userMessage, maxTokens: 120, temperature: 0 });
+  let raw = null;
+  if (callLlmFn) {
+    raw = await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList });
+  } else {
+    const chatRes = await callGroqChat({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userMessage }
+      ],
+      maxTokens: 120,
+      temperature: 0,
+      timeoutMs: 7000,
+      company: req?.user?.company || null,
+    });
+    raw = chatRes?.content || null;
+    if (chatRes?.usage?.total_tokens && req) {
+      await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
+    }
+  }
   if (!raw) return null;
 
   let parsed = raw;
@@ -297,6 +343,7 @@ User Message: "${message}"`;
 module.exports = {
   callGroq,
   callGroqChat,
+  trackGroqTokenUsage,
   answerWithGroqCRM,
   parseCrmUpdateWithGroq,
 };

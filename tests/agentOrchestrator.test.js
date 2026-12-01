@@ -226,4 +226,64 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.equal(sawPermissionError, true);
     assert.match(res.reply, /permission nahi hai/i);
   });
+
+  it('tracks real Groq token usage using full req (not bare req.user) across both preview and final reply', async () => {
+    const budgetCalls = [];
+    const expectedSummary = { tokensUsed: 770, tokenLimit: 10000, percentUsed: 8 };
+
+    const previewTurn = await parseTaskRequest({
+      req: adminReq,
+      message: 'ek personal task Review Docs banao',
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+      consumeTaskBudget: async (passedReq, tokensUsed) => {
+        budgetCalls.push({ passedReq, tokensUsed });
+        return null;
+      },
+      getEmployeeTokenUsageSummary: async () => expectedSummary,
+      callGroqChatFn: async () => ({
+        content: '',
+        toolCalls: [{
+          id: 'call_p1',
+          function: {
+            name: 'create_personal_task',
+            arguments: JSON.stringify({ title: 'Review Docs', confirmed: false }),
+          },
+        }],
+        usage: { total_tokens: 420 },
+      }),
+      executeToolFn: async (_name, args) => ({
+        requiresConfirmation: true,
+        previewCard: 'Preview',
+        taskData: { ...args, confirmed: true },
+      }),
+    });
+
+    assert.equal(budgetCalls.length, 1);
+    assert.equal(budgetCalls[0].passedReq, adminReq);
+    assert.equal(budgetCalls[0].tokensUsed, 420);
+    assert.deepEqual(previewTurn.tokenUsage, expectedSummary);
+
+    const finalTurn = await parseTaskRequest({
+      req: employeeReq,
+      message: 'hloo kya task baan gya ?',
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: false, hasAccess: true }),
+      consumeTaskBudget: async (passedReq, tokensUsed) => {
+        budgetCalls.push({ passedReq, tokensUsed });
+        return null;
+      },
+      getEmployeeTokenUsageSummary: async () => ({ tokensUsed: 350, tokenLimit: 10000, percentUsed: 4 }),
+      callGroqChatFn: async () => ({
+        content: 'Haan, task ban gaya hai.',
+        toolCalls: [],
+        usage: { total_tokens: 350 },
+      }),
+    });
+
+    assert.equal(budgetCalls.length, 2);
+    assert.equal(budgetCalls[1].passedReq, employeeReq);
+    assert.equal(budgetCalls[1].tokensUsed, 350);
+    assert.equal(finalTurn.tokenUsage.percentUsed, 4);
+  });
 });

@@ -2876,6 +2876,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
         taskTitles,
         projectNames,
         callLlmFn: deps.llmUpdateFn || null,
+        req,
       });
     } catch (err) {
       console.warn('[taskAgentService] LLM task update fallback error:', err?.message || err);
@@ -6913,7 +6914,8 @@ const lastAskedField = currentDraft.asked.length > 0
         clientPlans: deps.clientPlans,
         services: deps.services,
         clientTasks: deps.clientTasks,
-        language: userLang
+        language: userLang,
+        req,
       });
 
       if (groqAnswer) {

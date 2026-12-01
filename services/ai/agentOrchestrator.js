@@ -9,9 +9,8 @@
 const mongoose = require('mongoose');
 const { buildMcpAuthContext } = require('../../mcp/auth');
 const { getAvailableTools, executeTool } = require('../../mcp/tools');
-const { callGroqChat } = require('./groqCrmHelper');
+const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
 const { getModelName } = require('./llm');
-const { consumeTaskBudget } = require('../../middleware/aiTaskBudget');
 
 const MAX_TOOL_ITERATIONS = 4;
 const MAX_HISTORY_TURNS = 8;
@@ -546,12 +545,10 @@ Core Instructions:
       const replyText = String(llmRes.content || '').trim();
       if (!replyText) return null;
 
-      let updatedTokenUsage = null;
-      if (totalTokensUsed > 0 && req?.user?._id && !deps.callGroqChatFn) {
-        try {
-          updatedTokenUsage = await consumeTaskBudget(req.user, totalTokensUsed);
-        } catch {}
-      }
+      const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
+      const updatedTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
+        ? await trackGroqTokenUsage(req, totalTokensUsed, deps)
+        : null;
 
       return {
         success: true,
@@ -617,11 +614,10 @@ Core Instructions:
               { label: 'Cancel', action: { type: 'cancel' } },
             ];
 
-        if (totalTokensUsed > 0 && req?.user?._id && !deps.callGroqChatFn) {
-          try {
-            await consumeTaskBudget(req.user, totalTokensUsed);
-          } catch {}
-        }
+        const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
+        const previewTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
+          ? await trackGroqTokenUsage(req, totalTokensUsed, deps)
+          : null;
 
         return {
           success: true,
@@ -643,6 +639,7 @@ Core Instructions:
           notices: [],
           payload: bridge.payload,
           preview: bridge.preview,
+          ...(previewTokenUsage ? { tokenUsage: previewTokenUsage } : {}),
           meta: { model: usedModel, agentic: true, totalTokens: totalTokensUsed },
         };
       }
