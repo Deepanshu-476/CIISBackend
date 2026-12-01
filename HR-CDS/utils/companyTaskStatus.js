@@ -10,6 +10,17 @@ const hasCompanyTaskWriteGrant = req => hasPageAccess(req.user, {
   paths: COMPANY_TASK_PAGES, action: req.method === 'DELETE' ? 'delete' : 'edit',
 });
 
+// Same company as the requester (company id, or company code when ids are missing).
+function isSameCompanyRecord(user, record) {
+  if (!user || !record) return false;
+  const requesterId = companyId(user);
+  const recordId = companyId(record);
+  if (requesterId && recordId) return requesterId === recordId;
+  const requesterCode = companyCode(user);
+  const recordCode = companyCode(record);
+  return Boolean(requesterCode && recordCode && requesterCode === recordCode);
+}
+
 function isCompanyTaskWrite(req, record) {
   if (!req[requestAuthorized] || !record) return false;
   const requesterId = companyId(req.user);
@@ -35,4 +46,4 @@ async function authorizeCompanyTaskWrite(req, res, next) {
 
 const isCompanyTaskWriteRequest = req => req[requestAuthorized] === true;
 
-module.exports = { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, authorizeCompanyTaskWrite, hasCompanyTaskWriteGrant };
+module.exports = { isSameCompanyRecord, OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, authorizeCompanyTaskWrite, hasCompanyTaskWriteGrant };
