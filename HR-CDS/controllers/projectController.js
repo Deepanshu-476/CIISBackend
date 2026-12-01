@@ -2589,23 +2589,10 @@ exports.updateTaskStatus = async (req, res) => {
         const statusNotificationUsers = [project.createdBy, ...getTaskAssigneeIds(task)]
           .filter(userId => userId && !idsEqual(userId, req.user.id));
 
-        await notifyDirectUsers({
-          userIds: statusNotificationUsers,
-          targetPath: '/ciisUser/task-management',
-          type: 'project_task_status_changed',
-          title: 'Project Task Updated',
-          message: `${req.user.name} changed "${task.title}" status from ${oldStatus} to ${nextProjectStatus}${remark ? ': ' + remark : ''}`,
-          actor: req.user.id,
-          data: {
-            projectId: project._id,
-            taskId: task._id,
-            oldStatus,
-            newStatus: nextProjectStatus,
-            remark,
-          },
-          priority: 'medium',
-        });
-
+        // The project group chat already sends every member an "Update in <group>" notification for
+        // this change. Sending "Project Task Updated" to the same people as well doubled every status
+        // change in the bell (QA B03), so the direct notification only goes to people outside the group.
+        let chatMemberIds = [];
         try {
           const { label } = require('../utils/projectChatEvents');
           const { syncProject, deliverEvent } = require('../utils/projectChatService');
@@ -2626,9 +2613,33 @@ exports.updateTaskStatus = async (req, res) => {
           const conversation = event.from !== event.to && await syncProject(project._id);
           if (conversation) {
             await deliverEvent(project, conversation, event);
+            chatMemberIds = (conversation.members || []).map(member => String(member?._id || member));
           }
         } catch (chatErr) {
           console.error("Error delivering task status chat event:", chatErr.message);
+        }
+
+        // A remark of only punctuation (".", "-") showed up as "Remark: ." in the bell.
+        const cleanRemark = String(remark || '').trim();
+        const visibleRemark = /[\p{L}\p{N}]/u.test(cleanRemark) ? cleanRemark : '';
+        const directRecipients = statusNotificationUsers.filter(userId => !chatMemberIds.includes(String(userId?._id || userId)));
+        if (directRecipients.length) {
+          await notifyDirectUsers({
+            userIds: directRecipients,
+            targetPath: '/ciisUser/task-management',
+            type: 'project_task_status_changed',
+            title: 'Project Task Updated',
+            message: `${req.user.name} changed "${task.title}" status from ${oldStatus} to ${nextProjectStatus}${visibleRemark ? ': ' + visibleRemark : ''}`,
+            actor: req.user.id,
+            data: {
+              projectId: project._id,
+              taskId: task._id,
+              oldStatus,
+              newStatus: nextProjectStatus,
+              remark: visibleRemark,
+            },
+            priority: 'medium',
+          });
         }
       } catch (asyncErr) {
         console.error('❌ Background project task post-processing failed:', asyncErr);
