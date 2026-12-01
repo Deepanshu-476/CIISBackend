@@ -1453,5 +1453,42 @@ describe('AI Task Agent Suite', () => {
     assert.equal(resSkipText.draft.attachmentsCount, 1);
     assert.equal(resSkipText.preview.attachmentsCount, 1);
   });
+
+  it('routes explicit task status commands including typo "chaneg" even when a title draft is open', async () => {
+    const openTitleDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      asked: ['title'],
+      skipped: [],
+    };
+    const makeTask = (status = 'in-progress') => ({
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status,
+      overallStatus: status,
+    });
+
+    for (const msg of [
+      'chaneg status of chat GPT testing to completed',
+      'change status of chat GPT testing to completed',
+      'chaneg status of chat GPT testing task to completed',
+      'change status of task chat GPT testing to completed',
+    ]) {
+      const task = makeTask('in progress');
+      const res = await parseTaskRequest({
+        req: mockReq,
+        message: msg,
+        draft: openTitleDraft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => mockScope,
+        tasks: [task],
+      });
+
+      assert.equal(res.taskUpdated, true, `Expected taskUpdated for: ${msg}`);
+      assert.equal(res.draft, null);
+      assert.equal(task.status, 'completed');
+    }
+  });
 });
 

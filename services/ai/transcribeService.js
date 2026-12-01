@@ -18,9 +18,11 @@ const { executeWithGroqFallback, getGroqApiKeys, getActiveSttModelName } = requi
 const GROQ_AUDIO_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const DEFAULT_MODEL = 'whisper-large-v3';
 
+const ARABIC_URDU_SCRIPT_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
 // Context prompts conditioned on selected language to guide Whisper to transcribe in clean Roman Hinglish/English
 const CRM_COMMON_NAMES = 'Kanika Rana, Vansh Gupta, Vansh Test, Vanshika Kansal, Ashutosh Rai, Pawan, Himanshu, Test Admin, Admincrm, Aarav Sharma, Rohan Mehta, Kavya Bansal, Ishita Singh, Gaurav Rajput, Simran Kaur, Pankaj Bhatia, Pooja Arora, Rahul Khanna, Divya Tiwari, Deepak Sethi, Sylvester Sargent, Priya Chauhan, Aditya Kumar, Vivaan Joshi, Ananya Gupta, Arjun Verma, Diya Patel, Telecaller';
-const HINGLISH_CRM_PROMPT = `CIIS CRM Task & Project Management: create personal task, naya task banao, create new project, project name, project description, testing of portal, brand launch, website development, assign task to Vansh, members: ${CRM_COMMON_NAMES}, status in-progress, pending, completed, high priority, from today, from tomorrow, aaj se, kal se, aaj shaam 6:00 PM, kal subah 10:00 AM, start date, end date, completion date, deadline, assignee, description, checkpoints, notes.`;
+const HINGLISH_CRM_PROMPT = `CIIS CRM Task & Project Management: create personal task, client task, naya task banao, create new project, project name, project description, testing of portal, brand launch, website development, change status of task to completed, kya chal raha hai, dekhna hai, kitne tasks pending hain, assign task to Vansh, members: ${CRM_COMMON_NAMES}, status in-progress, pending, completed, high priority, from today, from tomorrow, aaj se, kal se, aaj shaam 6:00 PM, kal subah 10:00 AM, start date, end date, completion date, deadline, assignee, description, checkpoints, notes.`;
 const HINDI_PROMPT = HINGLISH_CRM_PROMPT;
 const ENGLISH_PROMPT = `CIIS CRM task and project management, create task, create new project, project name, project description, testing of portal, brand launch, web development, assign task to Vansh, members: ${CRM_COMMON_NAMES}, deadline, status in-progress, pending, completed, high priority, from today, from tomorrow, start date, end date, completion date, review, client meeting.`;
 const BILINGUAL_PROMPT = HINGLISH_CRM_PROMPT;
@@ -235,6 +237,46 @@ function getSafeFilename(originalname = '', mime = '') {
 }
 
 /**
+ * Execute a single multipart Groq Whisper API call with automatic key rotation.
+ */
+async function callGroqWhisper({ audioBuffer, contentType, filename, model, language, prompt, fetchFn, keyOptions }) {
+  const formData = new FormData();
+  const blob = new Blob([audioBuffer], { type: contentType });
+  formData.append('file', blob, filename);
+  formData.append('model', model);
+  if (language) {
+    formData.append('language', language);
+  }
+  formData.append('temperature', '0');
+  formData.append('prompt', prompt);
+  formData.append('response_format', 'verbose_json');
+
+  return executeWithGroqFallback(async (activeKey) => {
+    const response = await fetchFn(GROQ_AUDIO_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${activeKey.trim()}`,
+      },
+      body: formData,
+    });
+
+    if (!response.ok) {
+      let errorBody = '';
+      try {
+        errorBody = await response.text();
+      } catch {
+        errorBody = '';
+      }
+      const err = new Error(`Groq STT HTTP ${response.status}: ${errorBody}`);
+      err.status = response.status;
+      throw err;
+    }
+
+    return await response.json();
+  }, keyOptions);
+}
+
+/**
  * Transcribe an audio buffer using Groq's Whisper API with verbose_json and hallucination safeguards.
  *
  * @param {Buffer} audioBuffer - Raw audio file in memory
@@ -317,17 +359,6 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
   const fetchFn = deps.fetchFn || globalThis.fetch;
 
   try {
-    const formData = new FormData();
-    const blob = new Blob([audioBuffer], { type: contentType });
-    formData.append('file', blob, filename);
-    formData.append('model', model);
-    if (resolvedLang) {
-      formData.append('language', resolvedLang);
-    }
-    formData.append('temperature', '0');
-    formData.append('prompt', resolvedPrompt);
-    formData.append('response_format', 'verbose_json');
-
     const companyObj = options?.req?.user?.company || options?.company;
     const isClientApiKey = companyObj?.aiApiKeySource === 'client';
     const customGroqKey = companyObj?.customGroqApiKey;
@@ -335,29 +366,40 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
       ? { customApiKey: customGroqKey, strictCustomOnly: true }
       : {};
 
-    const data = await executeWithGroqFallback(async (activeKey) => {
-      const response = await fetchFn(GROQ_AUDIO_URL, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${activeKey.trim()}`,
-        },
-        body: formData,
+    let data = await callGroqWhisper({
+      audioBuffer,
+      contentType,
+      filename,
+      model,
+      language: resolvedLang,
+      prompt: resolvedPrompt,
+      fetchFn,
+      keyOptions,
+    });
+
+    // When auto language detection confuses spoken Hindi/Hinglish for Urdu/Arabic script,
+    // retry once with explicit Hindi + Hinglish CRM context so Latin/Devanagari is returned.
+    if (
+      !resolvedLang &&
+      data &&
+      typeof data.text === 'string' &&
+      (String(data.language || '').toLowerCase() === 'ur' || ARABIC_URDU_SCRIPT_REGEX.test(data.text))
+    ) {
+      const retryData = await callGroqWhisper({
+        audioBuffer,
+        contentType,
+        filename,
+        model,
+        language: 'hi',
+        prompt: deps.prompt || HINGLISH_CRM_PROMPT,
+        fetchFn,
+        keyOptions,
       });
-
-      if (!response.ok) {
-        let errorBody = '';
-        try {
-          errorBody = await response.text();
-        } catch {
-          errorBody = '';
-        }
-        const err = new Error(`Groq STT HTTP ${response.status}: ${errorBody}`);
-        err.status = response.status;
-        throw err;
+      if (retryData && typeof retryData.text === 'string' && retryData.text.trim()) {
+        data = retryData;
       }
+    }
 
-      return await response.json();
-    }, keyOptions);
     if (!data || typeof data.text !== 'string') {
       const err = new Error('Groq STT returned invalid response without text field');
       err.code = 'STT_BAD_OUTPUT';
@@ -375,8 +417,11 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
       throw err;
     }
 
-    // Reject foreign hallucinated language (Indonesian/Malay/etc.) on silence/noise
-    if (data.language && ['id', 'ms', 'jw', 'su'].includes(String(data.language).toLowerCase())) {
+    // Reject unsupported scripts (Urdu/Arabic/Persian) or foreign noise hallucinations (Indonesian/Malay/etc.)
+    if (
+      (data.language && ['id', 'ms', 'jw', 'su', 'ur', 'ar', 'fa'].includes(String(data.language).toLowerCase())) ||
+      ARABIC_URDU_SCRIPT_REGEX.test(rawText)
+    ) {
       const err = new Error('Awaaz saaf nahi aayi, dobara bolein');
       err.code = 'STT_NO_SPEECH';
       err.status = 400;

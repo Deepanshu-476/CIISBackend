@@ -396,7 +396,7 @@ const CRM_TASKS_QUERY_REGEX = /(?:(?:tasks?|taks|tasak|taask|tsk|kaam|work|เคเค
 const TASK_STATUS_TRANSITION = /\b(from\s+)?(?:pending|in[- ]progress|on[- ]?hold|completed)\s+(to|se|sai|sey)\s+(?=pending\b|in[- ]progress\b|on[- ]?hold\b|completed\b)/i;
 const CRM_TASK_COMPLETE_REGEX = /(?:(?:task|kam)\s*(?:ko\s*)?(?:complete|done|khatam)\s*(?:mark\s*)?(?:karo|kar\s*do|kardo)?|mark\s*(?:task\s*)?(?:as\s*)?(?:complete|done)|(?:complete|done|khatam)\s*(?:mark\s*)?(?:karo|kar\s*do|kardo))/i;
 const CRM_TASK_UPDATE_REGEX = /(?:(?:priority|status)\s*(?:ko\s*)?(?:badal\s*kar\s*)?(?:high|low|medium|in[- ]progress|pending|completed?|done|on[- ]?hold|planning|active|cancelled|inactive)|(?:high|low|medium|in[- ]progress|pending|completed?|done|on[- ]?hold|planning|active|cancelled|inactive)\s*(?:priority|status|kardo|kar\s+do|rakho)|(?:priority|status)\s*(?:high|low|medium|in[- ]progress|pending|completed?|done|on[- ]?hold|planning|active|cancelled|inactive)|(?:task|kam|project|client|plan)\s+(?:complete|done|khatam|active|planning|on[- ]?hold|inactive)\s+(?:karo|kar\s+do|mark)|mark\s+(?:task\s+|project\s+|client\s+|plan\s+)?(?:as\s+)?(?:complete|done|active|planning|on[- ]?hold|inactive)|(?:priority|status)\s+(?:update|change|badal|set|make)|(?:kardo|kar\s+do|update|change|badal|set|make).*?(?:priority|status)|(?:status|priority).*?(?:planning|active|completed|high|low|medium|pending|on[- ]?hold|inactive)|(?:make|set|change|put).*?(?:planning|active|on[- ]?hold|inactive)|(?:client|plan).*?(?:on[- ]?hold|active|inactive)\s*(?:kardo|kar\s*do|karo|rakho|set))/iu;
-const CRM_TASK_EDIT_REGEX = /(?:edit|badal|change|update).*?(?:task|kam|kaam|description|desc|title|naam|priority|status|assignee|due\s*date)|(?:task|kam|kaam).*?(?:ko\s+)?(?:edit|update|badal|change)/iu;
+const CRM_TASK_EDIT_REGEX = /(?:edit|badal|change|chaneg|chnage|update|udpate).*?(?:task|kam|kaam|description|desc|title|naam|priority|status|assignee|due\s*date)|(?:task|kam|kaam).*?(?:ko\s+)?(?:edit|update|udpate|badal|change|chaneg|chnage)/iu;
 
 function findReferencedClient(text, clients = [], draft = null) {
   if (!text || !Array.isArray(clients) || clients.length === 0) return null;
@@ -843,17 +843,35 @@ function isCrmTaskUpdate(text) {
   if (hasCreationIntent) return false;
 
   const isProjectMutation = (
-    /(?:change|update|set|make|badal|badlo|rename)\s+(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\b/i.test(clean) ||
+    /(?:change|chaneg|chnage|update|udpate|set|make|badal|badlo|rename)\s+(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\b/i.test(clean) ||
     /(?:status|priority|name|naam|description|desc)\s*(?:ko\s*)?(?:badal\s*kar\s*)?(?:high|low|medium|in[- ]progress|pending|completed?|done|on[- ]?hold|planning|active|cancelled|inactive)/i.test(clean) ||
-    /(?:(?:status|priority|name|naam|description|desc)\s+(?:badal|badlo|change|update|set|kardo|kar\s*do))/i.test(clean) ||
+    /(?:(?:status|priority|name|naam|description|desc)\s+(?:badal|badlo|change|chaneg|chnage|update|udpate|set|kardo|kar\s*do))/i.test(clean) ||
     /(?:rename\s+.*?to)/i.test(clean)
   );
   if (isProjectMutation) return true;
 
   const explicitTransition = TASK_STATUS_TRANSITION.test(clean) &&
-    /\b(?:move|change|update|set|switch|kar\s*do|karo|badlo)\b/i.test(clean);
+    /\b(?:move|switch|change|chaneg|chnage|update|udpate|set|kar\s*do|karo|badlo)\b/i.test(clean);
   const namedStatusChange = /^(?:mark|set|make)\s+.+?\s+(?:(?:as|to)\s+)?(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)[\s.!?]*$/i.test(clean);
   return explicitTransition || namedStatusChange || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
+}
+
+/**
+ * Matches unmistakable explicit status/priority update commands naming both a target and value
+ * so they still execute when an earlier task creation draft is open.
+ */
+function isExplicitStatusMutation(text) {
+  if (!text || typeof text !== 'string' || !isCrmTaskUpdate(text)) return false;
+  const clean = text.trim().replace(/[.!?]+$/, '');
+  const statusOrPrioVal = '(?:pending|in[- ]progress|on[- ]?hold|completed?|done|khatam|planning|active|cancelled|inactive|high|medium|low)';
+  return Boolean(
+    parseProjectStatusChange(clean) ||
+    new RegExp(`^(?:please\\s+)?(?:change|chaneg|chnage|update|udpate|set|move|switch)\\s+(?:the\\s+)?(?:(?:task|project|client|plan)\\s+)?(?:status|priority)\\s+of\\s+.+?\\s+(?:to|as|into|make\\s+it)\\s+${statusOrPrioVal}$`, 'i').test(clean) ||
+    new RegExp(`^(?:please\\s+)?(?:change|chaneg|chnage|update|udpate|set)\\s+(?:the\\s+)?(?:(?:task|project|client|plan)\\s+)?.+?\\s+(?:status|priority)\\s+(?:to|as|into|make\\s+it)\\s+${statusOrPrioVal}$`, 'i').test(clean) ||
+    new RegExp(`^(?:please\\s+)?(?:mark|set|make)\\s+.+?\\s+(?:as|to)\\s+${statusOrPrioVal}$`, 'i').test(clean) ||
+    new RegExp(`^.+?\\s+(?:task|kam|kaam|project|client|plan)\\s+(?:ka|ki|ke)\\s+(?:status|priority)\\s+(?:change\\s+karke\\s+|ko\\s+|badal\\s*kar\\s+)?${statusOrPrioVal}\\s+(?:kardo|kar\\s*do|karo|rakho|badlo)$`, 'i').test(clean) ||
+    (TASK_STATUS_TRANSITION.test(clean) && /\b(?:move|switch|change|chaneg|chnage|update|udpate|set)\b/i.test(clean))
+  );
 }
 
 function getIstDayRange(now = new Date()) {
@@ -2400,7 +2418,7 @@ function parseProjectStatusChange(text) {
   if (!text) return null;
   const clean = text.trim().replace(/[.!?]+$/, '');
   const english = clean.match(
-    /^(?:please\s+)?(?:change|update|set)\s+(?:the\s+)?(project\s+)?status\s+of\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:active|planning|on[- ]hold|completed|cancelled))?(?:\s+(?:to|as|into)\s+|,\s*make\s+it\s+)(.+)$/i
+    /^(?:please\s+)?(?:change|chaneg|chnage|update|udpate|set)\s+(?:the\s+)?(project\s+)?status\s+of\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:active|planning|on[- ]hold|completed|cancelled))?(?:\s+(?:to|as|into)\s+|,\s*make\s+it\s+)(.+)$/i
   );
   const hinglish = clean.match(/^(.+?\s+project)\s+(?:ka|ki|ke)\s+status\s+(?:change\s+karke\s+|ko\s+)?(.+?)\s+(?:kardo|kar\s+do|karo|rakho|badlo)$/i);
   if (!english && !hinglish) return null;
@@ -2865,14 +2883,14 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   let taskCandidate = null;
 
   // Pattern A: "change the status of (the task) <task> (task) to <status>"
-  const engStatusOfMatch = commandWithoutRemark.match(/\b(?:change|update|set)?\s*(?:the\s+)?(?:status|priority)\s+of\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
+  const engStatusOfMatch = commandWithoutRemark.match(/\b(?:change|chaneg|chnage|update|udpate|set)?\s*(?:the\s+)?(?:status|priority)\s+of\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
   if (engStatusOfMatch && engStatusOfMatch[1]) {
     taskCandidate = engStatusOfMatch[1].trim();
   }
 
   // An explicit transition can put the task directly before "from".
   if (!taskCandidate && isTransition) {
-    const transitionTask = commandWithoutRemark.match(/\b(?:move|switch|change|update)\s+(?:the\s+)?(?:task\s+)?(.+?)\s+to\s+(?:pending|in[- ]progress|on[- ]?hold|completed)\b/i);
+    const transitionTask = commandWithoutRemark.match(/\b(?:move|switch|change|chaneg|chnage|update|udpate)\s+(?:the\s+)?(?:task\s+)?(.+?)\s+to\s+(?:pending|in[- ]progress|on[- ]?hold|completed)\b/i);
     if (transitionTask && !/\s(?:status|priority)$/i.test(transitionTask[1])) taskCandidate = transitionTask[1];
   }
 
@@ -2889,7 +2907,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
 
   // Pattern C: "change (task) <task> (task) status to <status>" / "update <task> (task) status to <status>"
   if (!taskCandidate) {
-    const changeMatch = commandWithoutRemark.match(/\b(?:change|update|set)\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:status|priority)\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
+    const changeMatch = commandWithoutRemark.match(/\b(?:change|chaneg|chnage|update|udpate|set)\s+(?:(?:the|my)\s+)?(?:task\s+)?(.+?)(?:\s+task)?\s+(?:status|priority)\s+(?:to|as|make\s+it)\s+(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)/i);
     if (changeMatch && changeMatch[1]) {
       taskCandidate = changeMatch[1].trim();
     }
@@ -2937,13 +2955,13 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     cleanedForTask = cleanedForTask.replace(/\b(?:active|planning|completed?|done|khatam|in[- ]progress|pending|on[- ]?hold|inactive|cancelled)\b/gi, ' ');
 
     cleanedForTask = cleanedForTask
-      .replace(/(?:ka|ki|ke)?\s*(?:status|priority)?\s*(?:ko\s*)?(?:badal\s*kar\s*|change\s*(?:karke)?\s*|update\s*(?:karke)?\s*|set\s*(?:karke)?\s*|edit\s*(?:karke)?\s*)?(?:high|low|medium|completed?|done|khatam|in[- ]progress|pending|on[- ]?hold)\s*(?:kardo|kar\s*do|karo|banao|rakho|set|mark)?/gi, ' ')
+      .replace(/(?:ka|ki|ke)?\s*(?:status|priority)?\s*(?:ko\s*)?(?:badal\s*kar\s*|change\s*(?:karke)?\s*|chaneg\s*(?:karke)?\s*|chnage\s*(?:karke)?\s*|update\s*(?:karke)?\s*|udpate\s*(?:karke)?\s*|set\s*(?:karke)?\s*|edit\s*(?:karke)?\s*)?(?:high|low|medium|completed?|done|khatam|in[- ]progress|pending|on[- ]?hold)\s*(?:kardo|kar\s*do|karo|banao|rakho|set|mark)?/gi, ' ')
       .replace(/(?:task|taks)?\s*(?:ko\s*)?(?:complete|done)\s*(?:mark\s*kardo|mark\s*karo|kardo|kar\s*do|mark)?/gi, ' ')
-      .replace(/(?:status|priority)\s*(?:change|update|badal|set|edit)(?:\s*(?:karke|kardo|kar\s*do|karo))?/gi, ' ')
+      .replace(/(?:status|priority)\s*(?:change|chaneg|chnage|update|udpate|badal|set|edit)(?:\s*(?:karke|kardo|kar\s*do|karo))?/gi, ' ')
       .replace(/\b(?:status|priority|completed?|in[- ]progress|pending|on[- ]?hold|high|low|medium)\b/gi, ' ')
-      .replace(/\b(?:task|taks|kardo|kar\s*do|kar|karo|edit|update|badal|change|set|mark|make|it)\b/gi, ' ')
+      .replace(/\b(?:task|taks|kardo|kar\s*do|kar|karo|edit|update|udpate|badal|change|chaneg|chnage|set|mark|make|it)\b/gi, ' ')
       .replace(/\b(?:the|of|to|as|for|in|on|at|by|from|my|our|a|an|please|can|you|is|are|this|that)\b/gi, ' ')
-      .replace(/\b(?:mai|mein|in|kai|ke|ki|ka|ko|par|pe|se|sai|sy|from|to|wala|wali|wale|change|karke|badal|badalkar)\b/gi, ' ')
+      .replace(/\b(?:mai|mein|in|kai|ke|ki|ka|ko|par|pe|se|sai|sy|from|to|wala|wali|wale|change|chaneg|chnage|karke|badal|badalkar)\b/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
@@ -6469,7 +6487,8 @@ const lastAskedField = currentDraft.asked.length > 0
   // Evaluated before chit-chat, CRM queries, or Groq deflection
   // --------------------------------------------------------------------------
   const projectStatusChange = parseProjectStatusChange(trimmedMessage);
-  const explicitTaskUpdate = projectStatusChange || /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
+  const explicitStatusMutation = isExplicitStatusMutation(trimmedMessage);
+  const explicitTaskUpdate = projectStatusChange || explicitStatusMutation || /\b(?:move|switch|change|chaneg|chnage|update|udpate|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
     isCrmTaskUpdate(trimmedMessage);
   if (!actionHandled && trimmedMessage && !explicitTaskUpdate && isExportQuery(trimmedMessage) && !isDraftInProgress) {
     try {
@@ -6590,9 +6609,9 @@ const lastAskedField = currentDraft.asked.length > 0
 
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 4: CRM Task Status Mutations (e.g. mark completed)
-  // An explicit saved-project command takes precedence over an open task draft.
+  // Explicit status/priority update commands take precedence over an open task draft.
   // --------------------------------------------------------------------------
-  if (!actionHandled && trimmedMessage && (projectStatusChange || (!isDraftInProgress && isCrmTaskUpdate(trimmedMessage)))) {
+  if (!actionHandled && trimmedMessage && (projectStatusChange || explicitStatusMutation || (!isDraftInProgress && isCrmTaskUpdate(trimmedMessage)))) {
     const updateResult = await handleCrmUpdate(trimmedMessage, req, deps, userLang, {
       projectStatusChange,
       accessibleProjects,
