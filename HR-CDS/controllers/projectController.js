@@ -1,4 +1,4 @@
-const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, hasCompanyTaskWriteGrant } = require('../utils/companyTaskStatus');
+const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, hasCompanyTaskWriteGrant, isSameCompanyRecord } = require('../utils/companyTaskStatus');
 const { ensureTaskStatusAttendance, hasTaskAttendance } = require('../utils/taskAttendance');
 const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress } = require('../utils/taskCheckpoints');
 const { Project, TASK_STATUS, PROJECT_STATUS, PRIORITY_LEVELS, NOTIFICATION_TYPES } = require("../models/Project");
@@ -342,6 +342,39 @@ const hasProjectAccess = (project, userId, userRole, user = {}) => {
 
   const isManager = (project.managers || []).some(user => idsEqual(user, userId));
   return Boolean(isUserInProject || isCreator || isManager || hasAssignedTask);
+};
+
+// ---------------------------------------------------------------------------
+// Project manager
+// A manager may open and manage *this* project and handle its late tasks (delegate, mark done,
+// extend the due date, answer "more time" requests) without Company All Task permission.
+// It never widens access to other projects or companies. Company All Task permission keeps its
+// existing company-wide behaviour.
+// ---------------------------------------------------------------------------
+const isProjectManagerOf = (project, user = {}) => Boolean(
+  project && user && projectBelongsToUserCompany(project, user) &&
+  (project.managers || []).some(manager => idsEqual(manager?._id || manager, user._id || user.id))
+);
+
+const MANAGE_PROJECTS_PAGES = ['/ciisUser/adminproject', 'adminproject', '/ciisUser/admin-projects'];
+// Who may create projects and set / change / remove a manager: company admins and owners, people
+// given "Manage Projects" in Page Management, and (for an existing project) its creator.
+const canManageProjectsPage = async (user, action = 'view') => {
+  if (isProjectAdmin(user)) return true;
+  return require('../../middleware/pageAccess')
+    .hasPageAccess(user, { paths: MANAGE_PROJECTS_PAGES, action })
+    .catch(() => false);
+};
+const canAssignProjectManager = async (project, user) => {
+  if (!projectBelongsToUserCompany(project, user)) return false;
+  if (isProjectAdmin(user) || idsEqual(project.createdBy?._id || project.createdBy, user._id || user.id)) return true;
+  return canManageProjectsPage(user, 'edit');
+};
+// Late-task authority on one project: company permission (same company) or this project's manager.
+const getLateTaskAuthority = async (req, project) => {
+  const companyGrant = Boolean(await hasCompanyTaskWriteGrant(req).catch(() => false)) && isSameCompanyRecord(req.user, project);
+  const manager = isProjectManagerOf(project, req.user);
+  return { companyGrant, manager, any: companyGrant || manager };
 };
 
 const sendProjectTaskAssignmentEmail = async ({ user, actorName, taskTitle, projectName, dueDate }) => {
@@ -843,11 +876,13 @@ exports.listProjects = async (req, res) => {
             $or: [
               { users: req.user.id },
               { createdBy: req.user.id },
+              { managers: req.user.id },
               { "tasks.assignedTo": req.user.id },
               { "tasks.assignedUsers": req.user.id },
               ...(userObjId ? [
                 { users: userObjId },
                 { createdBy: userObjId },
+                { managers: userObjId },
                 { "tasks.assignedTo": userObjId },
                 { "tasks.assignedUsers": userObjId },
               ] : [])
@@ -866,8 +901,9 @@ exports.listProjects = async (req, res) => {
     if (summaryMode) {
       const [summaryProjects, total] = await Promise.all([
         Project.find(query)
-          .select('projectName description company companyCode branch status startDate endDate priority pdfFile createdBy createdAt updatedAt tasks._id tasks.status tasks.dueDate users')
+          .select('projectName description company companyCode branch status startDate endDate priority pdfFile createdBy createdAt updatedAt tasks._id tasks.status tasks.dueDate users managers')
           .populate('users', 'name email')
+          .populate('managers', 'name email')
           .sort({ createdAt: -1 })
           .skip(skip)
           .limit(limit)
@@ -909,6 +945,7 @@ exports.listProjects = async (req, res) => {
       .populate('users', PROJECT_USER_POPULATE_FIELDS)
       .populate('branch', 'name branchCode')
       .populate('createdBy', PROJECT_USER_POPULATE_FIELDS)
+      .populate('managers', PROJECT_USER_POPULATE_FIELDS)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit);
@@ -1276,7 +1313,8 @@ exports.getProjectById = async (req, res) => {
       return assignees.some(a => idsEqual(a, req.user.id));
     });
 
-    if (!projectBelongsToUserCompany(project, req.user) || (!isCompanyAdmin && !isMember && !isCreator && !hasAssignedTask)) {
+    const isManager = isProjectManagerOf(project, req.user);
+    if (!projectBelongsToUserCompany(project, req.user) || (!isCompanyAdmin && !isMember && !isCreator && !isManager && !hasAssignedTask)) {
       return res.status(403).json({
         success: false,
         message: "Access denied. You are not a member of this project.",
@@ -1343,14 +1381,13 @@ exports.getProjectById = async (req, res) => {
     }));
 
     // What the viewer may do, so the screen can explain a locked action before it is tried.
-    const [canManageLateTasks, hasAttendanceToday] = await Promise.all([
+    const [companyLateTaskGrant, hasAttendanceToday, canAssignManager] = await Promise.all([
       hasCompanyTaskWriteGrant(req).catch(() => false),
       hasTaskAttendance(req.user).catch(() => false),
+      canAssignProjectManager(project, req.user),
     ]);
-    const canManageProject = Boolean(
-      isCompanyAdmin || isCreator ||
-      (project.managers || []).some(m => idsEqual(m?._id || m, req.user.id))
-    );
+    const canManageLateTasks = Boolean(companyLateTaskGrant) || isManager;
+    const canManageProject = Boolean(isCompanyAdmin || isCreator || isManager);
     const openTasks = tasksSummary.filter(isOpenSummaryTask).length;
     const lateTasks = tasksSummary.filter(t => isLateSummaryTask(t, now)).length;
     const nextDueTask = tasksSummary
@@ -1365,6 +1402,12 @@ exports.getProjectById = async (req, res) => {
       viewer: {
         id: req.user.id,
         canManageLateTasks: Boolean(canManageLateTasks),
+        // Company All Task holders keep using the company routes (no clock-in, as before);
+        // a project manager uses the project routes, where the clock-in rule applies to status changes.
+        hasCompanyTaskGrant: Boolean(companyLateTaskGrant),
+        isProjectManager: Boolean(isManager),
+        lateTaskStatusNeedsClockIn: !companyLateTaskGrant,
+        canAssignManager: Boolean(canAssignManager),
         canManageProject: Boolean(canManageProject || canManageLateTasks),
         hasAttendanceToday: Boolean(hasAttendanceToday),
       },
@@ -1416,6 +1459,10 @@ exports.createProject = async (req, res) => {
       }
 
       const { projectName, description, startDate, endDate, priority, status, users } = req.body;
+      // New projects come from Manage Projects: admins/owners or users granted that page.
+      if (!(await canManageProjectsPage(req.user, 'view'))) {
+        return res.status(403).json({ success: false, message: "You need Manage Projects access to create a project." });
+      }
       const requestedBranchId = getRequestedBranchId(req);
       const branchAccess = await validateProjectBranchAccess(req, requestedBranchId);
       if (branchAccess.error) {
@@ -1597,7 +1644,16 @@ exports.updateProject = async (req, res) => {
       project.description = description || project.description;
       project.branch = branchAccess.branchId || project.branch;
       project.users = usersArray;
-      if (req.body.managers !== undefined) project.managers = parseMentionIds(req.body.managers).filter(value => allowedUserIds.includes(String(value)));
+      if (req.body.managers !== undefined) {
+        const nextManagers = parseMentionIds(req.body.managers).filter(value => allowedUserIds.includes(String(value)));
+        const currentManagers = (project.managers || []).map(normalizeId).sort().join(',');
+        if (nextManagers.map(String).sort().join(',') !== currentManagers) {
+          if (!(await canAssignProjectManager(project, req.user))) {
+            return res.status(403).json({ success: false, message: "Only an admin, the project creator or Manage Projects users can change the manager." });
+          }
+          project.managers = nextManagers;
+        }
+      }
       project.startDate = startDate || project.startDate;
       project.endDate = endDate || project.endDate;
       project.priority = priority?.toLowerCase() || project.priority;
@@ -2095,6 +2151,8 @@ exports.updateTask = async (req, res) => {
         message: "Access denied to update task"
       });
     }
+    // The project's own manager may change its late tasks without Company All Task permission.
+    const lateTaskWrite = companyWrite || isProjectManagerOf(project, req.user);
 
     const task = project.tasks.id(taskId);
     if (!task) {
@@ -2109,7 +2167,7 @@ exports.updateTask = async (req, res) => {
     };
     const wasOverdue = isOverdueStatus(task.status);
     if (updateData.status && !isOverdueStatus(updateData.status) &&
-        (wasOverdue || isPendingTaskPastDue(task)) && !companyWrite) {
+        (wasOverdue || isPendingTaskPastDue(task)) && !lateTaskWrite) {
       return res.status(409).json({ success: false, message: OVERDUE_STATUS_MESSAGE });
     }
 
@@ -2479,7 +2537,8 @@ exports.updateTaskStatus = async (req, res) => {
     }
 
     const allowCompanyAllEdit = companyWrite || isCompanyAllTaskEdit(req);
-    if (nextStatus !== "overdue" && (isOverdueStatus(oldStatus) || isPendingTaskPastDue(task)) && !companyWrite) {
+    const lateTaskWrite = companyWrite || isProjectManagerOf(project, req.user);
+    if (nextStatus !== "overdue" && (isOverdueStatus(oldStatus) || isPendingTaskPastDue(task)) && !lateTaskWrite) {
       return res.status(409).json({ success: false, message: OVERDUE_STATUS_MESSAGE });
     }
 
@@ -3139,7 +3198,8 @@ exports.requestTaskExtension = async (req, res) => {
   }
 };
 
-// Route is guarded by authorizeCompanyTaskWrite, the same permission that may change late tasks.
+// Answered by this project's manager, or by someone with Company All Task edit permission
+// in the same company.
 exports.decideTaskExtension = async (req, res) => {
   try {
     const { projectId, taskId, requestId } = req.params;
@@ -3147,8 +3207,12 @@ exports.decideTaskExtension = async (req, res) => {
 
     const project = await Project.findById(projectId);
     if (!project) return res.status(404).json({ success: false, message: "Project not found" });
-    if (!isCompanyTaskWrite(req, project)) {
-      return res.status(403).json({ success: false, message: "Task belongs to another company" });
+    const authority = await getLateTaskAuthority(req, project);
+    if (!authority.any) {
+      return res.status(403).json({
+        success: false,
+        message: "Only this project's manager or someone with Company All Task permission can answer.",
+      });
     }
 
     const task = project.tasks.id(taskId);
@@ -3198,6 +3262,60 @@ exports.decideTaskExtension = async (req, res) => {
   } catch (error) {
     console.error("Error deciding task extension:", error);
     return res.status(500).json({ success: false, message: "Could not answer the request." });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Set / change / remove the project manager (Project Details page)
+// body: { managerId: "<userId>" } or { managerId: null } to remove
+// ---------------------------------------------------------------------------
+exports.updateProjectManagers = async (req, res) => {
+  try {
+    const project = await Project.findById(req.params.id).select('projectName company companyCode branch users managers createdBy');
+    if (!project) return res.status(404).json({ success: false, message: "Project not found" });
+    if (!(await canAssignProjectManager(project, req.user))) {
+      return res.status(403).json({ success: false, message: "Only an admin, the project creator or Manage Projects users can change the manager." });
+    }
+
+    const raw = req.body?.managerId ?? req.body?.managers ?? null;
+    const requested = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+    const ids = [...new Set(requested.map(normalizeId).filter(Boolean))];
+    if (ids.some(value => !mongoose.Types.ObjectId.isValid(value))) {
+      return res.status(400).json({ success: false, message: "Invalid manager" });
+    }
+    // Manager must be an active user of the same company (they do not have to be a member).
+    const companyUserIds = (await getCompanyUserIds(req.user)).map(normalizeId);
+    if (ids.some(value => !companyUserIds.includes(value))) {
+      return res.status(400).json({ success: false, message: "The manager must be a user of your company." });
+    }
+
+    const previous = (project.managers || []).map(normalizeId);
+    project.managers = ids;
+    await project.save();
+    await project.populate('managers', PROJECT_USER_POPULATE_FIELDS);
+
+    const added = ids.filter(value => !previous.includes(value) && value !== String(req.user.id));
+    if (added.length) {
+      await notifyDirectUsers({
+        userIds: added,
+        targetPath: `/ciisUser/project/${project._id}`,
+        type: 'project_manager_assigned',
+        title: 'You are the project manager',
+        message: `${req.user.name || 'An admin'} made you manager of "${project.projectName}"`,
+        actor: req.user.id,
+        data: { projectId: project._id, projectName: project.projectName },
+        priority: 'medium',
+      }).catch(() => {});
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: ids.length ? "Manager saved." : "Manager removed.",
+      managers: project.managers,
+    });
+  } catch (error) {
+    console.error("Error updating project manager:", error);
+    return res.status(500).json({ success: false, message: "Could not save the manager." });
   }
 };
 
