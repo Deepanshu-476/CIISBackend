@@ -55,19 +55,91 @@ function buildPortalAgentContext(req, deps = {}) {
 }
 
 /**
- * Converts role-filtered MCP tools into compact Groq/OpenAI function tool schemas.
+ * Converts role-filtered MCP tools into ultra-compact Groq function tool schemas (~80% fewer tokens)
+ * so every turn stays well under Groq's strict 7,000 ITPM ceiling and responds fast.
  */
+function compactParametersSchema(schema = {}) {
+  if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+  const skipProps = new Set(['attachmentPaths', 'hasAttachment', 'gst', 'pan', 'website', 'pincode', 'address', 'state', 'country', 'industry', 'phone', 'notes', 'repeatDays', 'repeatEndDate', 'branch']);
+  const obviousDescProps = new Set(['title', 'description', 'priority', 'status', 'name', 'price', 'months', 'confirmed', 'city', 'email', 'company', 'services', 'remarks', 'taskId', 'taskTitle', 'projectId']);
+  const props = {};
+  for (const [k, v] of Object.entries(schema.properties || {})) {
+    if (skipProps.has(k)) continue;
+    const cleanProp = { type: v.type || 'string' };
+    if (v.enum) cleanProp.enum = v.enum;
+    if (v.items) cleanProp.items = v.items.properties ? { type: 'object' } : { type: v.items.type || 'string' };
+    if (v.description && !obviousDescProps.has(k)) {
+      cleanProp.description = String(v.description).slice(0, 45);
+    }
+    props[k] = cleanProp;
+  }
+  const out = { type: 'object', properties: props };
+  if (Array.isArray(schema.required) && schema.required.length > 0) {
+    out.required = schema.required;
+  }
+  return out;
+}
+
+function compactToolDescription(rawDesc = '') {
+  return String(rawDesc || '')
+    .replace(/^\[Company:[^\]]+\]\s*/i, '')
+    .replace(/\[VOICE MODE READY:[^\]]*\]\s*/gi, '')
+    .replace(/\(Keywords:[^)]+\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 95);
+}
+
 function formatToolsForGroq(mcpTools = []) {
   return mcpTools
-    .filter(t => t && t.name && t.name !== 'preview_task')
+    .filter(t => t && t.name && t.name !== 'preview_task' && t.name !== 'attach_file_to_task')
     .map(t => ({
       type: 'function',
       function: {
         name: t.name,
-        description: String(t.description || '').slice(0, 500),
-        parameters: t.inputSchema || { type: 'object', properties: {} },
+        description: compactToolDescription(t.description),
+        parameters: compactParametersSchema(t.inputSchema),
       },
     }));
+}
+
+/**
+ * Compacts large MCP list outputs so follow-up LLM turns stay fast and within TPM limits.
+ */
+function compactToolOutputForLlm(toolName, toolOutput) {
+  if (typeof toolOutput === 'string') return toolOutput.slice(0, 2200);
+  if (!toolOutput || typeof toolOutput !== 'object') return JSON.stringify(toolOutput);
+
+  if (Array.isArray(toolOutput.tasks)) {
+    const trimmed = toolOutput.tasks.slice(0, 15).map(t => ({
+      id: t.id || t._id,
+      title: t.title || t.name,
+      status: t.overallStatus || t.status,
+      priority: t.priority,
+      due: t.dueDateTime || t.dueDate,
+      assignee: t.assignedTo || t.assignee,
+      project: t.project || t.projectName,
+    }));
+    return JSON.stringify({
+      total: toolOutput.total ?? toolOutput.tasks.length,
+      showingLatest: trimmed.length,
+      tasks: trimmed,
+    });
+  }
+  if (Array.isArray(toolOutput.clients)) {
+    return JSON.stringify({
+      total: toolOutput.total ?? toolOutput.clients.length,
+      clients: toolOutput.clients.slice(0, 20).map(c => ({
+        id: c.id || c._id,
+        client: c.client || c.name,
+        company: c.company,
+        services: c.services,
+        status: c.status,
+      })),
+    });
+  }
+  const serialized = JSON.stringify(toolOutput);
+  return serialized.length > 2600 ? serialized.slice(0, 2600) + '..."}' : serialized;
 }
 
 function getCurrentIstContext(now = new Date()) {
@@ -380,6 +452,7 @@ async function runPortalAgentTurn({
   message,
   req,
   currentDraft = {},
+  history = null,
   userLang = 'hinglish',
   now = new Date(),
   deps = {},
@@ -418,18 +491,24 @@ Core Instructions:
    - If Current Open State has a pending/completed task and the user asks to create ANOTHER or NEW task ("bna do task ek or new", "add one more task", "create another task"), treat it as a BRAND-NEW request (ignore the old title/details and start fresh or ask only for the new task's details).
    - If the user asks to edit something on an awaiting preview ("isko high kar do", "date kal kar do"), call the create tool again with confirmed: false and the updated fields.
 4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
-   - For listing tasks/clients/projects, call list_tasks / list_clients_overview / list_client_tasks first if needed to verify exact titles/IDs, then answer clearly or run update_task_status / update_task immediately without asking for confirmation.
+   - For direct follow-up questions about the chat ("kya task ban gaya?", "what happened just now?"), check the recent conversation history first and answer directly without dumping a long list unless the user asks for a list.
+   - For listing tasks/clients/projects, pass concise filters (e.g. search/limit: 10) instead of fetching everything, then answer cleanly matching ONLY what the user asked.
    - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Hinglish'} with clean bullet points.`;
 
+  const rawHistory = Array.isArray(history) && history.length > 0
+    ? history
+    : (Array.isArray(currentDraft?.history) ? currentDraft.history : []);
   const historyMessages = [];
-  if (Array.isArray(currentDraft?.history)) {
-    for (const h of currentDraft.history.slice(-MAX_HISTORY_TURNS)) {
-      if (!h || !h.content) continue;
-      historyMessages.push({
-        role: h.role === 'assistant' ? 'assistant' : 'user',
-        content: String(h.content).slice(0, 600),
-      });
-    }
+  for (const h of rawHistory.slice(-MAX_HISTORY_TURNS)) {
+    if (!h || !h.content) continue;
+    historyMessages.push({
+      role: h.role === 'assistant' ? 'assistant' : 'user',
+      content: String(h.content).slice(0, 400),
+    });
+  }
+  // Avoid duplicating the current user message if the frontend already appended it to history
+  if (historyMessages.length > 0 && historyMessages[historyMessages.length - 1].role === 'user' && historyMessages[historyMessages.length - 1].content.trim() === message.trim()) {
+    historyMessages.pop();
   }
 
   const messages = [
@@ -604,7 +683,7 @@ Core Instructions:
       messages.push({
         role: 'tool',
         tool_call_id: tc.id || `call_${step}_${toolName}`,
-        content: typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput),
+        content: compactToolOutputForLlm(toolName, toolOutput),
       });
     }
   }

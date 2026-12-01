@@ -6648,6 +6648,7 @@ const lastAskedField = currentDraft.asked.length > 0
         message: trimmedMessage,
         req,
         currentDraft,
+        history: Array.isArray(req?.body?.history) ? req.body.history : currentDraft?.history,
         userLang,
         now,
         deps,
