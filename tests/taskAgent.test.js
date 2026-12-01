@@ -478,6 +478,87 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.candidates[1].name, 'Ashutosh Verma');
   });
 
+  it('updates the named project from both screenshot commands while a task draft is open', async (t) => {
+    const originalIo = global.io;
+    t.after(() => { global.io = originalIo; });
+    const events = [];
+    global.io = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
+    const tenant = 'fixture-company';
+    const projectId = String(new mongoose.Types.ObjectId());
+    const otherProject = {
+      _id: String(new mongoose.Types.ObjectId()), company: tenant,
+      projectName: 'Previous context', status: 'active', createdBy: requesterId,
+    };
+    const project = {
+      _id: projectId, company: tenant, projectName: 'TechSoft Core Platform',
+      status: 'active', priority: 'high', createdBy: requesterId,
+    };
+    let matchedCount = 1;
+    const writes = [];
+    const deps = {
+      accessibleProjects: [otherProject, project],
+      accessibleClients: [],
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, hasAccess: true }),
+      extractFn: async () => { throw new Error('Named project status must be deterministic'); },
+      Project: {
+        updateOne: async (filter, update, options) => {
+          writes.push({ filter, update, options });
+          return { matchedCount };
+        },
+      },
+    };
+    const user = { ...mockRequester, company: tenant, companyRole: 'owner' };
+    const draft = { intent: 'task_project', asked: ['title'], lastProjectId: otherProject._id };
+    const run = async (message, requester = user) => {
+      const response = {
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      await parseTask({ user: requester, body: { message, draft, language: 'en' } }, response, deps);
+      assert.equal(response.statusCode, 200);
+      return response.body;
+    };
+    for (const message of [
+      'Change status of project TechSoft Core Platform to planning',
+      'Change status of TechSoft Core Platform project to planning',
+    ]) {
+      project.status = 'active';
+      const result = await run(message);
+      assert.equal(result.projectUpdated, true);
+      assert.equal(result.updatedProjectId, projectId);
+      assert.match(result.reply, /TechSoft Core Platform.*Planning/);
+      assert.equal(project.status, 'planning');
+      assert.equal(otherProject.status, 'active');
+    }
+    assert.deepEqual(writes[0], {
+      filter: { _id: projectId, company: tenant },
+      update: { $set: { status: 'planning' } },
+      options: { runValidators: true },
+    });
+    assert.deepEqual(events.filter(({event}) => event === 'ai:project-updated'), [
+      { room: `user:${requesterId}`, event: 'ai:project-updated', payload: { projectId } },
+      { room: `user:${requesterId}`, event: 'ai:project-updated', payload: { projectId } },
+    ]);
+
+    for (const [message, actor] of [
+      ['Change status of project Unknown project to planning', user],
+      ['Change status of project TechSoft Core Platform to pending', user],
+      ['Change status of project TechSoft Core Platform to planning', {
+        ...user, company: 'other-fixture-company', companyCode: 'OTHER',
+      }],
+    ]) {
+      const result = await run(message, actor);
+      assert.equal(result.success, false);
+      assert.equal(result.projectUpdated, undefined);
+    }
+    assert.equal(writes.length, 2);
+    matchedCount = 0;
+    const failed = await run('Change status of project TechSoft Core Platform to active');
+    assert.equal(failed.success, false);
+    assert.equal(project.status, 'planning');
+    assert.equal(events.filter(({event}) => event === 'ai:project-updated').length, 2);
+  });
+
   it('only reports and broadcasts a project task update after a matching database write', async (t) => {
     const originalIo = global.io;
     t.after(() => { global.io = originalIo; });

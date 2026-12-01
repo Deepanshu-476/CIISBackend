@@ -1,5 +1,5 @@
 const { parseRequestSchema } = require('../services/ai/aiSchemas');
-const { parseTaskRequest } = require('../services/ai/taskAgentService');
+const { parseTaskRequest, parseProjectStatusChange } = require('../services/ai/taskAgentService');
 const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
 const { consumeSttBudget, getEmployeeTokenUsageSummary } = require('../middleware/aiTaskBudget');
@@ -40,7 +40,7 @@ exports.parseTask = async (req, res, deps = {}) => {
     const { message, language, draft, pick, action } = validation.data;
 
     // Verify LLM provider is configured if free-text message extraction is needed
-    if (!action && message) {
+    if (!action && message && !parseProjectStatusChange(message)) {
       hasLLM();
     }
 
@@ -72,6 +72,17 @@ exports.parseTask = async (req, res, deps = {}) => {
         if (userId && global.io) {
           global.io.to(`user:${String(userId)}`).emit('ai:task-updated', {
             taskId: String(result.updatedTaskId),
+          });
+        }
+      } catch (_) {}
+    }
+
+    if (result?.projectUpdated && result.updatedProjectId) {
+      try {
+        const userId = req.user?._id || req.user?.id;
+        if (userId && global.io) {
+          global.io.to(`user:${String(userId)}`).emit('ai:project-updated', {
+            projectId: String(result.updatedProjectId),
           });
         }
       } catch (_) {}

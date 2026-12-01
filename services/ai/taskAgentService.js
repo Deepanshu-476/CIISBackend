@@ -113,7 +113,7 @@ const SidebarConfig = require('../../models/SidebarConfig');
 const ClientTask = require('../../HR-CDS/models/ClientTask');
 const Client = require('../../HR-CDS/models/Client');
 const ClientPlan = require('../../HR-CDS/models/ClientPlan');
-const { Project: DefaultProjectModel } = require('../../HR-CDS/models/Project');
+const { Project: DefaultProjectModel, PROJECT_STATUS } = require('../../HR-CDS/models/Project');
 const {
   resolveProject,
   resolveProjectAssignee,
@@ -511,7 +511,7 @@ const PROJECT_PRONOUNS = new Set([
 
 function extractCandidateProjectName(text) {
   if (!text || typeof text !== 'string') return null;
-  const lower = text.toLowerCase().trim();
+  const lower = text.toLowerCase().trim().replace(/[.!?]+$/, '');
   if (/\b(?:how\s+many|kitne|kitna|total|count|tasks?|टास्क)\b/i.test(lower)) {
     return null;
   }
@@ -519,7 +519,7 @@ function extractCandidateProjectName(text) {
   // Pattern 0a: status/priority/name/description of <cand> [project] [to ...]
   // e.g. "Change the status of asdfgb project to active" -> "asdfgb"
   // e.g. "Change priority of asdfgb project to high" -> "asdfgb"
-  const mOf = lower.match(/(?:(?:change|update|set|make|badal|badlo)\s+)?(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\s*(?:of\s+)(?:the\s+)?([a-z0-9\s_-]{2,40}?)(?:\s+(?:projects?|projekts?))?(?:\s+(?:to|as|ko|par|mein|me|mai|into)\s+|\s*$)/i);
+  const mOf = lower.match(/(?:(?:change|update|set|make|badal|badlo)\s+)?(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\s*(?:of\s+)(?:the\s+)?(?:project\s+)?([a-z0-9\s_-]{2,40}?)(?:\s+(?:projects?|projekts?))?(?:\s+(?:to|as|ko|par|mein|me|mai|into)\s+|\s*$)/i);
   if (mOf && mOf[1]) {
     const cand = mOf[1].trim();
     if (cand && !PROJECT_PRONOUNS.has(cand) && !['this', 'the', 'project', 'task'].includes(cand)) return cand;
@@ -2396,6 +2396,22 @@ function applyClientTaskStatusAndPriority(task, status, priority) {
   }
 }
 
+function parseProjectStatusChange(text) {
+  if (!text) return null;
+  const clean = text.trim().replace(/[.!?]+$/, '');
+  const english = clean.match(
+    /^(?:please\s+)?(?:change|update|set)\s+(?:the\s+)?(project\s+)?status\s+of\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:active|planning|on[- ]hold|completed|cancelled))?(?:\s+(?:to|as|into)\s+|,\s*make\s+it\s+)(.+)$/i
+  );
+  const hinglish = clean.match(/^(.+?\s+project)\s+(?:ka|ki|ke)\s+status\s+(?:change\s+karke\s+|ko\s+)?(.+?)\s+(?:kardo|kar\s+do|karo|rakho|badlo)$/i);
+  if (!english && !hinglish) return null;
+  let subject = english ? english[2] : hinglish[1];
+  if (!english?.[1] && (/^tasks?\b/i.test(subject) || !/^project\s+|\s+project$/i.test(subject))) return null;
+  const contextual = /^(?:(?:this|that|current|same|is|es|iss)\s+)?project$/i.test(subject);
+  subject = subject.replace(/^project\s+|\s+project$/gi, '').replace(/^["']|["']$/g, '').trim();
+  const status = (english ? english[3] : hinglish[2]).trim().toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  return { projectName: contextual ? null : subject, status };
+}
+
 async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', context = {}) {
   const isEn = lang === 'en';
   const userId = req?.user?._id || req?.user?.id;
@@ -2460,12 +2476,47 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
   }
 
-  let targetProject = findReferencedProject(message, projects, context.draft) ||
-    (context.draft?.lastProjectId ? projects.find(p => String(p._id || p.id) === String(context.draft.lastProjectId)) : null);
+  const projectStatusChange = context.projectStatusChange || parseProjectStatusChange(message);
+  const candidateName = extractCandidateProjectName(message);
+  const projectUpdateFailure = reply => ({
+    success: false,
+    status: 'open',
+    field: 'welcome',
+    reply,
+    draft: context.draft || null,
+    chips: [],
+  });
+  let targetProject;
+  if (projectStatusChange) {
+    if (!PROJECT_STATUS.includes(projectStatusChange.status)) {
+      return projectUpdateFailure(isEn
+        ? 'Choose a project status: Active, On Hold, Completed, Planning or Cancelled.'
+        : 'Project ka status chuniye: Active, On Hold, Completed, Planning ya Cancelled.');
+    }
+    const normalizeName = name => String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const matches = projects.filter(project => hasProjectAccess(project, userId, req?.user?.role, req?.user) &&
+      (projectStatusChange.projectName
+        ? normalizeName(project.projectName || project.name) === normalizeName(projectStatusChange.projectName)
+        : context.draft?.lastProjectId && idsEqual(project._id || project.id, context.draft.lastProjectId)));
+    if (matches.length !== 1) {
+      return projectUpdateFailure(isEn
+        ? 'I could not identify one accessible project. Check the exact project name and try again.'
+        : 'Ek matching project nahi mila. Project ka exact naam check karke dobara bhejein.');
+    }
+    [targetProject] = matches;
+    targetProjectStatus = projectStatusChange.status;
+    targetProjectPriority = null;
+    targetProjectNewName = null;
+    targetProjectDescription = null;
+  } else {
+    targetProject = findReferencedProject(message, projects, context.draft) ||
+      (!candidateName && context.draft?.lastProjectId
+        ? projects.find(p => idsEqual(p._id || p.id, context.draft.lastProjectId)) : null);
+  }
 
   if (!targetProject && isDbConnected && ProjectModel) {
     try {
-      const cand = extractCandidateProjectName(message);
+      const cand = candidateName;
       const companyId = req?.user?.company?._id || req?.user?.company || req?.user?.companyId;
       const compCode = req?.user?.companyCode;
       const q = {};
@@ -2484,7 +2535,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
           }).lean();
         }
       }
-      if (!targetProject && context.draft?.lastProjectId) {
+      if (!targetProject && !candidateName && context.draft?.lastProjectId) {
         targetProject = await ProjectModel.findById(context.draft.lastProjectId).lean();
       }
     } catch (err) {
@@ -2498,7 +2549,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   const isProjectUpdate = Boolean(
     targetProject &&
     (targetProjectStatus || targetProjectPriority || targetProjectNewName || targetProjectDescription) &&
-    !mentionsTaskExplicitly
+    (projectStatusChange || !mentionsTaskExplicitly)
   );
 
   if (isProjectUpdate) {
@@ -2524,22 +2575,29 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     if (targetProjectNewName) updatePayload.projectName = targetProjectNewName;
     if (targetProjectDescription) updatePayload.description = targetProjectDescription;
 
-    if (isDbConnected && ProjectModel && targetProject._id) {
-      try {
-        await ProjectModel.updateOne(
-          { _id: targetProject._id },
-          { $set: updatePayload }
-        );
-      } catch (err) {
-        console.warn('[taskAgentService] Error updating Project status in DB:', err);
-      }
+    if (!hasProjectAccess(targetProject, userId, req?.user?.role, req?.user)) {
+      return projectUpdateFailure(isEn ? 'You do not have access to update this project.'
+        : 'Aapke paas is project ko update karne ka access nahi hai.');
+    }
+    const projectId = targetProject._id || targetProject.id;
+    const saveFailure = () => projectUpdateFailure(isEn ? 'The project could not be saved. Please try again.'
+      : 'Project save nahi ho paya. Kripya dobara koshish karein.');
+    if ((!isDbConnected && !deps.Project) || !projectId || typeof ProjectModel?.updateOne !== 'function') {
+      return saveFailure();
+    }
+    try {
+      const filter = { _id: projectId };
+      if (targetProject.company) filter.company = targetProject.company._id || targetProject.company;
+      else if (targetProject.companyCode) filter.companyCode = targetProject.companyCode;
+      const write = await ProjectModel.updateOne(filter, { $set: updatePayload }, { runValidators: true });
+      if (!write?.matchedCount) return saveFailure();
+    } catch (err) {
+      console.warn('[taskAgentService] Error updating Project in DB:', err);
+      return saveFailure();
     }
 
     const oldName = targetProject.projectName || targetProject.name || 'Project';
-    if (targetProjectStatus) targetProject.status = targetProjectStatus;
-    if (targetProjectPriority) targetProject.priority = targetProjectPriority;
-    if (targetProjectNewName) targetProject.projectName = targetProjectNewName;
-    if (targetProjectDescription) targetProject.description = targetProjectDescription;
+    Object.assign(targetProject, updatePayload);
 
     const pName = targetProjectNewName || targetProject.projectName || targetProject.name || 'Project';
 
@@ -2593,6 +2651,8 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       ],
       candidates: [],
       notices: [],
+      projectUpdated: true,
+      updatedProjectId: String(projectId),
       canAssignOthers: context.canAssignOthers
     };
   }
@@ -6408,7 +6468,8 @@ const lastAskedField = currentDraft.asked.length > 0
   // NATURAL LANGUAGE REPORT EXPORT HANDLER (Attendance, Tasks, Projects, Clients)
   // Evaluated before chit-chat, CRM queries, or Groq deflection
   // --------------------------------------------------------------------------
-  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
+  const projectStatusChange = parseProjectStatusChange(trimmedMessage);
+  const explicitTaskUpdate = projectStatusChange || /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
     isCrmTaskUpdate(trimmedMessage);
   if (!actionHandled && trimmedMessage && !explicitTaskUpdate && isExportQuery(trimmedMessage) && !isDraftInProgress) {
     try {
@@ -6529,10 +6590,11 @@ const lastAskedField = currentDraft.asked.length > 0
 
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 4: CRM Task Status Mutations (e.g. mark completed)
-  // (Only runs when NOT in the middle of a draft, so in-draft edits update the draft instead)
+  // An explicit saved-project command takes precedence over an open task draft.
   // --------------------------------------------------------------------------
-  if (!actionHandled && !isDraftInProgress && trimmedMessage && isCrmTaskUpdate(trimmedMessage)) {
+  if (!actionHandled && trimmedMessage && (projectStatusChange || (!isDraftInProgress && isCrmTaskUpdate(trimmedMessage)))) {
     const updateResult = await handleCrmUpdate(trimmedMessage, req, deps, userLang, {
+      projectStatusChange,
       accessibleProjects,
       accessibleClients,
       canAssignOthers,
@@ -12461,6 +12523,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
 module.exports = {
   parseTaskRequest,
+  parseProjectStatusChange,
   formatHumanIstDate,
   formatAssigneeLabel,
   getCleanCheckpoints,
