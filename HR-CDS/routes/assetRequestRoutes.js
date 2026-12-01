@@ -49,6 +49,8 @@ const uploadCommentImage = multer({
 router.post('/request', protect, assetController.requestAsset);
 router.get('/my-requests', protect, assetController.getMyRequests);
 router.get('/available', protect, assetController.getAvailableAssets);
+router.post('/:id/cancel', protect, assetController.cancelRequest);
+router.patch('/:id/cancel', protect, assetController.cancelRequest);
 router.post('/:id/return-request', protect, assetController.requestAssetReturn);
 router.post('/:id/deposit', protect, assetController.depositAsset);
 router.post('/:id/confirm-deposit', protect, employeeAssetAccess('approve'), assetRequestInBranches, assetController.confirmAssetDeposit);

@@ -29,11 +29,16 @@ const countOrNull = promise => promise.catch(error => {
   return null;
 });
 
-const countPendingAssets = req => countOrNull(AssetRequest.countDocuments({
-  user: req.user._id,
-  companyCode: req.user.companyCode,
-  status: /^pending$/i,
-}));
+const escapeRegex = value => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const countPendingAssets = req => {
+  const companyCode = String(req.user?.companyCode || req.user?.company?.companyCode || '').trim();
+  return countOrNull(AssetRequest.countDocuments({
+    user: req.user._id,
+    ...(companyCode ? { companyCode: { $regex: new RegExp(`^${escapeRegex(companyCode)}$`, 'i') } } : {}),
+    status: /^pending$/i,
+  }));
+};
 
 const countPendingLeaves = req => countOrNull((async () => {
   await autoRejectExpiredLeaves({ user: req.user._id });
