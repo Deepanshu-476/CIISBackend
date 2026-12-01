@@ -103,6 +103,8 @@ const { getScopeInfo, isAssigneeInScope } = require('./taskScope');
 const { resolveAssignee, escapeRegex } = require('./assigneeResolver');
 const { getModelName } = require('./llm');
 const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
+const { runPortalAgentTurn, buildPortalAgentContext } = require('./agentOrchestrator');
+const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
 const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
@@ -6330,6 +6332,45 @@ const lastAskedField = currentDraft.asked.length > 0
         }
         break;
       case 'confirm': {
+        if (currentDraft.pendingToolCall?.name) {
+          try {
+            const agentCtx = buildPortalAgentContext(req, deps);
+            const execFn = deps.executeToolFn || executeTool;
+            const toolRes = await execFn(
+              currentDraft.pendingToolCall.name,
+              { ...(currentDraft.pendingToolCall.args || {}), confirmed: true },
+              agentCtx
+            );
+            const doneReply = toolRes?.message || 'Safaltapoorvak save ho gaya! ✅';
+            const confirmedTaskId = toolRes?.task?.id || toolRes?.task?._id;
+            const confirmedProjId = toolRes?.project?.id || toolRes?.project?._id;
+            return {
+              success: true,
+              status: 'created',
+              field: 'welcome',
+              reply: doneReply,
+              speech: doneReply,
+              speakText: doneReply,
+              draft: null,
+              taskUpdated: Boolean(confirmedTaskId),
+              updatedTaskId: confirmedTaskId ? String(confirmedTaskId) : undefined,
+              updatedTask: toolRes?.task || undefined,
+              projectUpdated: Boolean(confirmedProjId),
+              updatedProjectId: confirmedProjId ? String(confirmedProjId) : undefined,
+              chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+              canAssignOthers,
+            };
+          } catch (confirmErr) {
+            return {
+              success: false,
+              status: 'open',
+              field: 'welcome',
+              reply: confirmErr?.message || 'Save karne mein error aaya, kripya dobara koshish karein.',
+              draft: null,
+              chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+            };
+          }
+        }
         if (currentDraft.intent === 'create_client_task') {
           let savedTask = null;
           try {
@@ -6440,6 +6481,7 @@ const lastAskedField = currentDraft.asked.length > 0
   const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
+    currentDraft.pendingToolCall ||
     (currentDraft.title && String(currentDraft.title).trim()) ||
     (currentDraft.name && String(currentDraft.name).trim()) ||
     (currentDraft.client && String(currentDraft.client).trim()) ||
@@ -6575,6 +6617,47 @@ const lastAskedField = currentDraft.asked.length > 0
       language: userLang,
       meta: { model: modelName },
     };
+  }
+
+  // --------------------------------------------------------------------------
+  // AGENTIC LLM TOOL-CALLING BRAIN (ChatGPT-equivalent portal assistant)
+  // Handles natural Hindi/Hinglish/English phrasing & typos via role-gated MCP tools.
+  // --------------------------------------------------------------------------
+  const isLiveDbConnected = Boolean(mongoose?.connection?.readyState === 1);
+  const hasInjectedOfflineMocks = Boolean(
+    deps.extractFn ||
+    deps.tasks ||
+    deps.clientTasks ||
+    deps.Project ||
+    deps.ClientTask ||
+    deps.Task
+  );
+  const canUsePortalAgentBrain =
+    !actionHandled &&
+    !action &&
+    !pick &&
+    Boolean(trimmedMessage) &&
+    deps.useAgenticOrchestrator !== false &&
+    lastAskedField !== 'attachments' &&
+    !isLanguageSwitchCommand &&
+    (typeof deps.callGroqChatFn === 'function' || (isLiveDbConnected && !hasInjectedOfflineMocks));
+
+  if (canUsePortalAgentBrain) {
+    try {
+      const agentResult = await runPortalAgentTurn({
+        message: trimmedMessage,
+        req,
+        currentDraft,
+        userLang,
+        now,
+        deps,
+      });
+      if (agentResult) {
+        return agentResult;
+      }
+    } catch (agentErr) {
+      console.warn('[taskAgentService] Agent orchestrator fallback to deterministic routers:', agentErr?.message || agentErr);
+    }
   }
 
   // --------------------------------------------------------------------------

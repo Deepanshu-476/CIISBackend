@@ -1,0 +1,620 @@
+/**
+ * services/ai/agentOrchestrator.js
+ *
+ * Agentic Groq Tool-Calling brain for the in-app CIIS AI Assistant.
+ * Connects free-text/voice messages directly to the role-gated MCP tool suite
+ * so Hindi, Hinglish, English, typos, and multi-intent requests work like ChatGPT.
+ */
+
+const mongoose = require('mongoose');
+const { buildMcpAuthContext } = require('../../mcp/auth');
+const { getAvailableTools, executeTool } = require('../../mcp/tools');
+const { callGroqChat } = require('./groqCrmHelper');
+const { getModelName } = require('./llm');
+const { consumeTaskBudget } = require('../../middleware/aiTaskBudget');
+
+const MAX_TOOL_ITERATIONS = 4;
+const MAX_HISTORY_TURNS = 8;
+
+const CREATION_TOOLS = new Set([
+  'create_personal_task',
+  'assign_task',
+  'create_project',
+  'create_project_task',
+  'create_client_service_task',
+  'create_client',
+  'create_client_plan',
+]);
+
+const WRITE_OR_MUTATION_TOOLS = new Set([
+  'update_task_status',
+  'update_task',
+  'attach_file_to_task',
+]);
+
+/**
+ * Builds an MCP-compatible authenticated context from the Express user & permissions.
+ */
+function buildPortalAgentContext(req, deps = {}) {
+  if (!req?.user) return null;
+  const user = req.user;
+  const companyCode = user.companyCode || user.company?.companyCode;
+  if (!companyCode) return null;
+
+  const allowedPages = Array.isArray(deps.allowedPages)
+    ? deps.allowedPages
+    : (Array.isArray(user.allowedPages) ? user.allowedPages : null);
+
+  return buildMcpAuthContext({
+    user,
+    companyCode,
+    companyId: user.company?._id || user.company || user.companyId,
+    allowedPages,
+    authMethod: 'portal_ai',
+  });
+}
+
+/**
+ * Converts role-filtered MCP tools into compact Groq/OpenAI function tool schemas.
+ */
+function formatToolsForGroq(mcpTools = []) {
+  return mcpTools
+    .filter(t => t && t.name && t.name !== 'preview_task')
+    .map(t => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: String(t.description || '').slice(0, 500),
+        parameters: t.inputSchema || { type: 'object', properties: {} },
+      },
+    }));
+}
+
+function getCurrentIstContext(now = new Date()) {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'long',
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+    return formatter.format(now);
+  } catch {
+    return now.toISOString();
+  }
+}
+
+function summarizeDraftForPrompt(draft) {
+  if (!draft || typeof draft !== 'object') return 'None (fresh conversation turn)';
+  if (draft.pendingToolCall) {
+    return JSON.stringify({
+      state: 'AWAITING_PREVIEW_CONFIRMATION',
+      tool: draft.pendingToolCall.name,
+      args: draft.pendingToolCall.args,
+    });
+  }
+  const hasRealContent = Boolean(
+    draft.title ||
+    draft.name ||
+    draft.client ||
+    draft.projectName ||
+    draft.dueDateTime ||
+    (Array.isArray(draft.asked) && draft.asked.length > 0)
+  );
+  if (!hasRealContent && !draft.lastClientId && !draft.lastProjectId) {
+    return 'None (fresh conversation turn)';
+  }
+  const summary = {};
+  for (const key of ['intent', 'title', 'name', 'client', 'service', 'projectName', 'dueDateTime', 'priority', 'status', 'lastClientId', 'lastClientName', 'lastProjectId', 'lastProjectName']) {
+    if (draft[key]) summary[key] = draft[key];
+  }
+  return Object.keys(summary).length > 0 ? JSON.stringify(summary) : 'None (fresh conversation turn)';
+}
+
+function formatDueDateDisplay(rawDue) {
+  if (!rawDue) return null;
+  const d = new Date(rawDue);
+  if (Number.isNaN(d.getTime())) return String(rawDue);
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(d);
+  } catch {
+    return String(rawDue);
+  }
+}
+
+/**
+ * Resolves REST endpoint + preview card shape so React Preview Card buttons ([Add Task], [Edit], [Cancel])
+ * work seamlessly even when initiated by a tool call.
+ */
+async function buildPreviewBridge(toolName, rawArgs = {}, toolResult = {}, req = {}, deps = {}) {
+  const user = req.user || {};
+  const companyCode = user.companyCode || user.company?.companyCode;
+  const isDbReady = Boolean(mongoose?.connection?.readyState === 1);
+  const confirmedArgs = toolResult.taskData || toolResult.projectData || toolResult.clientData || toolResult.planData || { ...rawArgs, confirmed: true };
+  const capPriority = p => {
+    const low = String(p || 'medium').trim().toLowerCase();
+    return low === 'high' ? 'High' : (low === 'low' ? 'Low' : 'Medium');
+  };
+
+  if (toolName === 'create_client_service_task') {
+    let clientId = null;
+    const ClientModel = deps.Client || (isDbReady ? require('../../HR-CDS/models/Client') : null);
+    if (ClientModel && rawArgs.clientNameOrId) {
+      try {
+        const isId = mongoose.Types.ObjectId.isValid(String(rawArgs.clientNameOrId));
+        const found = isId
+          ? await ClientModel.findById(rawArgs.clientNameOrId).lean()
+          : await ClientModel.findOne({ companyCode, client: { $regex: new RegExp(String(rawArgs.clientNameOrId).trim(), 'i') } }).lean();
+        if (found) clientId = String(found._id);
+      } catch {}
+    }
+
+    const preview = {
+      intent: 'create_client_task',
+      title: rawArgs.title,
+      description: rawArgs.description || rawArgs.title,
+      client: rawArgs.clientNameOrId,
+      clientId,
+      service: rawArgs.serviceName,
+      assigneeLabel: rawArgs.assigneeNameOrEmail || user.name || 'Self',
+      priority: capPriority(rawArgs.priority),
+      status: rawArgs.status || 'pending',
+      dueDate: rawArgs.dueDate || null,
+      dueDateTime: formatDueDateDisplay(rawArgs.dueDate),
+    };
+    const payload = clientId ? {
+      endpoint: '/tasks/client-tasks',
+      method: 'POST',
+      multipart: false,
+      fields: {
+        clientId,
+        service: rawArgs.serviceName,
+        name: rawArgs.title,
+        description: rawArgs.description || rawArgs.title,
+        priority: capPriority(rawArgs.priority),
+        status: rawArgs.status || 'pending',
+        dueDate: rawArgs.dueDate || undefined,
+      },
+    } : null;
+
+    return {
+      intent: 'create_client_task',
+      preview,
+      payload,
+      confirmedArgs,
+      replyHi: `Client "${rawArgs.clientNameOrId}" ki "${rawArgs.serviceName}" service ke liye task "${rawArgs.title}" tayar hai. Kya ise create kar doon?`,
+      replyEn: `Task "${rawArgs.title}" for ${rawArgs.clientNameOrId} (${rawArgs.serviceName}) is ready. Shall I create it?`,
+    };
+  }
+
+  if (toolName === 'create_project') {
+    const preview = {
+      intent: 'create_project',
+      name: rawArgs.projectName,
+      title: rawArgs.projectName,
+      description: rawArgs.description || '—',
+      priority: capPriority(rawArgs.priority),
+      status: rawArgs.status || 'active',
+      startDate: rawArgs.startDate || null,
+      endDate: rawArgs.endDate || null,
+    };
+    return {
+      intent: 'create_project',
+      preview,
+      payload: {
+        endpoint: '/projects',
+        method: 'POST',
+        multipart: false,
+        fields: {
+          projectName: rawArgs.projectName,
+          description: rawArgs.description || rawArgs.projectName,
+          priority: String(rawArgs.priority || 'medium').toLowerCase(),
+          status: String(rawArgs.status || 'active').toLowerCase(),
+          startDate: rawArgs.startDate || new Date().toISOString().slice(0, 10),
+          endDate: rawArgs.endDate || undefined,
+        },
+      },
+      confirmedArgs,
+      replyHi: `Naya project "${rawArgs.projectName}" ka draft tayar hai. Kya main create kar doon?`,
+      replyEn: `New project "${rawArgs.projectName}" draft is ready. Shall I create it?`,
+    };
+  }
+
+  if (toolName === 'create_client_plan') {
+    const preview = {
+      intent: 'create_client_plan',
+      name: rawArgs.name,
+      title: rawArgs.name,
+      price: Number(rawArgs.price) || 0,
+      months: Number(rawArgs.months) || 1,
+      description: rawArgs.description || '',
+      services: Array.isArray(rawArgs.services) ? rawArgs.services : [],
+    };
+    return {
+      intent: 'create_client_plan',
+      preview,
+      payload: {
+        endpoint: '/client-plans',
+        method: 'POST',
+        multipart: false,
+        fields: preview,
+      },
+      confirmedArgs,
+      replyHi: `Client Plan "${rawArgs.name}" ka draft tayar hai. Kya main create kar doon?`,
+      replyEn: `Client Plan "${rawArgs.name}" draft is ready. Shall I create it?`,
+    };
+  }
+
+  if (toolName === 'create_client') {
+    const preview = {
+      intent: 'create_client',
+      client: rawArgs.client,
+      company: rawArgs.company,
+      city: rawArgs.city,
+      email: rawArgs.email || '',
+      services: Array.isArray(rawArgs.services) ? rawArgs.services : [],
+      status: rawArgs.status || 'Active',
+    };
+    return {
+      intent: 'create_client',
+      preview,
+      payload: {
+        endpoint: '/clientsservice',
+        method: 'POST',
+        multipart: false,
+        fields: preview,
+      },
+      confirmedArgs,
+      replyHi: `Client "${rawArgs.client}" (${rawArgs.company}) ka draft tayar hai. Kya main create kar doon?`,
+      replyEn: `Client "${rawArgs.client}" (${rawArgs.company}) draft is ready. Shall I create it?`,
+    };
+  }
+
+  // Personal task, assigned task, or project task
+  const isSelf = toolName === 'create_personal_task';
+  const isProjTask = toolName === 'create_project_task';
+  let assigneeIds = [String(user._id || user.id || '')].filter(Boolean);
+  let resolvedProjectId = rawArgs.projectId || null;
+  let resolvedProjectName = rawArgs.projectNameOrId || null;
+
+  if (isDbReady && !isSelf) {
+    const UserModel = deps.User || require('../../models/User');
+    if (rawArgs.assigneeNameOrEmail && UserModel) {
+      try {
+        const cleanA = String(rawArgs.assigneeNameOrEmail).trim();
+        const foundU = await UserModel.findOne({
+          companyCode,
+          $or: [
+            { email: { $regex: new RegExp(`^${cleanA}$`, 'i') } },
+            { name: { $regex: new RegExp(cleanA, 'i') } },
+          ],
+        }).select('_id name').lean();
+        if (foundU) assigneeIds = [String(foundU._id)];
+      } catch {}
+    }
+    if (isProjTask && rawArgs.projectNameOrId && !resolvedProjectId) {
+      try {
+        const ProjectModelRef = deps.Project || require('../../HR-CDS/models/Project').Project;
+        const foundP = await ProjectModelRef.findOne({
+          companyCode,
+          projectName: { $regex: new RegExp(String(rawArgs.projectNameOrId).trim(), 'i') },
+        }).select('_id projectName').lean();
+        if (foundP) {
+          resolvedProjectId = String(foundP._id);
+          resolvedProjectName = foundP.projectName;
+        }
+      } catch {}
+    }
+  }
+
+  const intent = isProjTask ? 'task_project' : (isSelf ? 'self_task' : 'task_assigned_user');
+  const preview = {
+    intent,
+    taskFor: isProjTask ? 'project' : (isSelf ? 'self' : 'others'),
+    title: rawArgs.title,
+    description: rawArgs.description || rawArgs.title,
+    priority: capPriority(rawArgs.priority),
+    status: rawArgs.status || 'pending',
+    dueDateTime: formatDueDateDisplay(rawArgs.dueDateTime) || rawArgs.dueDateTime || null,
+    assigneeLabel: isSelf ? (user.name || 'You (Self)') : (rawArgs.assigneeNameOrEmail || user.name || 'Team Member'),
+    projectName: resolvedProjectName,
+    checkpoints: Array.isArray(rawArgs.checkpoints) ? rawArgs.checkpoints : [],
+  };
+
+  const payload = isProjTask
+    ? (resolvedProjectId ? {
+        endpoint: `/projects/${resolvedProjectId}/tasks`,
+        method: 'POST',
+        multipart: true,
+        fields: {
+          title: rawArgs.title,
+          description: rawArgs.description || rawArgs.title,
+          priority: String(rawArgs.priority || 'medium').toLowerCase(),
+          status: rawArgs.status || 'pending',
+          dueDateTime: rawArgs.dueDateTime || undefined,
+          assignedUsers: JSON.stringify(assigneeIds),
+          projectId: resolvedProjectId,
+        },
+      } : null)
+    : {
+        endpoint: isSelf ? '/tasks/self-task' : '/tasks/assign',
+        method: 'POST',
+        multipart: isSelf ? false : true,
+        fields: {
+          title: rawArgs.title,
+          description: rawArgs.description || rawArgs.title,
+          priority: capPriority(rawArgs.priority),
+          status: rawArgs.status || 'pending',
+          dueDateTime: rawArgs.dueDateTime || undefined,
+          ...(isSelf ? {} : { assignedUsers: JSON.stringify(assigneeIds) }),
+        },
+      };
+
+  return {
+    intent,
+    preview,
+    payload,
+    confirmedArgs,
+    replyHi: `${isSelf ? 'Personal task' : 'Task'} "${rawArgs.title}" tayar hai. Kya main create kar doon?`,
+    replyEn: `${isSelf ? 'Personal task' : 'Task'} "${rawArgs.title}" is ready. Shall I create it?`,
+  };
+}
+
+/**
+ * Runs a ChatGPT-style Groq tool-calling turn scoped by the user's CIIS permissions.
+ * Returns null cleanly if Groq keys are unavailable or call fails so deterministic fallback can catch it.
+ */
+async function runPortalAgentTurn({
+  message,
+  req,
+  currentDraft = {},
+  userLang = 'hinglish',
+  now = new Date(),
+  deps = {},
+} = {}) {
+  if (!message || typeof message !== 'string') return null;
+
+  let agentCtx;
+  try {
+    agentCtx = buildPortalAgentContext(req, deps);
+  } catch (authErr) {
+    console.warn('[agentOrchestrator] Auth context error:', authErr?.message || authErr);
+    return null;
+  }
+  if (!agentCtx) return null;
+
+  const allowedMcpTools = getAvailableTools(agentCtx);
+  const groqTools = formatToolsForGroq(allowedMcpTools);
+  if (groqTools.length === 0) return null;
+
+  const companyObj = req?.user?.company || null;
+  const userName = req?.user?.name || req?.user?.email || 'User';
+  const isEn = userLang === 'en';
+  const istNow = getCurrentIstContext(now);
+  const draftSummary = summarizeDraftForPrompt(currentDraft);
+
+  const systemPrompt = `You are the CIIS AI Portal Assistant chatting naturally like ChatGPT with "${userName}" (Role: ${agentCtx.permissions.role}, Company: ${agentCtx.companyCode}).
+Current IST Date/Time: ${istNow}
+Current Open State: ${draftSummary}
+
+Core Instructions:
+1. Understand ANY Hinglish, Hindi, or English phrasing — including typos like "kr do", "add kr do isko", "bna do", "ta", "chaneg", "cmpltd", "ho gya".
+2. Always use the provided tools for portal facts and actions. Never invent tasks, clients, projects, attendance, or status updates. Never use the word "CRM" in replies; say "portal".
+3. Creation & Preview Card Rules:
+   - When creating a task, project task, client task, client, or plan, ALWAYS call the create tool with confirmed: false FIRST so the user sees the Preview Card.
+   - If Current Open State is AWAITING_PREVIEW_CONFIRMATION and the user confirms in ANY natural phrasing ("add kr do isko", "create kr do", "haan bana do", "yes do it", "ok save"), immediately call that SAME tool with confirmed: true using the pending args!
+   - If Current Open State has a pending/completed task and the user asks to create ANOTHER or NEW task ("bna do task ek or new", "add one more task", "create another task"), treat it as a BRAND-NEW request (ignore the old title/details and start fresh or ask only for the new task's details).
+   - If the user asks to edit something on an awaiting preview ("isko high kar do", "date kal kar do"), call the create tool again with confirmed: false and the updated fields.
+4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
+   - For listing tasks/clients/projects, call list_tasks / list_clients_overview / list_client_tasks first if needed to verify exact titles/IDs, then answer clearly or run update_task_status / update_task immediately without asking for confirmation.
+   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Hinglish'} with clean bullet points.`;
+
+  const historyMessages = [];
+  if (Array.isArray(currentDraft?.history)) {
+    for (const h of currentDraft.history.slice(-MAX_HISTORY_TURNS)) {
+      if (!h || !h.content) continue;
+      historyMessages.push({
+        role: h.role === 'assistant' ? 'assistant' : 'user',
+        content: String(h.content).slice(0, 600),
+      });
+    }
+  }
+
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...historyMessages,
+    { role: 'user', content: message.trim() },
+  ];
+
+  const callChatFn = deps.callGroqChatFn || callGroqChat;
+  const execToolFn = deps.executeToolFn || executeTool;
+
+  let totalTokensUsed = 0;
+  let usedModel = getModelName ? getModelName() : 'qwen/qwen3.8-27b';
+  let lastMutation = null;
+  let lastExportLinks = null;
+
+  for (let step = 0; step < MAX_TOOL_ITERATIONS; step++) {
+    const llmRes = await callChatFn({
+      messages,
+      tools: groqTools,
+      toolChoice: 'auto',
+      maxTokens: 650,
+      temperature: 0.15,
+      company: companyObj,
+    });
+
+    if (!llmRes) return null;
+    if (llmRes.model) usedModel = llmRes.model;
+    if (llmRes.usage?.total_tokens) {
+      totalTokensUsed += Number(llmRes.usage.total_tokens) || 0;
+    }
+
+    const toolCalls = Array.isArray(llmRes.toolCalls) ? llmRes.toolCalls : [];
+    if (toolCalls.length === 0) {
+      const replyText = String(llmRes.content || '').trim();
+      if (!replyText) return null;
+
+      let updatedTokenUsage = null;
+      if (totalTokensUsed > 0 && req?.user?._id && !deps.callGroqChatFn) {
+        try {
+          updatedTokenUsage = await consumeTaskBudget(req.user, totalTokensUsed);
+        } catch {}
+      }
+
+      return {
+        success: true,
+        status: 'open',
+        field: 'welcome',
+        reply: replyText,
+        speech: replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
+        speakText: replyText,
+        speakTextHi: isEn ? null : replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
+        language: userLang,
+        draft: null,
+        chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+        candidates: [],
+        notices: [],
+        ...(lastMutation || {}),
+        ...(lastExportLinks ? { exportLinks: lastExportLinks } : {}),
+        ...(updatedTokenUsage ? { tokenUsage: updatedTokenUsage } : {}),
+        meta: { model: usedModel, agentic: true, totalTokens: totalTokensUsed },
+      };
+    }
+
+    messages.push({
+      role: 'assistant',
+      content: llmRes.content || '',
+      tool_calls: toolCalls,
+    });
+
+    for (const tc of toolCalls) {
+      const toolName = tc?.function?.name || tc?.name;
+      let parsedArgs = {};
+      try {
+        const rawArgsStr = tc?.function?.arguments;
+        parsedArgs = typeof rawArgsStr === 'string'
+          ? JSON.parse(rawArgsStr || '{}')
+          : (rawArgsStr || {});
+      } catch {
+        parsedArgs = {};
+      }
+
+      let toolOutput;
+      try {
+        toolOutput = await execToolFn(toolName, parsedArgs, agentCtx);
+      } catch (toolErr) {
+        toolOutput = {
+          error: true,
+          message: toolErr?.message || `Failed to execute ${toolName}`,
+        };
+      }
+
+      // Preview Card Bridge: immediately return UI Preview Card so user can click or speak confirmation
+      if (toolOutput && toolOutput.requiresConfirmation === true && CREATION_TOOLS.has(toolName)) {
+        const bridge = await buildPreviewBridge(toolName, parsedArgs, toolOutput, req, deps);
+        const replyText = isEn ? bridge.replyEn : bridge.replyHi;
+        const readyChips = isEn
+          ? [
+              { label: 'Yes, create it', action: { type: 'confirm' } },
+              { label: 'Edit', action: { type: 'edit' } },
+              { label: 'Cancel', action: { type: 'cancel' } },
+            ]
+          : [
+              { label: 'Create', action: { type: 'confirm' } },
+              { label: 'Edit', action: { type: 'edit' } },
+              { label: 'Cancel', action: { type: 'cancel' } },
+            ];
+
+        if (totalTokensUsed > 0 && req?.user?._id && !deps.callGroqChatFn) {
+          try {
+            await consumeTaskBudget(req.user, totalTokensUsed);
+          } catch {}
+        }
+
+        return {
+          success: true,
+          status: 'ready',
+          field: 'ready',
+          reply: replyText,
+          speech: replyText,
+          speakText: replyText,
+          speakTextHi: isEn ? null : replyText,
+          language: userLang,
+          draft: {
+            intent: bridge.intent,
+            ...bridge.preview,
+            pendingToolCall: { name: toolName, args: bridge.confirmedArgs },
+          },
+          missing: [],
+          chips: readyChips,
+          candidates: [],
+          notices: [],
+          payload: bridge.payload,
+          preview: bridge.preview,
+          meta: { model: usedModel, agentic: true, totalTokens: totalTokensUsed },
+        };
+      }
+
+      // Track live DB updates/creations for UI cache/socket refreshes
+      if (toolOutput && !toolOutput.error && CREATION_TOOLS.has(toolName) && parsedArgs.confirmed === true) {
+        if (toolOutput.task?.id) {
+          lastMutation = {
+            ...(lastMutation || {}),
+            taskUpdated: true,
+            updatedTaskId: String(toolOutput.task.id),
+            updatedTask: toolOutput.task,
+          };
+        } else if (toolOutput.project?.id) {
+          lastMutation = {
+            ...(lastMutation || {}),
+            projectUpdated: true,
+            updatedProjectId: String(toolOutput.project.id),
+          };
+        }
+      }
+
+      if (toolOutput && !toolOutput.error && WRITE_OR_MUTATION_TOOLS.has(toolName)) {
+        const mutTaskId = toolOutput.task?.id || toolOutput.task?._id;
+        if (mutTaskId) {
+          lastMutation = {
+            taskUpdated: true,
+            updatedTaskId: String(mutTaskId),
+            updatedTask: toolOutput.task,
+          };
+        }
+      }
+
+      if (toolOutput && !toolOutput.error && toolName === 'export_portal_report' && toolOutput.downloadUrl) {
+        lastExportLinks = [{ label: toolOutput.fileName || 'Download Report', url: toolOutput.downloadUrl }];
+      }
+
+      messages.push({
+        role: 'tool',
+        tool_call_id: tc.id || `call_${step}_${toolName}`,
+        content: typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput),
+      });
+    }
+  }
+
+  return null;
+}
+
+module.exports = {
+  buildPortalAgentContext,
+  formatToolsForGroq,
+  buildPreviewBridge,
+  runPortalAgentTurn,
+};

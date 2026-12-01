@@ -1,0 +1,229 @@
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+
+const { parseTaskRequest } = require('../services/ai/taskAgentService');
+const { buildPortalAgentContext, formatToolsForGroq } = require('../services/ai/agentOrchestrator');
+const { getAvailableTools, executeTool } = require('../mcp/tools');
+
+describe('Agentic Tool-Calling Orchestrator', () => {
+  const employeeReq = {
+    user: {
+      _id: String(new mongoose.Types.ObjectId()),
+      name: 'Kanika Rana',
+      email: 'kanika@test.com',
+      role: 'employee',
+      companyRole: 'employee',
+      companyCode: 'TECH334753',
+      company: String(new mongoose.Types.ObjectId()),
+    },
+  };
+
+  const adminReq = {
+    user: {
+      _id: String(new mongoose.Types.ObjectId()),
+      name: 'Ashutosh Rai',
+      email: 'admin@test.com',
+      role: 'admin',
+      companyRole: 'admin',
+      companyCode: 'TECH334753',
+      company: employeeReq.user.company,
+    },
+  };
+
+  it('filters exposed Groq tool schemas strictly by user role via MCP permissions', () => {
+    const empCtx = buildPortalAgentContext(employeeReq);
+    const empTools = formatToolsForGroq(getAvailableTools(empCtx)).map(t => t.function.name);
+    assert.ok(empTools.includes('create_personal_task'));
+    assert.ok(empTools.includes('update_task_status'));
+    assert.ok(!empTools.includes('create_client_plan'));
+    assert.ok(!empTools.includes('get_attendance_summary'));
+
+    const adminCtx = buildPortalAgentContext(adminReq);
+    const adminTools = formatToolsForGroq(getAvailableTools(adminCtx)).map(t => t.function.name);
+    assert.ok(adminTools.includes('create_client_plan'));
+    assert.ok(adminTools.includes('get_attendance_summary'));
+    assert.ok(!adminTools.includes('preview_task'));
+  });
+
+  it('returns Preview Card from tool call, confirms on "add kr do isko", and starts fresh on "bna do task ek or new"', async () => {
+    const executedCalls = [];
+    const mockAdminScope = async () => ({ isOwner: false, isAdmin: true, hasAccess: true });
+
+    // Turn 1: User asks in Hinglish to add a client task -> LLM emits tool call with confirmed: false
+    const turn1 = await parseTaskRequest({
+      req: adminReq,
+      message: 'test client ki meta ads service mein efvb task add karo',
+    }, {
+      getScopeInfo: mockAdminScope,
+      callGroqChatFn: async () => ({
+        content: '',
+        toolCalls: [{
+          id: 'call_1',
+          function: {
+            name: 'create_client_service_task',
+            arguments: JSON.stringify({
+              clientNameOrId: 'test',
+              serviceName: 'meta ads',
+              title: 'efvb',
+              description: 'werfg',
+              priority: 'High',
+              confirmed: false,
+            }),
+          },
+        }],
+        usage: { total_tokens: 450 },
+        model: 'qwen/qwen3.8-27b',
+      }),
+      executeToolFn: async (name, args) => {
+        executedCalls.push({ name, args });
+        return {
+          requiresConfirmation: true,
+          previewCard: 'Preview',
+          taskData: { ...args, confirmed: true },
+        };
+      },
+    });
+
+    assert.equal(turn1.status, 'ready');
+    assert.equal(turn1.preview.title, 'efvb');
+    assert.equal(turn1.preview.client, 'test');
+    assert.equal(turn1.draft.pendingToolCall.name, 'create_client_service_task');
+
+    // Turn 2: User types "add kr do isko" while preview card is open -> LLM confirms via pendingToolCall (confirmed: true)
+    let turn2Step = 0;
+    const turn2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'add kr do isko',
+      draft: turn1.draft,
+    }, {
+      getScopeInfo: mockAdminScope,
+      callGroqChatFn: async () => {
+        turn2Step += 1;
+        if (turn2Step === 1) {
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_2',
+              function: {
+                name: 'create_client_service_task',
+                arguments: JSON.stringify({ ...turn1.draft.pendingToolCall.args, confirmed: true }),
+              },
+            }],
+            usage: { total_tokens: 320 },
+          };
+        }
+        return {
+          content: '"efvb" task "test" ki "meta ads" service mein add ho gaya hai! ✅',
+          toolCalls: [],
+          usage: { total_tokens: 120 },
+        };
+      },
+      executeToolFn: async (name, args) => {
+        executedCalls.push({ name, args });
+        return {
+          success: true,
+          message: "Task 'efvb' created successfully.",
+          task: { id: 'ct_123', title: 'efvb', status: 'pending' },
+        };
+      },
+    });
+
+    assert.equal(turn2.status, 'open');
+    assert.equal(turn2.draft, null);
+    assert.equal(turn2.taskUpdated, true);
+    assert.equal(turn2.updatedTaskId, 'ct_123');
+    assert.match(turn2.reply, /efvb/);
+    assert.equal(executedCalls.at(-1).args.confirmed, true);
+
+    // Turn 3: User says "bna do task ek or new" -> starts fresh instead of replaying old "efvb" card
+    const turn3 = await parseTaskRequest({
+      req: adminReq,
+      message: 'bna do task ek or new',
+      draft: turn2.draft,
+    }, {
+      getScopeInfo: mockAdminScope,
+      callGroqChatFn: async ({ messages }) => {
+        const sys = messages[0].content;
+        assert.match(sys, /Current Open State: None/);
+        return {
+          content: 'Zaroor! Naye task ka title ya details batayein — personal task banana hai ya kisi client/team member ke liye?',
+          toolCalls: [],
+          usage: { total_tokens: 210 },
+        };
+      },
+    });
+
+    assert.equal(turn3.status, 'open');
+    assert.equal(turn3.preview, undefined);
+    assert.match(turn3.reply, /Naye task/);
+  });
+
+  it('handles typo-heavy Hinglish status update via agent tool call and propagates taskUpdated', async () => {
+    const res = await parseTaskRequest({
+      req: employeeReq,
+      message: 'chat GPT testing task ta status completed kardo',
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: false, hasAccess: true }),
+      callGroqChatFn: async ({ messages }) => {
+        if (messages.length === 2) {
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_upd',
+              function: {
+                name: 'update_task_status',
+                arguments: JSON.stringify({ taskTitle: 'chat GPT testing', status: 'completed' }),
+              },
+            }],
+          };
+        }
+        return {
+          content: 'Task "chat GPT testing" ka status completed update kar diya gaya hai! ✅',
+          toolCalls: [],
+        };
+      },
+      executeToolFn: async () => ({
+        success: true,
+        task: { id: 't_99', title: 'chat GPT testing', status: 'completed' },
+      }),
+    });
+
+    assert.equal(res.taskUpdated, true);
+    assert.equal(res.updatedTaskId, 't_99');
+    assert.match(res.reply, /completed/);
+  });
+
+  it('enforces MCP RBAC double-check when an employee attempts an admin tool call', async () => {
+    let sawPermissionError = false;
+    const res = await parseTaskRequest({
+      req: employeeReq,
+      message: 'Gold Plan create karo 5000 ka',
+    }, {
+      callGroqChatFn: async ({ messages }) => {
+        if (messages.length === 2) {
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_denied',
+              function: {
+                name: 'create_client_plan',
+                arguments: JSON.stringify({ name: 'Gold Plan', price: 5000 }),
+              },
+            }],
+          };
+        }
+        const toolMsg = messages.find(m => m.role === 'tool');
+        sawPermissionError = Boolean(toolMsg && toolMsg.content.includes('Permission Denied'));
+        return {
+          content: 'Aapke role par client plan banane ki permission nahi hai.',
+          toolCalls: [],
+        };
+      },
+      executeToolFn: executeTool,
+    });
+
+    assert.equal(sawPermissionError, true);
+    assert.match(res.reply, /permission nahi hai/i);
+  });
+});
