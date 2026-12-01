@@ -5,6 +5,7 @@ const projectBulkImportController = require("../controllers/projectBulkImportCon
 const { protect } = require('../../middleware/authMiddleware');
 const { check } = require("express-validator");
 const { uploadRemarkImage, uploadExcel } = require('../middlewares/uploadMiddleware');
+const { authorizeCompanyTaskWrite } = require('../utils/companyTaskStatus');
 
 
 router.get("/notifications", protect, projectController.getUserNotifications);
@@ -40,6 +41,10 @@ router.put("/:id", protect, [
 ], projectController.updateProject);
 
 router.delete("/:id", protect, projectController.deleteProject);
+// End date / close project from the project page.
+router.patch("/:id/schedule", protect, projectController.updateProjectSchedule);
+router.post("/:id/milestones", protect, projectController.addMilestone);
+router.patch("/:id/milestones/:milestoneId", protect, projectController.updateMilestone);
 
 
 router.post("/:id/tasks", protect, projectController.addTask);
@@ -55,6 +60,9 @@ router.patch("/:projectId/tasks/:taskId/status", protect, [
   check("status").notEmpty().withMessage("Status is required")
 ], projectController.updateTaskStatus);
 router.patch("/:projectId/tasks/:taskId/checkpoints/:checkpointId", protect, projectController.updateTaskCheckpoint);
+// Late tasks: the assignee asks for more time; a manager (Company All Task edit permission) answers.
+router.post("/:projectId/tasks/:taskId/extension-requests", protect, projectController.requestTaskExtension);
+router.patch("/:projectId/tasks/:taskId/extension-requests/:requestId", protect, authorizeCompanyTaskWrite, projectController.decideTaskExtension);
 
 router.get("/:projectId/tasks/:taskId/activity", protect, projectController.getTaskActivityLogs);
 router.get("/:projectId/tasks/:taskId/remarks", protect, projectController.getTaskRemarks);

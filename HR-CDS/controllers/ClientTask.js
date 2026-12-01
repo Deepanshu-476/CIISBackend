@@ -2179,7 +2179,7 @@ const getClientTaskSummaries = async (req, res) => {
 
     const summaries = Object.fromEntries(clientIds.map(id => [
       id,
-      { total: 0, completed: 0, pending: 0, overdue: 0, overdueTaskNames: [] }
+      { total: 0, completed: 0, pending: 0, inProgress: 0, overdue: 0, overdueTaskNames: [] }
     ]));
 
     // Counted in the database: sending every task here only to count it moved
@@ -2202,7 +2202,9 @@ const getClientTaskSummaries = async (req, res) => {
         total: { $sum: 1 },
         completed: { $sum: { $cond: ['$done', 1, 0] } },
         overdue: { $sum: { $cond: ['$late', 1, 0] } },
-        pending: { $sum: { $cond: [{ $and: [{ $not: ['$late'] }, '$open', { $ne: ['$rawStatus', 'in-progress'] }] }, 1, 0] } },
+        pending: { $sum: { $cond: [{ $and: [{ $not: ['$late'] }, '$open', { $ne: ['$status', 'in-progress'] }] }, 1, 0] } },
+        // Active Clients showed "In Progress 0" because this count was never returned.
+        inProgress: { $sum: { $cond: [{ $and: [{ $not: ['$late'] }, '$open', { $eq: ['$status', 'in-progress'] }] }, 1, 0] } },
         overdueTaskNames: { $push: { $cond: [{ $and: ['$late', { $not: [falsy('$name')] }] }, '$name', '$$REMOVE'] } },
       } },
     ]);
@@ -2971,25 +2973,35 @@ const getTaskStats = async (req, res) => {
     const { clientId } = req.params;
     await syncExpiredSubscriptionClientTasks([clientId]);
     const overdueCutoff = getClientTaskOverdueCutoff();
+    // Same rules as the bulk summary used by Client Management. The old `completed === false`
+    // check skipped tasks that have no `completed` field, and status was compared case-sensitively,
+    // so a client with tasks due 21 May still showed "Overdue 0" (Clients audit bug 05).
+    const falsy = value => ({ $in: [value, [null, '', false, 0]] });
+    const normalizeStage = { $addFields: {
+      _done: { $not: [falsy('$completed')] },
+      _status: { $toLower: { $trim: { input: { $toString: { $cond: [falsy('$status'), 'pending', '$status'] } } } } },
+      _due: { $convert: { input: '$dueDate', to: 'date', onError: null, onNull: null } },
+    } };
     const openTaskExpression = [
-      { $eq: ['$completed', false] },
-      { $not: [{ $in: ['$status', CLIENT_TASK_OVERDUE_EXCLUDED_STATUSES] }] }
+      { $not: ['$_done'] },
+      { $not: [{ $in: ['$_status', CLIENT_TASK_OVERDUE_EXCLUDED_STATUSES] }] }
     ];
     const overdueExpression = [
       ...openTaskExpression,
-      { $ne: ['$dueDate', null] },
-      { $lt: ['$dueDate', overdueCutoff] }
+      { $ne: ['$_due', null] },
+      { $lt: ['$_due', overdueCutoff] }
     ];
     const notOverdueExpression = { $not: [{ $and: overdueExpression }] };
 
     const stats = req.query.summaryOnly === 'true' ? [] : await Task.aggregate([
       { $match: { clientId: new mongoose.Types.ObjectId(clientId) } },
+      normalizeStage,
       {
         $group: {
           _id: '$service',
           totalTasks: { $sum: 1 },
           completedTasks: {
-            $sum: { $cond: [{ $eq: ['$completed', true] }, 1, 0] }
+            $sum: { $cond: ['$_done', 1, 0] }
           },
           pendingTasks: {
             $sum: {
@@ -2997,7 +3009,7 @@ const getTaskStats = async (req, res) => {
                 {
                   $and: [
                     ...openTaskExpression,
-                    { $ne: ['$status', 'in-progress'] },
+                    { $ne: ['$_status', 'in-progress'] },
                     notOverdueExpression
                   ]
                 },
@@ -3036,12 +3048,13 @@ const getTaskStats = async (req, res) => {
 
     const overallStats = await Task.aggregate([
       { $match: { clientId: new mongoose.Types.ObjectId(clientId) } },
+      normalizeStage,
       {
         $group: {
           _id: null,
           totalTasks: { $sum: 1 },
           completedTasks: {
-            $sum: { $cond: [{ $eq: ['$completed', true] }, 1, 0] }
+            $sum: { $cond: ['$_done', 1, 0] }
           },
           pendingTasks: {
             $sum: {
@@ -3049,7 +3062,7 @@ const getTaskStats = async (req, res) => {
                 {
                   $and: [
                     ...openTaskExpression,
-                    { $ne: ['$status', 'in-progress'] },
+                    { $ne: ['$_status', 'in-progress'] },
                     notOverdueExpression
                   ]
                 },
@@ -3064,7 +3077,7 @@ const getTaskStats = async (req, res) => {
                 {
                   $and: [
                     ...openTaskExpression,
-                    { $eq: ['$status', 'in-progress'] },
+                    { $eq: ['$_status', 'in-progress'] },
                     notOverdueExpression
                   ]
                 },

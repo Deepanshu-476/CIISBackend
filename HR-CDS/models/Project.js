@@ -63,6 +63,21 @@ const CheckpointSchema = new Schema(
   { _id: true }
 );
 
+// An assignee of a late task asks the manager for more time; the manager approves or rejects it.
+const ExtensionRequestSchema = new Schema(
+  {
+    requestedBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    days: { type: Number, required: true, min: 1, max: 60 },
+    reason: { type: String, trim: true, default: "" },
+    requestedDueDate: { type: Date, required: true },
+    status: { type: String, enum: ["pending", "approved", "rejected"], default: "pending" },
+    decidedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    decidedAt: { type: Date, default: null },
+    createdAt: { type: Date, default: Date.now }
+  },
+  { _id: true }
+);
+
 const ReminderSettingsSchema = new Schema(
   {
     enabled: { type: Boolean, default: false },
@@ -104,6 +119,7 @@ const TaskSchema = new Schema(
       uploadedAt: Date
     },
     checkpoints: [CheckpointSchema],
+    extensionRequests: { type: [ExtensionRequestSchema], default: [] },
     reminderSettings: {
       type: ReminderSettingsSchema,
       default: () => ({ enabled: false, options: [], sentKeys: [] })
@@ -134,6 +150,7 @@ const ProjectSchema = new Schema(
     startDate: { type: Date },
     endDate: { type: Date },
     priority: { type: String, enum: PRIORITY_LEVELS, default: "medium" },
+    milestones: [{ title: { type: String, required: true, trim: true, maxlength: 120 }, completed: { type: Boolean, default: false }, createdAt: { type: Date, default: Date.now } }],
     pdfFile: {
       filename: String,
       path: String,

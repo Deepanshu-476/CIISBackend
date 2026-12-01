@@ -1495,6 +1495,11 @@ const getClientById = async (req, res) => {
     if (!(await require('../../middleware/pageAccess').canSeeClient(req.user, client._id))) {
       return res.status(403).json({ success: false, message: 'You can only see your own client account.' });
     }
+    // Employees of another company must not open this client by id.
+    const callerCompanyCode = String(req.user?.companyCode || req.user?.company?.companyCode || '').trim().toUpperCase();
+    if (callerCompanyCode && client.companyCode && String(client.companyCode).trim().toUpperCase() !== callerCompanyCode) {
+      return res.status(404).json({ success: false, message: 'Client not found' });
+    }
 
     res.json({
       success: true,

@@ -157,6 +157,15 @@ const clientSchema = new mongoose.Schema({
     trim: true,
     maxlength: [500, 'Notes cannot exceed 500 characters']
   },
+  // Call / meeting notes added from the client profile (Clients audit bug 10). `notes` above stays
+  // the single free-text field from the Add Client form.
+  noteEntries: [{
+    text: { type: String, trim: true, required: true, maxlength: [2000, 'Note cannot exceed 2000 characters'] },
+    authorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    authorName: { type: String, trim: true, default: '' },
+    followUpAt: { type: Date, default: null },
+    createdAt: { type: Date, default: Date.now },
+  }],
   subscription: {
     type: [{
       subscriptionNo: {
