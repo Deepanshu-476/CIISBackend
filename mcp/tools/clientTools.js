@@ -2,9 +2,68 @@ const Client = require('../../HR-CDS/models/Client');
 const ClientTask = require('../../HR-CDS/models/ClientTask');
 const ClientPlan = require('../../HR-CDS/models/ClientPlan');
 const User = require('../../models/User');
+const { resolveMember, collectClientManagerValues } = require('../../HR-CDS/utils/clientChatService');
 
 function escapeRegex(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Returns null for Admins/Managers (full company client access), or a Set of
+ * string client IDs that a regular employee is explicitly assigned to via
+ * client projectManager/assignedTo/accountManager fields or assigned ClientTasks.
+ */
+async function getAccessibleClientIdSet(ctx) {
+  if (ctx?.permissions?.canManageClients || ctx?.permissions?.canManageClientServices) {
+    return null;
+  }
+
+  const companyClients = await Client.find({
+    companyCode: ctx.companyCode,
+    status: { $ne: 'Inactive' }
+  })
+    .select('_id userId client company projectManager projectManagers assignedTo accountManager department team status')
+    .lean();
+
+  if (!companyClients.length) return new Set();
+
+  const companyUsers = await User.find({ companyCode: ctx.companyCode })
+    .select('_id name email companyRole role jobRoleName employeeType department departmentName team isActive')
+    .lean();
+
+  const uid = String(ctx.user._id);
+  const nameParts = String(ctx.user.name || '').trim().split(/\s+/).filter(p => p.length >= 3);
+  const aliasValues = [uid, ctx.user.email, ctx.user.name, ...nameParts].filter(Boolean);
+  const aliasRegexes = aliasValues.map(v => new RegExp(`^\\s*${escapeRegex(v)}`, 'i'));
+
+  const assignedTasks = await ClientTask.find({
+    clientId: { $in: companyClients.map(c => c._id) },
+    $or: [
+      { assigneeId: ctx.user._id },
+      ...(aliasRegexes.length > 0 ? [{ assignee: { $in: aliasRegexes } }] : [])
+    ]
+  }).select('clientId').lean();
+
+  const taskClientIds = new Set(assignedTasks.map(t => String(t.clientId)));
+  const allowedIds = new Set();
+
+  for (const clientDoc of companyClients) {
+    const cid = String(clientDoc._id);
+    if (taskClientIds.has(cid)) {
+      allowedIds.add(cid);
+      continue;
+    }
+    const managerValues = collectClientManagerValues(clientDoc);
+    const isAssignedMember = managerValues.some(val => {
+      const resolvedId = resolveMember(val, companyUsers, clientDoc, { logUnmatched: false });
+      return resolvedId && String(resolvedId) === uid;
+    });
+    if (isAssignedMember) {
+      allowedIds.add(cid);
+    }
+  }
+
+  return allowedIds;
 }
 
 function normalizeClientTaskStatus(statusValue) {
@@ -225,11 +284,8 @@ const clientTools = [
       },
       required: ['clientNameOrId', 'serviceName', 'title']
     },
-    permissionCheck: (ctx) => ctx.permissions.canManageClientServices,
+    permissionCheck: () => true,
     handler: async (args, ctx) => {
-      if (!ctx.permissions.canManageClientServices) {
-        throw new Error('Permission denied: Your role does not have permission to create client service tasks.');
-      }
       const { clientNameOrId, serviceName, title, description = '', dueDate, priority = 'Medium', status = 'pending', assigneeNameOrEmail, confirmed = false } = args;
 
       const client = await findClientByNameOrId(ctx.companyCode, clientNameOrId);
@@ -238,9 +294,20 @@ const clientTools = [
         throw new Error(`Client matching '${clientNameOrId}' was not found in company ${ctx.companyCode}.`);
       }
 
+      const allowedIds = await getAccessibleClientIdSet(ctx);
+      if (allowedIds !== null && !allowedIds.has(String(client._id))) {
+        throw new Error(`Permission Denied: You are not assigned as a team member on client '${client.client}'.`);
+      }
+
       let assignedUser = ctx.user;
       if (assigneeNameOrEmail) {
         const cleanAssignee = String(assigneeNameOrEmail).trim();
+        const isSelfQuery =
+          cleanAssignee.toLowerCase() === String(ctx.user.email || '').toLowerCase() ||
+          cleanAssignee.toLowerCase() === String(ctx.user.name || '').toLowerCase();
+        if (!ctx.permissions.canAssignTeamTasks && !isSelfQuery) {
+          throw new Error('Permission Denied: Regular employees can only create client tasks assigned to themselves.');
+        }
         const found = await User.findOne({
           companyCode: ctx.companyCode,
           $or: [
@@ -485,16 +552,18 @@ const clientTools = [
       },
       required: ['clientNameOrId']
     },
-    permissionCheck: (ctx) => ctx.permissions.canManageClientServices,
+    permissionCheck: () => true,
     handler: async (args, ctx) => {
-      if (!ctx.permissions.canManageClientServices) {
-        throw new Error('Permission denied: Your role does not have permission to view client tasks.');
-      }
       const { clientNameOrId, status = 'all' } = args;
       const client = await findClientByNameOrId(ctx.companyCode, clientNameOrId);
 
       if (!client) {
         throw new Error(`Client matching '${clientNameOrId}' not found.`);
+      }
+
+      const allowedIds = await getAccessibleClientIdSet(ctx);
+      if (allowedIds !== null && !allowedIds.has(String(client._id))) {
+        throw new Error(`Permission Denied: You are not assigned as a team member on client '${client.client}'.`);
       }
 
       const query = { clientId: client._id };
@@ -526,22 +595,41 @@ const clientTools = [
 
   {
     name: 'list_clients_overview',
-    description: 'Returns overview of clients, active plans, and contact details.',
+    description: 'Lists clients and their active services in your workspace. Admins/Managers see all company clients; regular employees see ONLY the clients where they are added as a team member/project manager or have assigned tasks.',
     parameters: {
       type: 'object',
       properties: {
+        search: { type: 'string', description: 'Optional client or company name search filter' },
         limit: { type: 'number', default: 20 }
       }
     },
-    permissionCheck: (ctx) => ctx.permissions.canManageClients,
+    permissionCheck: () => true,
     handler: async (args, ctx) => {
-      if (!ctx.permissions.canManageClients) {
-        throw new Error('Permission denied: Your role does not have permission to view clients.');
+      const { search = '', limit = 20 } = args || {};
+      const allowedIds = await getAccessibleClientIdSet(ctx);
+
+      if (allowedIds !== null && allowedIds.size === 0) {
+        return { total: 0, clients: [] };
       }
-      const clients = await Client.find({ companyCode: ctx.companyCode })
-        .select('client email phone activePlan status createdAt')
+
+      const query = { companyCode: ctx.companyCode };
+      if (allowedIds !== null) {
+        query._id = { $in: Array.from(allowedIds) };
+      }
+      if (search && String(search).trim()) {
+        const regex = new RegExp(escapeRegex(String(search).trim()), 'i');
+        query.$or = [{ client: regex }, { company: regex }];
+      }
+
+      const canSeePrivateContact = Boolean(ctx.permissions.canManageClients);
+      const selectFields = canSeePrivateContact
+        ? 'client company services activePlan status email phone createdAt'
+        : 'client company services status createdAt';
+
+      const clients = await Client.find(query)
+        .select(selectFields)
         .sort({ createdAt: -1 })
-        .limit(Math.min(args.limit || 20, 50))
+        .limit(Math.min(Number(limit) || 20, 50))
         .lean();
 
       return {
@@ -549,8 +637,9 @@ const clientTools = [
         clients: clients.map(c => ({
           id: c._id,
           name: c.client,
-          email: c.email,
-          phone: c.phone,
+          company: c.company,
+          services: Array.isArray(c.services) ? c.services : [],
+          ...(canSeePrivateContact ? { email: c.email, phone: c.phone } : {}),
           status: c.status || 'Active'
         }))
       };
