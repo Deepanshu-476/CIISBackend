@@ -3869,6 +3869,15 @@ async function parseTaskRequest({
   }
 
   const now = deps.now instanceof Date ? deps.now : new Date();
+  // Capture caller-injected offline test mocks before internal tenant/client hydration populates deps.clientTasks.
+  const hasCallerInjectedOfflineMocks = Boolean(
+    deps.extractFn ||
+    deps.tasks ||
+    deps.clientTasks ||
+    deps.Project ||
+    deps.ClientTask ||
+    deps.Task
+  );
   const extractFn = deps.extractFn || extractTaskDraft;
   const scopeInfoFn = deps.getScopeInfo || getScopeInfo;
   const isAssigneeInScopeFn = deps.isAssigneeInScope || isAssigneeInScope;
@@ -6625,14 +6634,6 @@ const lastAskedField = currentDraft.asked.length > 0
   // Handles natural Hindi/Hinglish/English phrasing & typos via role-gated MCP tools.
   // --------------------------------------------------------------------------
   const isLiveDbConnected = Boolean(mongoose?.connection?.readyState === 1);
-  const hasInjectedOfflineMocks = Boolean(
-    deps.extractFn ||
-    deps.tasks ||
-    deps.clientTasks ||
-    deps.Project ||
-    deps.ClientTask ||
-    deps.Task
-  );
   const canUsePortalAgentBrain =
     !actionHandled &&
     !action &&
@@ -6641,7 +6642,7 @@ const lastAskedField = currentDraft.asked.length > 0
     deps.useAgenticOrchestrator !== false &&
     lastAskedField !== 'attachments' &&
     !isLanguageSwitchCommand &&
-    (typeof deps.callGroqChatFn === 'function' || (isLiveDbConnected && !hasInjectedOfflineMocks));
+    (typeof deps.callGroqChatFn === 'function' || (isLiveDbConnected && !hasCallerInjectedOfflineMocks));
 
   if (canUsePortalAgentBrain) {
     try {

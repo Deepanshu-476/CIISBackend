@@ -1480,9 +1480,34 @@ const SELF_INTRO_REGEX = /^(?:hello|hi|namaste|hey)?[\s,;]*(?:my\s+name\s+is|i\s
 
 const INITIATION_PHRASE_REGEX = /^(?:hello|hi|namaste|hey)?[\s,;]*(?:mera\s+)?(?:ek\s+)?(?:naya\s+|new\s+)?(?:personal\s+|self\s+)?(?:task|kaam|काम|टास्क)\s*(?:banao|bana\s*do|banayein|create\s*karo|create\s*kar\s*do|karna\s*hai|likho|daalo|add\s*karo|बनाओ|बनाएं|बना\s*दो|करना\s*है)?$/i;
 
+const COMMAND_TYPO_MAP = {
+  personsal: 'personal',
+  persnal: 'personal',
+  prsonal: 'personal',
+  perosnal: 'personal',
+  peronal: 'personal',
+  parsonal: 'personal',
+  presonal: 'personal',
+  personl: 'personal',
+  personel: 'personal',
+  crete: 'create',
+  craete: 'create',
+  creat: 'create',
+  cretae: 'create',
+  taks: 'task',
+  tsak: 'task',
+  taask: 'task',
+  ugrent: 'urgent',
+  urjent: 'urgent',
+};
+
+function normalizeCommandTyposForMatch(text) {
+  return String(text || '').replace(/\b[a-z]+\b/gi, (word) => COMMAND_TYPO_MAP[word.toLowerCase()] || word);
+}
+
 function isInitiationPhrase(text) {
   if (!text) return false;
-  const clean = text.trim().toLowerCase().replace(/[\s,.;:!?]+/g, ' ');
+  const clean = normalizeCommandTyposForMatch(text.trim().toLowerCase().replace(/[\s,.;:!?]+/g, ' '));
   if (INITIATION_PHRASE_REGEX.test(clean)) return true;
   return /^(?:hello|hi|hey|namaste|please|plz)?[\s,;]*(?:create|make|add|start|banao|bana\s*do|banayein)\s*(?:a\s+|an\s+|the\s+|my\s+|one\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:ek\s+)?(?:new\s+|naya\s+|naye\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan|काम|टास्क)$/i.test(clean) ||
     /^(?:mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:ek\s+)?(?:naya\s+|nayi\s+|naye\s+|new\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan|काम|टास्क)\s*(?:banao|bana\s*do|banayein|create\s*karo|create|karo)$/i.test(clean) ||
@@ -1563,8 +1588,8 @@ function isInvalidOrCommandTitle(title, message = '', assigneeName = '') {
   const t = title.trim();
   if (t.length === 0) return true;
 
-  const normTitle = t.toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim();
-  const normMsg = String(message || '').toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim();
+  const normTitle = normalizeCommandTyposForMatch(t.toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim());
+  const normMsg = normalizeCommandTyposForMatch(String(message || '').toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim());
 
   // Strip punctuation and check bare fillers ("hlo", "hello", "hi", "hey", "ya", "yes", "ok", "ko", "haan", "nahi", etc.)
   const cleanBare = normTitle.replace(/^[#@$%&*+=~`<>{}()[\]\\/|'"]+|[#@$%&*+=~`<>{}()[\]\\/|'"]+$/g, '').trim();

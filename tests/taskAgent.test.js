@@ -11,7 +11,7 @@ const { ChatGroq } = require('@langchain/groq');
 const { DEFAULT_MODEL } = require('../services/ai/llm');
 const { resolveAssignee } = require('../services/ai/assigneeResolver');
 const { parseTask } = require('../controllers/aiController');
-const { parseHinglishSlots, applyTitleFallback } = require('../services/ai/hinglishParser');
+const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle } = require('../services/ai/hinglishParser');
 const Task = require('../HR-CDS/models/Task');
 
 describe('AI Task Agent Suite', () => {
@@ -1571,6 +1571,58 @@ describe('AI Task Agent Suite', () => {
     assert.equal(res1.draft.taskFor, 'others');
     assert.equal(res1.draft.assigneeId, vanshId);
     assert.equal(res1.draft.assigneeName, 'Vansh Test');
+  });
+
+  it('never treats typo personal-task commands like "create my personsal task" as task title and asks for title', async () => {
+    assert.equal(isInvalidOrCommandTitle('Create my personsal task', 'create my personsal task'), true);
+    assert.equal(isInvalidOrCommandTitle('crete my prsonal taks', 'crete my prsonal taks'), true);
+    assert.equal(isInvalidOrCommandTitle('Prepare personal tax summary', 'Prepare personal tax summary'), false);
+
+    const resTypo = await parseTaskRequest({
+      req: mockReq,
+      message: 'create my personsal task',
+      language: 'en',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      extractFn: async () => ({
+        title: 'Create my personsal task',
+        description: null,
+      }),
+    });
+
+    assert.equal(resTypo.status, 'needs_input');
+    assert.equal(resTypo.field, 'title');
+    assert.equal(resTypo.draft.title, null);
+  });
+
+  it('invokes agentic orchestrator when caller passes no offline mocks (even though deps.clientTasks hydrates internally)', async () => {
+    let groqCalls = 0;
+    const resAgent = await parseTaskRequest({
+      req: mockReq,
+      message: 'create my personsal task',
+      language: 'en',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      accessibleProjects: [],
+      companyUsers: [{ _id: mockReq.user._id, name: 'Test', role: 'employee', companyCode: mockReq.user.companyCode }],
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return {
+          model: 'openai/gpt-oss-120b',
+          content: 'Sure! What should the task title be?',
+          toolCalls: [],
+          usage: { total_tokens: 120 },
+        };
+      },
+    });
+
+    assert.equal(groqCalls, 1);
+    assert.equal(resAgent.meta?.agentic, true);
+    assert.match(resAgent.reply, /task title/i);
   });
 });
 
