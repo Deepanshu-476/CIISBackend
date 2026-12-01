@@ -8,8 +8,18 @@ const Branch = require('../models/Branch');
 const JobRole = require('../models/JobRole');
 const mongoose = require('mongoose');
 const { protect, isSuperAdminUser } = require('../middleware/authMiddleware');
+const { hasPageAccess } = require('../middleware/pageAccess');
 
 router.use(protect);
+
+const SIDEBAR_MANAGEMENT_PATHS = [
+  '/ciisUser/SidebarManagement',
+  '/ciisUser/sidebarmanagement',
+  '/Ciis-network/SidebarManagement',
+  '/Ciis-network/sidebarmanagement',
+  'SidebarManagement',
+  'sidebarmanagement'
+];
 
 const getUserCompanyId = (user) => {
   return String(user?.company?._id || user?.company || user?.companyId || '');
@@ -17,21 +27,24 @@ const getUserCompanyId = (user) => {
 
 const isCompanyAdminOrOwner = (user) => {
   if (!user) return false;
-  if (isSuperAdminUser(user)) return true;
+  if (user.isCompanyOwner === true || isSuperAdminUser(user)) return true;
   const roles = [user.companyRole, user.jobRole, user.role]
     .filter(Boolean)
     .map(r => String(r).trim().toLowerCase().replace(/[\s_-]+/g, '_'));
   return roles.some(r => ['owner', 'company_owner', 'companyowner', 'admin', 'company_admin'].includes(r));
 };
 
-const requireSidebarManager = (req, res, next) => {
-  if (!isCompanyAdminOrOwner(req.user)) {
+const requireSidebarAction = (action = 'edit') => async (req, res, next) => {
+  try {
+    if (isCompanyAdminOrOwner(req.user)) return next();
+    if (await hasPageAccess(req.user, { paths: SIDEBAR_MANAGEMENT_PATHS, action })) return next();
     return res.status(403).json({
       success: false,
-      message: 'Access denied. Only Company Owner or Admin can manage sidebar configurations.'
+      message: `Access denied. Only Company Owner, Admin, or users with Sidebar Management ${action} permission can manage sidebar configurations.`
     });
+  } catch (error) {
+    return next(error);
   }
-  next();
 };
 
 const getRouteKey = item => {
@@ -476,7 +489,7 @@ router.get('/config', async (req, res) => {
 });
 
 
-router.post('/', requireSidebarManager, async (req, res) => {
+router.post('/', requireSidebarAction('edit'), async (req, res) => {
   let { companyId, branchId, departmentId, role, menuItems, ranges } = req.body;
   try {
     if (!isSuperAdminUser(req.user)) {
@@ -602,7 +615,7 @@ router.post('/', requireSidebarManager, async (req, res) => {
 });
 
 
-router.put('/:id', requireSidebarManager, async (req, res) => {
+router.put('/:id', requireSidebarAction('edit'), async (req, res) => {
   try {
     const { id } = req.params;
     const { menuItems, ranges, role, departmentId, branchId } = req.body;
@@ -671,7 +684,7 @@ router.put('/:id', requireSidebarManager, async (req, res) => {
 });
 
 
-router.delete('/:id', requireSidebarManager, async (req, res) => {
+router.delete('/:id', requireSidebarAction('delete'), async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -775,3 +788,4 @@ router.filterMenuItemsByCompanyAccess = filterMenuItemsByCompanyAccess;
 module.exports = router;
 module.exports.findSidebarConfig = findSidebarConfig;
 module.exports.invalidateSidebarCache = invalidateSidebarCache;
+module.exports.requireSidebarAction = requireSidebarAction;

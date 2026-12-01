@@ -113,7 +113,7 @@ const SidebarConfig = require('../../models/SidebarConfig');
 const ClientTask = require('../../HR-CDS/models/ClientTask');
 const Client = require('../../HR-CDS/models/Client');
 const ClientPlan = require('../../HR-CDS/models/ClientPlan');
-const { Project: DefaultProjectModel } = require('../../HR-CDS/models/Project');
+const { Project: DefaultProjectModel, PROJECT_STATUS } = require('../../HR-CDS/models/Project');
 const {
   resolveProject,
   resolveProjectAssignee,
@@ -186,7 +186,7 @@ function hasExplicitFieldEditIntent(text) {
   if (/(?:title|naam|नाम|description|विवरण|डिस्क्रिप्शन|priority|प्रायोरिटी|status|स्टेटस|due|baje|बजे|time|samay|समय|date|tarikh|tareekh|तारीख|minute|min|मिनट|hour|ghanta|घंटा|reminder|रिमाइंडर|checkpoints|चेकपॉइंट|assign|project)/iu.test(clean)) {
     return true;
   }
-  if (/(?:badlo|badal|change|बदलो|बदल|set\s+karo|rakho|रखो)/iu.test(clean)) {
+  if (/(?:badlo|badal|change|edit|modify|update|बदलो|बदल|एडिट|set\s+karo|rakho|रखो)/iu.test(clean)) {
     return true;
   }
   if (/(?<![\p{L}\p{M}])(?:kal|कल|aaj|आज|tomorrow|today)(?![\p{L}\p{M}])/iu.test(clean)) {
@@ -511,7 +511,7 @@ const PROJECT_PRONOUNS = new Set([
 
 function extractCandidateProjectName(text) {
   if (!text || typeof text !== 'string') return null;
-  const lower = text.toLowerCase().trim();
+  const lower = text.toLowerCase().trim().replace(/[.!?]+$/, '');
   if (/\b(?:how\s+many|kitne|kitna|total|count|tasks?|टास्क)\b/i.test(lower)) {
     return null;
   }
@@ -519,7 +519,7 @@ function extractCandidateProjectName(text) {
   // Pattern 0a: status/priority/name/description of <cand> [project] [to ...]
   // e.g. "Change the status of asdfgb project to active" -> "asdfgb"
   // e.g. "Change priority of asdfgb project to high" -> "asdfgb"
-  const mOf = lower.match(/(?:(?:change|update|set|make|badal|badlo)\s+)?(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\s*(?:of\s+)(?:the\s+)?([a-z0-9\s_-]{2,40}?)(?:\s+(?:projects?|projekts?))?(?:\s+(?:to|as|ko|par|mein|me|mai|into)\s+|\s*$)/i);
+  const mOf = lower.match(/(?:(?:change|update|set|make|badal|badlo)\s+)?(?:the\s+)?(?:status|priority|name|naam|title|description|desc)\s*(?:of\s+)(?:the\s+)?(?:project\s+)?([a-z0-9\s_-]{2,40}?)(?:\s+(?:projects?|projekts?))?(?:\s+(?:to|as|ko|par|mein|me|mai|into)\s+|\s*$)/i);
   if (mOf && mOf[1]) {
     const cand = mOf[1].trim();
     if (cand && !PROJECT_PRONOUNS.has(cand) && !['this', 'the', 'project', 'task'].includes(cand)) return cand;
@@ -836,7 +836,7 @@ function isCrmTaskUpdate(text) {
     /\b(?:create|banao|bana\s*do|banayein|add|naya|nayi|naye|new)\s*(?:a\s+|an\s+|the\s+|my\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan)\b/i.test(clean) ||
     /\b(?:personal\s+task|self\s+task|mera\s+task|apna\s+task)\s*(?:create|banao|bana\s*do|banayein)\b/i.test(clean) ||
     /(?:मेरा|मेरी|मेरे|अपना|अपने)\s*(?:पर्सनल\s*)?टास्क\s*(?:क्रिएट|बनाओ|बना\s*दो|बनाएं|करो)/iu.test(clean) ||
-    /(?:टास्क\s*का\s*नाम|task\s*ka\s*naam|task\s*name)\b/i.test(clean) ||
+    /(?:टास्क\s*का\s*नाम|\btask\s+(?:ka\s+)?(?:naam|name|title)\b)/i.test(clean) ||
     /\b(?:create\s+task|create\s+project|create\s+client|create\s+plan)\b/i.test(clean) ||
     /\b(?:personal\s+task\s+create|task\s+create\s+karo)\b/i.test(clean)
   );
@@ -852,7 +852,8 @@ function isCrmTaskUpdate(text) {
 
   const explicitTransition = TASK_STATUS_TRANSITION.test(clean) &&
     /\b(?:move|change|update|set|switch|kar\s*do|karo|badlo)\b/i.test(clean);
-  return explicitTransition || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
+  const namedStatusChange = /^(?:mark|set|make)\s+.+?\s+(?:(?:as|to)\s+)?(?:completed?|done|in[- ]progress|pending|on[- ]?hold|high|low|medium)[\s.!?]*$/i.test(clean);
+  return explicitTransition || namedStatusChange || CRM_TASK_COMPLETE_REGEX.test(clean) || CRM_TASK_UPDATE_REGEX.test(clean) || CRM_TASK_EDIT_REGEX.test(clean);
 }
 
 function getIstDayRange(now = new Date()) {
@@ -1058,7 +1059,7 @@ function isActionOrCreationCommand(text) {
     /\b(?:create|banao|bana\s*do|banayein|add|naya|nayi|naye|new)\s*(?:a\s+|an\s+|the\s+|my\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:personal\s+|self\s+|client\s+)?(?:task|project|client|plan)\b/i.test(clean) ||
     /\b(?:personal\s+task|self\s+task|client\s+task|mera\s+task|apna\s+task)\s*(?:create|banao|bana\s*do|banayein)\b/i.test(clean) ||
     /(?:मेरा|मेरी|मेरे|अपना|अपने)\s*(?:पर्सनल\s*)?टास्क\s*(?:क्रिएट|बनाओ|बना\s*दो|बनाएं|करो)/iu.test(clean) ||
-    /(?:टास्क\s*का\s*नाम|task\s*ka\s*naam|task\s*name)\b/i.test(clean) ||
+    /(?:टास्क\s*का\s*नाम|\btask\s+(?:ka\s+)?(?:naam|name|title)\b)/i.test(clean) ||
     /\b(?:create\s+task|create\s+project|create\s+client|create\s+plan|create\s+client\s+task)\b/i.test(clean) ||
     /\b(?:personal\s+task\s+create|task\s+create\s+karo|client\s+task\s+create)\b/i.test(clean)
   );
@@ -2395,6 +2396,22 @@ function applyClientTaskStatusAndPriority(task, status, priority) {
   }
 }
 
+function parseProjectStatusChange(text) {
+  if (!text) return null;
+  const clean = text.trim().replace(/[.!?]+$/, '');
+  const english = clean.match(
+    /^(?:please\s+)?(?:change|update|set)\s+(?:the\s+)?(project\s+)?status\s+of\s+(?:the\s+)?(.+?)(?:\s+from\s+(?:active|planning|on[- ]hold|completed|cancelled))?(?:\s+(?:to|as|into)\s+|,\s*make\s+it\s+)(.+)$/i
+  );
+  const hinglish = clean.match(/^(.+?\s+project)\s+(?:ka|ki|ke)\s+status\s+(?:change\s+karke\s+|ko\s+)?(.+?)\s+(?:kardo|kar\s+do|karo|rakho|badlo)$/i);
+  if (!english && !hinglish) return null;
+  let subject = english ? english[2] : hinglish[1];
+  if (!english?.[1] && (/^tasks?\b/i.test(subject) || !/^project\s+|\s+project$/i.test(subject))) return null;
+  const contextual = /^(?:(?:this|that|current|same|is|es|iss)\s+)?project$/i.test(subject);
+  subject = subject.replace(/^project\s+|\s+project$/gi, '').replace(/^["']|["']$/g, '').trim();
+  const status = (english ? english[3] : hinglish[2]).trim().toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ');
+  return { projectName: contextual ? null : subject, status };
+}
+
 async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', context = {}) {
   const isEn = lang === 'en';
   const userId = req?.user?._id || req?.user?.id;
@@ -2459,12 +2476,47 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
   }
 
-  let targetProject = findReferencedProject(message, projects, context.draft) ||
-    (context.draft?.lastProjectId ? projects.find(p => String(p._id || p.id) === String(context.draft.lastProjectId)) : null);
+  const projectStatusChange = context.projectStatusChange || parseProjectStatusChange(message);
+  const candidateName = extractCandidateProjectName(message);
+  const projectUpdateFailure = reply => ({
+    success: false,
+    status: 'open',
+    field: 'welcome',
+    reply,
+    draft: context.draft || null,
+    chips: [],
+  });
+  let targetProject;
+  if (projectStatusChange) {
+    if (!PROJECT_STATUS.includes(projectStatusChange.status)) {
+      return projectUpdateFailure(isEn
+        ? 'Choose a project status: Active, On Hold, Completed, Planning or Cancelled.'
+        : 'Project ka status chuniye: Active, On Hold, Completed, Planning ya Cancelled.');
+    }
+    const normalizeName = name => String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const matches = projects.filter(project => hasProjectAccess(project, userId, req?.user?.role, req?.user) &&
+      (projectStatusChange.projectName
+        ? normalizeName(project.projectName || project.name) === normalizeName(projectStatusChange.projectName)
+        : context.draft?.lastProjectId && idsEqual(project._id || project.id, context.draft.lastProjectId)));
+    if (matches.length !== 1) {
+      return projectUpdateFailure(isEn
+        ? 'I could not identify one accessible project. Check the exact project name and try again.'
+        : 'Ek matching project nahi mila. Project ka exact naam check karke dobara bhejein.');
+    }
+    [targetProject] = matches;
+    targetProjectStatus = projectStatusChange.status;
+    targetProjectPriority = null;
+    targetProjectNewName = null;
+    targetProjectDescription = null;
+  } else {
+    targetProject = findReferencedProject(message, projects, context.draft) ||
+      (!candidateName && context.draft?.lastProjectId
+        ? projects.find(p => idsEqual(p._id || p.id, context.draft.lastProjectId)) : null);
+  }
 
   if (!targetProject && isDbConnected && ProjectModel) {
     try {
-      const cand = extractCandidateProjectName(message);
+      const cand = candidateName;
       const companyId = req?.user?.company?._id || req?.user?.company || req?.user?.companyId;
       const compCode = req?.user?.companyCode;
       const q = {};
@@ -2483,7 +2535,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
           }).lean();
         }
       }
-      if (!targetProject && context.draft?.lastProjectId) {
+      if (!targetProject && !candidateName && context.draft?.lastProjectId) {
         targetProject = await ProjectModel.findById(context.draft.lastProjectId).lean();
       }
     } catch (err) {
@@ -2497,7 +2549,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   const isProjectUpdate = Boolean(
     targetProject &&
     (targetProjectStatus || targetProjectPriority || targetProjectNewName || targetProjectDescription) &&
-    !mentionsTaskExplicitly
+    (projectStatusChange || !mentionsTaskExplicitly)
   );
 
   if (isProjectUpdate) {
@@ -2523,22 +2575,29 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     if (targetProjectNewName) updatePayload.projectName = targetProjectNewName;
     if (targetProjectDescription) updatePayload.description = targetProjectDescription;
 
-    if (isDbConnected && ProjectModel && targetProject._id) {
-      try {
-        await ProjectModel.updateOne(
-          { _id: targetProject._id },
-          { $set: updatePayload }
-        );
-      } catch (err) {
-        console.warn('[taskAgentService] Error updating Project status in DB:', err);
-      }
+    if (!hasProjectAccess(targetProject, userId, req?.user?.role, req?.user)) {
+      return projectUpdateFailure(isEn ? 'You do not have access to update this project.'
+        : 'Aapke paas is project ko update karne ka access nahi hai.');
+    }
+    const projectId = targetProject._id || targetProject.id;
+    const saveFailure = () => projectUpdateFailure(isEn ? 'The project could not be saved. Please try again.'
+      : 'Project save nahi ho paya. Kripya dobara koshish karein.');
+    if ((!isDbConnected && !deps.Project) || !projectId || typeof ProjectModel?.updateOne !== 'function') {
+      return saveFailure();
+    }
+    try {
+      const filter = { _id: projectId };
+      if (targetProject.company) filter.company = targetProject.company._id || targetProject.company;
+      else if (targetProject.companyCode) filter.companyCode = targetProject.companyCode;
+      const write = await ProjectModel.updateOne(filter, { $set: updatePayload }, { runValidators: true });
+      if (!write?.matchedCount) return saveFailure();
+    } catch (err) {
+      console.warn('[taskAgentService] Error updating Project in DB:', err);
+      return saveFailure();
     }
 
     const oldName = targetProject.projectName || targetProject.name || 'Project';
-    if (targetProjectStatus) targetProject.status = targetProjectStatus;
-    if (targetProjectPriority) targetProject.priority = targetProjectPriority;
-    if (targetProjectNewName) targetProject.projectName = targetProjectNewName;
-    if (targetProjectDescription) targetProject.description = targetProjectDescription;
+    Object.assign(targetProject, updatePayload);
 
     const pName = targetProjectNewName || targetProject.projectName || targetProject.name || 'Project';
 
@@ -2592,6 +2651,8 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       ],
       candidates: [],
       notices: [],
+      projectUpdated: true,
+      updatedProjectId: String(projectId),
       canAssignOthers: context.canAssignOthers
     };
   }
@@ -2944,6 +3005,8 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       if (sc > bestScore) {
         bestScore = sc;
         best = item;
+      } else if (sc === bestScore) {
+        best = null;
       }
     }
     return bestScore >= 60 ? best : null;
@@ -3042,13 +3105,13 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   }
 
   // Live DB search for general TaskModel (prefer user's own / assigned tasks, with token fallback):
-  if (!updatedDoc && isDbReady && TaskModel && typeof TaskModel.findOne === 'function') {
+  if (!updatedDoc && isDbReady && userId && companyCodeFilter && typeof TaskModel?.find === 'function') {
     try {
       const baseQuery = {
         isActive: { $ne: false },
-        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
+        companyCode: companyCodeFilter
       };
-      const userScopeQuery = userId ? {
+      const userScopeQuery = {
         ...baseQuery,
         $or: [
           { createdBy: userId },
@@ -3057,16 +3120,18 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
           { 'assignedUsers.user': userId },
           { user: userId }
         ]
-      } : baseQuery;
+      };
 
       const titleRegex = new RegExp(escapeRegex(taskCandidate), 'i');
-      let tTask = await TaskModel.findOne({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 });
-      if (!tTask && typeof TaskModel.find === 'function') {
-        const recentOwn = await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
-        tTask = pickBestScoredMatch(recentOwn, t => t.title || t.name);
-      }
-      if (!tTask && userId) {
-        tTask = await TaskModel.findOne({ ...baseQuery, title: titleRegex }).sort({ createdAt: -1 });
+      const namedOwn = await TaskModel.find({ ...userScopeQuery, title: titleRegex }).sort({ createdAt: -1 }).limit(80);
+      const ownCandidates = namedOwn.length
+        ? namedOwn
+        : await TaskModel.find(userScopeQuery).sort({ createdAt: -1 }).limit(80);
+      let tTask = pickBestScoredMatch(ownCandidates, t => t.title || t.name);
+      if (!tTask && context.scope?.isOwner && !ownCandidates.some(t => scoreTitleMatch(t.title || t.name, taskCandidate))) {
+        const exactTitle = new RegExp(`^${escapeRegex(taskCandidate)}$`, 'i');
+        const companyMatches = await TaskModel.find({ ...baseQuery, title: exactTitle }).limit(2);
+        tTask = pickBestScoredMatch(companyMatches, t => t.title || t.name);
       }
       if (tTask) {
         applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
@@ -3184,7 +3249,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
               tItem.remarks.push(statusRemarkDoc);
             }
 
-            await ProjectModel.updateOne(
+            const writeResult = await ProjectModel.updateOne(
               { _id: pDoc._id, "tasks._id": tItem._id },
               {
                 $set: updateFields,
@@ -3195,10 +3260,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
               }
             );
 
-            if (typeof pDoc.markModified === 'function') pDoc.markModified('tasks');
-            try {
-              await pDoc.save();
-            } catch (saveErr) {}
+            if (!writeResult?.matchedCount) throw new Error('Project task no longer matches the update');
 
             updatedDoc = {
               ...(typeof tItem.toObject === 'function' ? tItem.toObject() : tItem),
@@ -3213,7 +3275,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
 
     // Memory mock update fallback for Project tasks
-    if (!updatedDoc) {
+    if (!updatedDoc && !isDbReady) {
       const projList = context.accessibleProjects || deps.accessibleProjects || [];
       for (const p of projList) {
         if (Array.isArray(p.tasks)) {
@@ -4579,13 +4641,14 @@ const lastAskedField = currentDraft.asked.length > 0
         const pUserId = req?.user?._id || req?.user?.id;
 
         let updatedTaskItem = null;
-        let projectName = '';
 
-        if (isDbReady && ProjectModel && targetProjectId) {
+        const canWriteProject = (isDbReady || Boolean(deps.Project))
+          && typeof ProjectModel?.findById === 'function'
+          && typeof ProjectModel?.updateOne === 'function';
+        if (canWriteProject && targetProjectId) {
           try {
             const pDoc = await ProjectModel.findById(targetProjectId);
             if (pDoc) {
-              projectName = pDoc.projectName;
               if (!hasProjectAccess(pDoc, pUserId, req?.user?.role, req?.user)) {
                 const denial = isEn ? "You do not have access to update tasks in this project." : "Aapke paas is project ke tasks update karne ka access nahi hai.";
                 return {
@@ -4609,19 +4672,17 @@ const lastAskedField = currentDraft.asked.length > 0
                   "tasks.$.updatedAt": now,
                   "tasks.$.statusChangedAt": now
                 };
-                tItem.status = nextProjStatus;
+                const previousStatus = tItem.status;
                 if (nextProjStatus === 'completed') {
                   updateFields["tasks.$.completionDate"] = now;
-                  tItem.completionDate = now;
                 } else if (tItem.completionDate) {
                   updateFields["tasks.$.completionDate"] = null;
-                  tItem.completionDate = null;
                 }
 
                 const activityLog = {
                   type: 'status_change',
                   description: `Status changed to ${nextProjStatus} via CIIS AI`,
-                  oldValue: tItem.status,
+                  oldValue: previousStatus,
                   newValue: nextProjStatus,
                   performedBy: pUserId,
                   performedByName: req?.user?.name || 'User',
@@ -4638,14 +4699,7 @@ const lastAskedField = currentDraft.asked.length > 0
                   createdAt: now
                 } : null;
 
-                if (!Array.isArray(tItem.activityLogs)) tItem.activityLogs = [];
-                tItem.activityLogs.push(activityLog);
-                if (statusRemarkDoc) {
-                  if (!Array.isArray(tItem.remarks)) tItem.remarks = [];
-                  tItem.remarks.push(statusRemarkDoc);
-                }
-
-                await ProjectModel.updateOne(
+                const writeResult = await ProjectModel.updateOne(
                   { _id: pDoc._id, "tasks._id": tItem._id },
                   {
                     $set: updateFields,
@@ -4656,11 +4710,15 @@ const lastAskedField = currentDraft.asked.length > 0
                   }
                 );
 
-                if (typeof pDoc.markModified === 'function') pDoc.markModified('tasks');
-                try {
-                  await pDoc.save();
-                } catch (saveErr) {}
-                updatedTaskItem = tItem;
+                if (writeResult?.matchedCount) {
+                  updatedTaskItem = {
+                    ...(typeof tItem.toObject === 'function' ? tItem.toObject() : tItem),
+                    status: nextProjStatus,
+                    updatedAt: now,
+                    statusChangedAt: now,
+                    completionDate: nextProjStatus === 'completed' ? now : null,
+                  };
+                }
               }
             }
           } catch (e) {
@@ -4668,15 +4726,28 @@ const lastAskedField = currentDraft.asked.length > 0
           }
         }
 
-        // Also update memory mock if in deps/context
-        const memProjects = context.accessibleProjects || deps.accessibleProjects || deps.projects || [];
-        const memProj = memProjects.find(p => String(p._id || p.id) === String(targetProjectId));
-        if (memProj && Array.isArray(memProj.tasks)) {
-          const memTask = memProj.tasks.find(t => String(t._id || t.id) === String(targetTaskId));
+        if (!isDbReady && !canWriteProject) {
+          const memProj = accessibleProjects.find(p => String(p._id || p.id) === String(targetProjectId));
+          const memTask = memProj?.tasks?.find(t => String(t._id || t.id) === String(targetTaskId));
           if (memTask) {
             memTask.status = targetStatus.toLowerCase();
             if (!updatedTaskItem) updatedTaskItem = memTask;
           }
+        }
+
+        if (!updatedTaskItem) {
+          const reply = isEn
+            ? 'Could not update the project task. Please check the task and try again.'
+            : 'Project task update nahi ho paya. Task check karke dobara koshish karein.';
+          return {
+            success: false,
+            status: 'open',
+            field: 'welcome',
+            reply,
+            draft: currentDraft,
+            taskUpdated: false,
+            chips: [{ label: 'View Tasks', action: { type: 'view_project_tasks', projectId: targetProjectId } }],
+          };
         }
 
         const rep = isEn
@@ -4908,6 +4979,7 @@ const lastAskedField = currentDraft.asked.length > 0
             case 'set_team_members': {
         actionHandled = true;
         const rawMembers = Array.isArray(action.members) ? action.members : [];
+        const rawUserIds = Array.isArray(action.userIds) ? action.userIds : [];
         let compUsers = deps.companyUsers || [];
         if ((!compUsers || compUsers.length === 0) && mongoose?.connection?.readyState === 1 && (deps.User || mongoose.models.User)) {
           try {
@@ -4917,8 +4989,11 @@ const lastAskedField = currentDraft.asked.length > 0
           } catch {}
         }
         const addedList = [];
-        rawMembers.forEach(m => {
-          const mId = typeof m === 'object' ? String(m.id || m._id || m.userId || '') : '';
+        const seenMemberKeys = new Set();
+        rawMembers.forEach((m, idx) => {
+          const mId = typeof m === 'object'
+            ? String(m.id || m._id || m.userId || rawUserIds[idx] || '')
+            : String(rawUserIds[idx] || '');
           const mName = typeof m === 'object' ? (m.name || m.label || '') : String(m);
           const matchedUser = (compUsers || []).find(u =>
             (mId && String(u._id || u.id) === mId) ||
@@ -4926,7 +5001,9 @@ const lastAskedField = currentDraft.asked.length > 0
           );
           const finalName = matchedUser?.name || mName;
           const finalId = String(matchedUser?._id || matchedUser?.id || mId || '');
-          if (finalName) {
+          const dedupeKey = finalId || finalName.toLowerCase();
+          if (finalName && !seenMemberKeys.has(dedupeKey)) {
+            seenMemberKeys.add(dedupeKey);
             addedList.push({
               id: finalId,
               name: finalName,
@@ -4951,6 +5028,19 @@ const lastAskedField = currentDraft.asked.length > 0
         } else if (currentDraft.intent === 'task_assigned_user') {
           currentDraft.assignees = addedList;
           currentDraft.assignedUsers = addedList.map(m => m.id).filter(Boolean);
+          currentDraft.assigneeLedger = addedList.map(m => ({
+            rawName: m.name,
+            displayName: m.name,
+            userId: m.id,
+            status: 'resolved',
+            user: {
+              id: m.id,
+              _id: m.id,
+              name: m.name,
+              label: m.label,
+              department: m.department,
+            },
+          }));
           if (addedList.length > 0) {
             currentDraft.assigneeId = addedList[0].id;
             currentDraft.assigneeName = addedList.map(m => m.name).join(', ');
@@ -6020,6 +6110,12 @@ const lastAskedField = currentDraft.asked.length > 0
           if (!currentDraft.skipped.includes('assignee')) currentDraft.skipped.push('assignee');
         }
         allOptional.forEach((fieldKey) => {
+          if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+            (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+            if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+            return;
+          }
           if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
           if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
             if (fieldKey === 'description') currentDraft.description = '';
@@ -6228,6 +6324,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
+  const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     (currentDraft.title && String(currentDraft.title).trim()) ||
@@ -6371,7 +6468,8 @@ const lastAskedField = currentDraft.asked.length > 0
   // NATURAL LANGUAGE REPORT EXPORT HANDLER (Attendance, Tasks, Projects, Clients)
   // Evaluated before chit-chat, CRM queries, or Groq deflection
   // --------------------------------------------------------------------------
-  const explicitTaskUpdate = /\b(?:move|switch|change|update|set|mark|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
+  const projectStatusChange = parseProjectStatusChange(trimmedMessage);
+  const explicitTaskUpdate = projectStatusChange || /\b(?:move|switch|change|update|set|mark|make|kardo|kar\s*do|karo|badlo)\b/i.test(trimmedMessage) &&
     isCrmTaskUpdate(trimmedMessage);
   if (!actionHandled && trimmedMessage && !explicitTaskUpdate && isExportQuery(trimmedMessage) && !isDraftInProgress) {
     try {
@@ -6478,7 +6576,7 @@ const lastAskedField = currentDraft.asked.length > 0
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 3: Intelligent CRM Read Queries (tasks, projects, clients)
   // --------------------------------------------------------------------------
-  if (!actionHandled && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
+  if (!actionHandled && !explicitTaskUpdate && (!isDraftInProgress || !isInfoMsg) && trimmedMessage && isCrmQuery(trimmedMessage) && !isActionOrCreationCommand(trimmedMessage)) {
     const crmResult = await handleCrmQuery(trimmedMessage, req, deps, userLang, {
       accessibleProjects,
       accessibleClients,
@@ -6492,10 +6590,11 @@ const lastAskedField = currentDraft.asked.length > 0
 
   // --------------------------------------------------------------------------
   // CONVERSATIONAL ROUTER 4: CRM Task Status Mutations (e.g. mark completed)
-  // (Only runs when NOT in the middle of a draft, so in-draft edits update the draft instead)
+  // An explicit saved-project command takes precedence over an open task draft.
   // --------------------------------------------------------------------------
-  if (!actionHandled && !isDraftInProgress && trimmedMessage && isCrmTaskUpdate(trimmedMessage)) {
+  if (!actionHandled && trimmedMessage && (projectStatusChange || (!isDraftInProgress && isCrmTaskUpdate(trimmedMessage)))) {
     const updateResult = await handleCrmUpdate(trimmedMessage, req, deps, userLang, {
+      projectStatusChange,
       accessibleProjects,
       accessibleClients,
       canAssignOthers,
@@ -7453,6 +7552,45 @@ const lastAskedField = currentDraft.asked.length > 0
     const payload = FORM_REGISTRY.create_client_task.buildPayload(currentDraft, req?.user || {});
     const preview = FORM_REGISTRY.create_client_task.buildPreview(currentDraft, req?.user || {});
 
+    const clientTaskFieldKeywords = /(?:title|naam|नाम|description|विवरण|डिस्क्रिप्शन|priority|प्रायोरिटी|due|kal|कल|aaj|आज|tomorrow|today|baje|बजे|time|samay|समय|date|tareekh|tarikh|तारीख|reminder|रिमाइंडर|checkpoints|चेकपॉइंट)/iu.test(trimmedMessage);
+    if (wantsEditPrompt || (!actionHandled && detectedIntent?.type === 'confirm_no' && !clientTaskFieldKeywords)) {
+      currentDraft.awaitingEdit = true;
+      const editReply = isEn
+        ? 'Please tell me what changes you would like to make, and I will update them.'
+        : 'Ji batayein kya changes karne hain? Main kar dungi.';
+      const editChips = isEn ? [
+        { label: 'Change priority', action: { type: 'ask', field: 'priority' } },
+        { label: 'Change date/time', action: { type: 'ask', field: 'dueDateTime' } },
+        { label: 'Change reminder', action: { type: 'ask', field: 'reminder' } },
+        { label: currentDraft.clientTaskId ? 'Yes, assign it' : 'Yes, create it', action: { type: 'confirm' } },
+      ] : [
+        { label: 'Priority badlo', action: { type: 'ask', field: 'priority' } },
+        { label: 'Date/Time badlo', action: { type: 'ask', field: 'dueDateTime' } },
+        { label: 'Reminder badlo', action: { type: 'ask', field: 'reminder' } },
+        { label: currentDraft.clientTaskId ? 'Haan, assign karo' : 'Haan, create karo', action: { type: 'confirm' } },
+      ];
+      return {
+        success: true,
+        status: 'ready',
+        field: 'ready',
+        reply: editReply,
+        speech: editReply,
+        speakText: editReply,
+        draft: currentDraft,
+        missing: [],
+        chips: editChips,
+        candidates: [],
+        notices,
+        canAssignOthers: false,
+        payload,
+        preview,
+        intent: { type: 'confirm_no' },
+        meta: { model: modelName },
+      };
+    }
+
+    currentDraft.awaitingEdit = false;
+
     const readyReply = isEn
       ? (currentDraft.clientTaskId
         ? `Task "${currentDraft.title}" under "${currentDraft.service}" for "${currentDraft.client}" is ready to be assigned to you. Shall I assign it?`
@@ -7636,7 +7774,8 @@ const lastAskedField = currentDraft.asked.length > 0
   }
 
   // Permission enforcement: if user cannot assign others, force to self_task
-  if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user') && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
+  const requestsPersonalTaskAssignment = currentDraft.intent === 'self_task' && !actionHandled && !isDraftInProgress && isExplicitAssignCommand;
+  if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user' || requestsPersonalTaskAssignment) && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
     currentDraft.taskFor = 'self';
     currentDraft.wantsOthers = false;
     currentDraft.intent = 'self_task';
@@ -7646,7 +7785,10 @@ const lastAskedField = currentDraft.asked.length > 0
     currentDraft.assignees = [];
     currentDraft.assignedUsers = [];
     currentDraft.pendingAssigneeNames = [];
-    notices.push('Aapko dusron ko task assign karne ki permission nahi hai, isliye ye aapke liye banaunga.');
+    currentDraft.assigneeLedger = [];
+    notices.push(userLang === 'en'
+      ? 'You don’t have permission to assign tasks to others. This draft is for a personal task.'
+      : 'Aapko dusron ko task assign karne ki permission nahi hai, isliye ye draft personal task ke liye hai.');
   }
 
   // -------------------------------------------------------------
@@ -9153,6 +9295,12 @@ const lastAskedField = currentDraft.asked.length > 0
           currentDraft.moreDetailsDone = true;
         }
         allOptional.forEach((fieldKey) => {
+          if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+            (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+            if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+            return;
+          }
           if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
           if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
             if (fieldKey === 'description') currentDraft.description = '';
@@ -9190,6 +9338,10 @@ const lastAskedField = currentDraft.asked.length > 0
           const allOptional = ['description', 'priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'checkpoints', 'attachments', 'file', 'pdfFile'];
           allOptional.forEach((f) => {
             if (currentDraft.intent === 'self_task' && f === 'description' && !currentDraft.description) return;
+            if ((f === 'attachments' || f === 'file' || f === 'pdfFile') &&
+              (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+              return;
+            }
             if (!currentDraft.skipped.includes(f)) currentDraft.skipped.push(f);
           });
         }
@@ -9555,7 +9707,6 @@ const lastAskedField = currentDraft.asked.length > 0
         ].includes(currentDraft.intent);
 
         if (!isNonPersonalTaskIntent) {
-          const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
           const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
           const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
           if (currentDraft.assigneeName && canAssignOthers && currentDraft.intent === 'self_task' && isExplicitAssignCommand) {
@@ -9632,6 +9783,12 @@ const lastAskedField = currentDraft.asked.length > 0
             ? ['priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'repeatDays', 'recurrenceEndDate', 'checkpoints', 'attachments', 'file', 'pdfFile']
             : ['description', 'priority', 'status', 'reminder', 'reminderOption', 'priorityDays', 'repeatPattern', 'repeatDays', 'recurrenceEndDate', 'checkpoints', 'attachments', 'file', 'pdfFile'];
           allOptional.forEach((fieldKey) => {
+            if ((fieldKey === 'attachments' || fieldKey === 'file' || fieldKey === 'pdfFile') &&
+              (currentDraft.attachmentsCount > 0 || currentDraft.file || currentDraft.pdfFile)) {
+              if (!currentDraft.asked.includes(fieldKey)) currentDraft.asked.push(fieldKey);
+              currentDraft.skipped = currentDraft.skipped.filter((f) => f !== fieldKey);
+              return;
+            }
             if (!currentDraft.skipped.includes(fieldKey)) currentDraft.skipped.push(fieldKey);
             if (currentDraft[fieldKey] === null || currentDraft[fieldKey] === undefined) {
               if (fieldKey === 'description') currentDraft.description = '';
@@ -10150,7 +10307,6 @@ const lastAskedField = currentDraft.asked.length > 0
     }
   } else if ((currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan') || ((currentDraft.intent === 'create_project' || currentDraft.intent === 'create_client') && (currentDraft.asked.includes('members') || currentDraft.asked.includes('projectManager') || lastAskedField === 'members' || lastAskedField === 'projectManager' || (Array.isArray(currentDraft.assigneeLedger) && currentDraft.assigneeLedger.length > 0)))) {
     // 3c. Regular Assignee disambiguation & scope validation (self_task & task_assigned_user, or create_project members / create_client team)
-    const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
     const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
     const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
     const isSelfTask = (!hasExistingAssignee && isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self';
@@ -10986,6 +11142,11 @@ const lastAskedField = currentDraft.asked.length > 0
           ? 'Would you like to assign anyone else or click Done?'
           : 'Aur kisi ko assign karna hai ya Done dabayein?';
         speakTextHi = isEnTurn ? null : 'और किसी को assign करना है या [Done] दबाएं?';
+      } else if (isReAsk) {
+        replyText = ackPrefix + (isEnTurn
+          ? 'Please enter the employee’s full name or select them from the list.'
+          : 'Employee ka poora naam batayein ya list se chun lein.');
+        speechText = isEnTurn ? replyText : 'कर्मचारी का पूरा नाम बताएँ या सूची से चुनें।';
       } else {
         replyText = ackPrefix + (isEnTurn
           ? 'Who should this task be assigned to? Select a team member or type their name:'
@@ -12362,6 +12523,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
 module.exports = {
   parseTaskRequest,
+  parseProjectStatusChange,
   formatHumanIstDate,
   formatAssigneeLabel,
   getCleanCheckpoints,

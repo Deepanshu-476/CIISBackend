@@ -745,14 +745,14 @@ const getScopedRegisterRequestStatus = (user, isLegacyPending = false) => (
   isLegacyPending ? 'pending' : (user.registrationStatus || (user.isActive ? 'active' : 'pending'))
 );
 
-const registerRequestWriteFilter = (req, user) => ({
+const registerRequestWriteFilter = async (req, user) => ({
   _id: user._id,
   company: user.company,
-  ...getRegisterRequestBranchCondition(req.user)
+  ...(await getRegisterRequestBranchCondition(req.user))
 });
 
-const pendingRegisterRequestFilter = (req, user, isLegacyPending) => ({
-  ...registerRequestWriteFilter(req, user),
+const pendingRegisterRequestFilter = async (req, user, isLegacyPending) => ({
+  ...(await registerRequestWriteFilter(req, user)),
   ...(isLegacyPending
     ? { isActive: false, registrationSource: { $exists: false }, registrationStatus: { $exists: false } }
     : { registrationSource: 'self_register', registrationStatus: 'pending' })
@@ -1188,7 +1188,7 @@ exports.getRegisterRequests = async (req, res) => {
       ];
     }
 
-    const branchCondition = getRegisterRequestBranchCondition(req.user);
+    const branchCondition = await getRegisterRequestBranchCondition(req.user);
     if (Object.keys(branchCondition).length) filter.$and = [...(filter.$and || []), branchCondition];
 
     const requests = await User.find(filter)
@@ -1262,7 +1262,7 @@ exports.getRegisterRequestsCount = async (req, res) => {
       ]
     };
 
-    const branchCondition = getRegisterRequestBranchCondition(req.user);
+    const branchCondition = await getRegisterRequestBranchCondition(req.user);
     if (Object.keys(branchCondition).length) filter.$and = [...(filter.$and || []), branchCondition];
     const count = await User.countDocuments(filter);
     return res.status(200).json({ success: true, count });
@@ -1382,7 +1382,7 @@ exports.updateRegisterRequest = async (req, res) => {
     updateData.profileCompletion = calculateProfileCompletion({ ...userPlain, ...updateData });
 
     const updatedUser = await User.findOneAndUpdate(
-      pendingRegisterRequestFilter(req, user, isLegacyPending),
+      await pendingRegisterRequestFilter(req, user, isLegacyPending),
       { $set: updateData },
       { new: true, runValidators: true, context: 'query' }
     )
@@ -1438,7 +1438,7 @@ exports.verifyRegisterRequestSection = async (req, res) => {
     };
 
     const updatedUser = await User.findOneAndUpdate(
-      pendingRegisterRequestFilter(req, user, isLegacyPending),
+      await pendingRegisterRequestFilter(req, user, isLegacyPending),
       { $set: setData },
       { new: true, runValidators: true, context: 'query' }
     )
@@ -1493,7 +1493,7 @@ exports.activateRegisterRequest = async (req, res) => {
     const now = new Date();
     const updatedUser = await User.findOneAndUpdate(
       {
-        ...pendingRegisterRequestFilter(req, user, isLegacyPending),
+        ...(await pendingRegisterRequestFilter(req, user, isLegacyPending)),
         ...(!canVerify && { companyRole: 'employee' })
       },
       {
@@ -1543,7 +1543,7 @@ exports.rejectRegisterRequest = async (req, res) => {
     }
 
     const updatedUser = await User.findOneAndUpdate(
-      { ...registerRequestWriteFilter(req, user), registrationStatus: { $ne: 'active' } },
+      { ...(await registerRequestWriteFilter(req, user)), registrationStatus: { $ne: 'active' } },
       {
         $set: {
           isActive: false,
@@ -1609,7 +1609,7 @@ exports.setRegisterRequestStatus = async (req, res) => {
     }
 
     const updatedUser = await User.findOneAndUpdate(
-      { ...registerRequestWriteFilter(req, user), ...(isActive && { isActive: false }) },
+      { ...(await registerRequestWriteFilter(req, user)), ...(isActive && { isActive: false }) },
       { $set: setData },
       { new: true, runValidators: true, context: 'query' }
     )
