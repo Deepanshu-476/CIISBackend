@@ -188,7 +188,67 @@ User Query: ${message}`;
   return await callGroq({ systemPrompt, userMessage, maxTokens: 250, temperature: 0.2 });
 }
 
+const VALID_UPDATE_STATUSES = new Set(['pending', 'in progress', 'on hold', 'completed', 'planning', 'active', 'cancelled']);
+const VALID_UPDATE_PRIORITIES = new Set(['high', 'medium', 'low']);
+
+/**
+ * Use Groq LLM to recover misspelled/natural Hinglish task update commands when regex fails.
+ * Returns null if no usable API key is configured or LLM cannot map to a clear update.
+ */
+async function parseCrmUpdateWithGroq({
+  message,
+  taskTitles = [],
+  projectNames = [],
+  callLlmFn = null,
+}) {
+  if (!message || typeof message !== 'string') return null;
+  if (!callLlmFn && getGroqApiKeys().length === 0) return null;
+
+  const taskList = Array.from(new Set(taskTitles.map(t => String(t || '').trim()).filter(Boolean))).slice(0, 60);
+  const projectList = Array.from(new Set(projectNames.map(p => String(p || '').trim()).filter(Boolean))).slice(0, 30);
+
+  const systemPrompt = `You parse noisy English/Hinglish/Hindi portal task status or priority update messages (including spelling mistakes like "chaneg", "ta", "cmpltd", "krdo").
+Return ONLY valid JSON with keys:
+{"targetTitle": string|null, "status": "pending"|"in progress"|"on hold"|"completed"|"planning"|"active"|"cancelled"|null, "priority": "high"|"medium"|"low"|null}
+Rules:
+1. Pick the exact matching title from Accessible Tasks (or Accessible Projects) if one matches, else null.
+2. Map synonyms/typos cleanly: done/khatam/cmpltd -> "completed"; working/chalu -> "in progress"; pause/hold -> "on hold".
+3. Never invent titles not requested by the user. If the message is not an update command, return {"targetTitle":null,"status":null,"priority":null}.`;
+
+  const userMessage = `Accessible Tasks: ${taskList.length ? taskList.map(t => `"${t}"`).join(', ') : 'None'}
+Accessible Projects: ${projectList.length ? projectList.map(p => `"${p}"`).join(', ') : 'None'}
+User Message: "${message}"`;
+
+  const raw = callLlmFn
+    ? await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList })
+    : await callGroq({ systemPrompt, userMessage, maxTokens: 120, temperature: 0 });
+  if (!raw) return null;
+
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    try {
+      parsed = JSON.parse(jsonMatch[0]);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const normStatus = parsed.status ? String(parsed.status).trim().toLowerCase().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ') : null;
+  const normPriority = parsed.priority ? String(parsed.priority).trim().toLowerCase() : null;
+  const targetTitle = parsed.targetTitle ? String(parsed.targetTitle).trim() : null;
+  const safeStatus = VALID_UPDATE_STATUSES.has(normStatus) ? normStatus : null;
+  const safePriority = VALID_UPDATE_PRIORITIES.has(normPriority) ? normPriority : null;
+  if (!targetTitle && !safeStatus && !safePriority) return null;
+
+  return { targetTitle, status: safeStatus, priority: safePriority };
+}
+
 module.exports = {
   callGroq,
-  answerWithGroqCRM
+  answerWithGroqCRM,
+  parseCrmUpdateWithGroq,
 };

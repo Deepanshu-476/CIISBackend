@@ -1490,5 +1490,60 @@ describe('AI Task Agent Suite', () => {
       assert.equal(task.status, 'completed');
     }
   });
+
+  it('handles Hinglish "ta" typo even when a project shares the task name, and falls back to LLM for noisy typos', async () => {
+    const collidingProject = {
+      _id: String(new mongoose.Types.ObjectId()),
+      projectName: 'chat GPT testing',
+      status: 'active',
+      createdBy: mockReq.user._id,
+    };
+    const taskWithCollidingProject = {
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status: 'in progress',
+      overallStatus: 'in progress',
+    };
+
+    const resTa = await parseTaskRequest({
+      req: mockReq,
+      message: 'chat GPT testing task ta status completed kardo',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      accessibleProjects: [collidingProject],
+      tasks: [taskWithCollidingProject],
+    });
+
+    assert.equal(resTa.taskUpdated, true);
+    assert.equal(taskWithCollidingProject.status, 'completed');
+
+    const taskForLlmFallback = {
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status: 'in progress',
+      overallStatus: 'in progress',
+    };
+    let llmCalled = 0;
+    const resLlm = await parseTaskRequest({
+      req: mockReq,
+      message: 'vo chatgpt tstng wala kam ho gya usko cmpltd krdo',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      tasks: [taskForLlmFallback],
+      llmUpdateFn: async ({ taskTitles }) => {
+        llmCalled += 1;
+        assert.ok(taskTitles.includes('chat GPT testing'));
+        return JSON.stringify({ targetTitle: 'chat GPT testing', status: 'completed', priority: null });
+      },
+    });
+
+    assert.equal(llmCalled, 1);
+    assert.equal(resLlm.taskUpdated, true);
+    assert.equal(taskForLlmFallback.status, 'completed');
+  });
 });
 

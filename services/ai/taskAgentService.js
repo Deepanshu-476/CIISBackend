@@ -102,7 +102,7 @@ const { extractTaskDraft, mergeDraft } = require('./taskExtractor');
 const { getScopeInfo, isAssigneeInScope } = require('./taskScope');
 const { resolveAssignee, escapeRegex } = require('./assigneeResolver');
 const { getModelName } = require('./llm');
-const { answerWithGroqCRM } = require('./groqCrmHelper');
+const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
 const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
@@ -2822,8 +2822,79 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   const descMatch = message.match(/(?:description|desc|विवरण)\s+(?:badal\s+ke|karke|to|set|rakho|karo)\s+["']?([^"'\n,]+)["']?/i);
   const editDescription = descMatch ? descMatch[1].trim() : null;
 
+  let llmRecovered = null;
+  let llmAttempted = false;
+  const collectAccessibleEntityTitles = async () => {
+    const taskTitles = [];
+    const projectNames = (Array.isArray(projects) ? projects : [])
+      .filter(p => hasProjectAccess(p, userId, req?.user?.role, req?.user))
+      .map(p => {
+        if (Array.isArray(p.tasks)) {
+          p.tasks.forEach(t => {
+            if (t?.title || t?.name) taskTitles.push(t.title || t.name);
+          });
+        }
+        return p.projectName || p.name;
+      })
+      .filter(Boolean);
+
+    if (Array.isArray(deps.tasks)) {
+      deps.tasks.forEach(t => {
+        if (t?.title || t?.name) taskTitles.push(t.title || t.name);
+      });
+    }
+    if (Array.isArray(deps.clientTasks)) {
+      deps.clientTasks.forEach(t => {
+        if (t?.name || t?.title) taskTitles.push(t.name || t.title);
+      });
+    }
+    const TaskModelRef = deps.Task || (mongoose?.models?.Task) || (isDbConnected ? require('../../HR-CDS/models/Task') : null);
+    if (isDbConnected && userId && companyCodeFilter && typeof TaskModelRef?.find === 'function') {
+      try {
+        const ownTasks = await TaskModelRef.find({
+          isActive: { $ne: false },
+          companyCode: companyCodeFilter,
+          $or: [{ createdBy: userId }, { assignedUsers: userId }],
+        }).select('title name').sort({ updatedAt: -1 }).limit(40).lean();
+        ownTasks.forEach(t => {
+          if (t?.title || t?.name) taskTitles.push(t.title || t.name);
+        });
+      } catch {}
+    }
+    return { taskTitles, projectNames };
+  };
+
+  const recoverUpdateWithLlm = async () => {
+    if (llmAttempted) return llmRecovered;
+    llmAttempted = true;
+    try {
+      const { taskTitles, projectNames } = await collectAccessibleEntityTitles();
+      llmRecovered = await parseCrmUpdateWithGroq({
+        message,
+        taskTitles,
+        projectNames,
+        callLlmFn: deps.llmUpdateFn || null,
+      });
+    } catch (err) {
+      console.warn('[taskAgentService] LLM task update fallback error:', err?.message || err);
+      llmRecovered = null;
+    }
+    if (llmRecovered) {
+      if (!targetStatus && llmRecovered.status && !['planning', 'active', 'cancelled'].includes(llmRecovered.status)) {
+        targetStatus = llmRecovered.status;
+      }
+      if (!targetPriority && llmRecovered.priority) {
+        targetPriority = llmRecovered.priority.charAt(0).toUpperCase() + llmRecovered.priority.slice(1);
+      }
+    }
+    return llmRecovered;
+  };
+
   if (!targetPriority && !targetStatus && !editTitle && !editDescription) {
-    return null; // Not an update command we can parse
+    const recoveredEarly = await recoverUpdateWithLlm();
+    if (!recoveredEarly || (!targetPriority && !targetStatus)) {
+      return null; // Not an update command we can parse
+    }
   }
 
   // 2. Check if a client or service is mentioned:
@@ -2869,10 +2940,15 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
 
   if (resolvedProj) {
     const pName = resolvedProj.projectName || resolvedProj.name;
-    commandWithoutRemark = commandWithoutRemark.replace(
-      new RegExp(`(?:\\b(?:in|for|of)\\s+)?(?:the\\s+)?${escapeRegex(pName)}\\s*(?:project)?(?:\\s+\\b(?:ke|ki|kai|ka|mein|me|in)\\b)?`, 'gi'),
-      ' '
-    ).replace(/\s+/g, ' ').trim();
+    // Strip the project name only when phrased as a project qualifier, never when it names "<name> task ..." directly
+    const isTaskTitledSame = new RegExp(`\\b${escapeRegex(pName)}\\s+(?:task|tasks|taks|kaam|kam)\\b`, 'i').test(commandWithoutRemark);
+    const hasExplicitProjQualifier = new RegExp(`(?:\\b(?:project\\s+${escapeRegex(pName)}|${escapeRegex(pName)}\\s+project)\\b|\\b(?:in|for|of)\\s+(?:the\\s+)?${escapeRegex(pName)}\\b|\\b${escapeRegex(pName)}\\s+(?:ke|ki|kai|ka|mein|me|in)\\s+task\\b)`, 'i').test(commandWithoutRemark);
+    if (pName && !isTaskTitledSame && hasExplicitProjQualifier) {
+      commandWithoutRemark = commandWithoutRemark.replace(
+        new RegExp(`(?:\\b(?:in|for|of)\\s+)?(?:the\\s+)?${escapeRegex(pName)}\\s*(?:project)?(?:\\s+\\b(?:ke|ki|kai|ka|mein|me|in)\\b)?`, 'gi'),
+        ' '
+      ).replace(/\s+/g, ' ').trim();
+    }
   }
 
   // 3. Extract Task Name / Candidate:
@@ -2915,7 +2991,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
 
   // Pattern D: Hinglish "mere/apne <task> task ka status completed kardo" / "<task> task ko edit karke priority high kardo"
   if (!taskCandidate) {
-    const hinglishMatch = commandWithoutRemark.match(/(?:mere\s+|apne\s+)?(.+?)(?:\s+(?:task|kaam|kam))?\s*(?:ko|ka|ki)?\s*(?:edit\s*karke|status|priority)?\s*(?:change\s+karke|badal\s+kar|badal\s+ke|update\s+karke)?\s*(?:status|priority)?\s*(?:ko\s*)?(?:completed?|done|khatam|in[- ]progress|pending|on[- ]?hold|high|low|medium)\s*(?:kardo|kar\s*do|karo|rakho|set|mark)?/i);
+    const hinglishMatch = commandWithoutRemark.match(/(?:mere\s+|apne\s+)?(.+?)(?:\s+(?:task|kaam|kam))?\s*(?:ko|ka|ki|ke|kai|ta)?\s*(?:edit\s*karke|status|priority)?\s*(?:change\s+karke|badal\s+kar|badal\s+ke|update\s+karke)?\s*(?:status|priority)?\s*(?:ko\s*)?(?:completed?|done|khatam|in[- ]progress|pending|on[- ]?hold|high|low|medium)\s*(?:kardo|kar\s*do|karo|rakho|set|mark)?/i);
     if (hinglishMatch && hinglishMatch[1]) {
       const cand = hinglishMatch[1].trim();
       if (cand.length >= 2 && !['is', 'es', 'this', 'naya', 'new', 'ye', 'the', 'task'].includes(cand.toLowerCase())) {
@@ -2961,6 +3037,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       .replace(/\b(?:status|priority|completed?|in[- ]progress|pending|on[- ]?hold|high|low|medium)\b/gi, ' ')
       .replace(/\b(?:task|taks|kardo|kar\s*do|kar|karo|edit|update|udpate|badal|change|chaneg|chnage|set|mark|make|it)\b/gi, ' ')
       .replace(/\b(?:the|of|to|as|for|in|on|at|by|from|my|our|a|an|please|can|you|is|are|this|that)\b/gi, ' ')
+      .replace(/\bta\b(?=\s+(?:status|priority|pending|completed?|done|in[- ]progress|on[- ]?hold))/gi, ' ')
       .replace(/\b(?:mai|mein|in|kai|ke|ki|ka|ko|par|pe|se|sai|sy|from|to|wala|wali|wale|change|chaneg|chnage|karke|badal|badalkar)\b/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -3035,6 +3112,13 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   const ClientTaskModel = deps.ClientTask || (mongoose && mongoose.models && mongoose.models.ClientTask) || (isDbReady ? require('../../HR-CDS/models/ClientTask') : null);
   const TaskModel = deps.Task || (mongoose && mongoose.models && mongoose.models.Task) || (isDbReady ? require('../../HR-CDS/models/Task') : null);
 
+  if (!taskCandidate) {
+    const recoveredName = await recoverUpdateWithLlm();
+    if (recoveredName?.targetTitle) {
+      taskCandidate = recoveredName.targetTitle;
+    }
+  }
+
   // SAFETY GUARD: If no task name could be extracted, prompt the user
   if (!taskCandidate) {
     let candidateTasks = [];
@@ -3106,9 +3190,10 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
   let updatedDoc = null;
   let isClientTask = false;
 
-  // 1. FIRST PRIORITY: Personal / Assigned Tasks (TaskModel & deps.tasks)
-  // Check memory mock for Task (deps.tasks)
-  if (!updatedDoc && Array.isArray(deps.tasks)) {
+  for (let updateAttempt = 0; updateAttempt < 2 && !updatedDoc; updateAttempt++) {
+    // 1. FIRST PRIORITY: Personal / Assigned Tasks (TaskModel & deps.tasks)
+    // Check memory mock for Task (deps.tasks)
+    if (!updatedDoc && Array.isArray(deps.tasks)) {
     const tTask = pickBestScoredMatch(deps.tasks, t => t.title || t.name);
     if (tTask) {
       applyTaskStatusAndPriority(tTask, targetStatus, targetPriority, userId);
@@ -3373,6 +3458,16 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
       } catch (e) {
         console.warn('[taskAgentService] Error updating ClientTask:', e);
       }
+    }
+  }
+
+    if (!updatedDoc && updateAttempt === 0) {
+      const recovered = await recoverUpdateWithLlm();
+      if (recovered?.targetTitle && (targetStatus || targetPriority)) {
+        taskCandidate = recovered.targetTitle;
+        continue;
+      }
+      break;
     }
   }
 
@@ -6703,6 +6798,20 @@ const lastAskedField = currentDraft.asked.length > 0
     canAssignOthers,
     accessibleProjects,
   });
+
+  // Typo-heavy update fallback: allow Groq LLM inside handleCrmUpdate to rescue natural/misspelled mutations
+  if (!actionHandled && !isDraftInProgress && trimmedMessage && !isActionOrCreationCommand(trimmedMessage) && !isCrmTaskUpdate(trimmedMessage) && !isCrmQuery(trimmedMessage) && /\b(?:done|cmpltd|khtm|khatam|ho\s*gya|hogaya|stts|status|priority|prio|update|udpate|chaneg|chnage|krdo|kar\s*do|kr\s*de|kardo)\b/i.test(trimmedMessage)) {
+    const llmUpdateResult = await handleCrmUpdate(trimmedMessage, req, deps, userLang, {
+      projectStatusChange: null,
+      accessibleProjects,
+      accessibleClients,
+      canAssignOthers,
+      companyUsers: deps.companyUsers,
+      draft: currentDraft,
+      scope,
+    });
+    if (llmUpdateResult) return llmUpdateResult;
+  }
 
   // --------------------------------------------------------------------------
   // DYNAMIC CONVERSATIONAL & CRM QUERY HANDLER (Groq LLM)
