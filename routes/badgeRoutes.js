@@ -71,7 +71,7 @@ const countPendingRegisterRequests = async (req) => {
       }
     ];
 
-    const branchCondition = getRegisterRequestBranchCondition(user);
+    const branchCondition = await getRegisterRequestBranchCondition(user);
     if (Object.keys(branchCondition).length) filter.$and = [branchCondition];
     return await User.countDocuments(filter);
   } catch (err) {

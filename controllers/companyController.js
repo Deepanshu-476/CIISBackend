@@ -1371,6 +1371,7 @@ exports.updateCompanyAccess = async (req, res) => {
     }
 
     require('../routes/sidebarConfigs').invalidateSidebarCache();
+    require('../middleware/authMiddleware').invalidateAuthUsersByCompany(id);
     return res.status(200).json({
       success: true,
       message: company.isActive ? "Company access activated successfully" : "Company access saved as inactive",
@@ -1585,6 +1586,7 @@ exports.renewCompanySubscription = async (req, res) => {
     }
 
     require('../routes/sidebarConfigs').invalidateSidebarCache();
+    require('../middleware/authMiddleware').invalidateAuthUsersByCompany(id);
     return res.status(200).json({
       success: true,
       message: "Company subscription updated successfully",

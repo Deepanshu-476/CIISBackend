@@ -10,6 +10,7 @@ const internal = (user, client) => id(user) !== id(client.userId) &&
 
 function normalizePerson(val) {
   if (!val) return null;
+  if (val instanceof mongoose.Types.ObjectId) return { id: String(val), name: '', email: '' };
   if (typeof val === 'object') {
     return {
       id: String(val._id || val.id || val.userId || val.employeeId || '').trim(),
@@ -23,9 +24,8 @@ function normalizePerson(val) {
   return { id: '', name: s, email: '' };
 }
 
-// Old clients and tasks keep plain-text names of employees who have since left (inactive
-// users are not candidates), and sweeps resolve them every pass. Report each name once per
-// client per process; lookups without a client (chat-list access checks) are expected misses.
+// Report unresolved legacy names once per client per process. Known inactive or
+// ineligible accounts resolve to an identity but cannot receive chat access.
 const unmatchedWarned = new Set();
 function warnUnmatchedOnce(name, client) {
   if (!client) return;
@@ -36,46 +36,56 @@ function warnUnmatchedOnce(name, client) {
   console.warn('[client-chat] unmatched member name:', name, 'for client:', client.client || id(client._id));
 }
 
-function resolveMember(value, users, client = null) {
+function uniqueMember(candidates, client) {
+  if (candidates.length === 1) return candidates[0];
+  const department = String(client?.department || client?.team || '').trim().toLowerCase();
+  if (!department) return null;
+  const inDepartment = candidates.filter(user =>
+    [user.department, user.departmentName, user.team].some(value =>
+      String(value || '').trim().toLowerCase() === department));
+  return inDepartment.length === 1 ? inDepartment[0] : null;
+}
+
+const activeMemberId = (member, client) =>
+  member && member.isActive !== false && (!client || internal(member, client)) ? member._id : null;
+
+function resolveMember(value, users, client = null, { logUnmatched = Boolean(client) } = {}) {
   const target = normalizePerson(value);
   if (!target) return null;
 
   // 1. Direct ID match
   if (target.id && /^[a-f\d]{24}$/i.test(target.id)) {
     const found = users.find(u => String(u._id) === target.id);
-    if (found) return found._id;
+    return activeMemberId(found, client);
   }
 
   // 2. Direct Email match
   if (target.email) {
-    const found = users.find(u => String(u.email || '').trim().toLowerCase() === target.email);
-    if (found) return found._id;
+    return activeMemberId(uniqueMember(users.filter(u => String(u.email || '').trim().toLowerCase() === target.email)), client);
   }
 
   // 3. Name match
   if (target.name) {
     const targetName = target.name.trim().toLowerCase();
     // 3a. Exact match
-    const exact = users.find(u => String(u.name || '').trim().toLowerCase() === targetName);
-    if (exact) return exact._id;
+    const exact = users.filter(u => String(u.name || '').trim().toLowerCase() === targetName);
+    if (exact.length) {
+      const match = uniqueMember(exact, client);
+      if (!match && logUnmatched) warnUnmatchedOnce(target.name, client);
+      return activeMemberId(match, client);
+    }
 
     // 3b. Clean alphanumeric prefix match (only when unique)
     const cleanTarget = targetName.replace(/[^a-z0-9]/g, '');
     if (cleanTarget.length >= 3) {
-      let candidates = users.filter(u => {
+      const candidates = users.filter(u => {
         const cleanUser = String(u.name || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
         return cleanUser.length >= 3 && cleanUser.startsWith(cleanTarget);
       });
-      const clientDept = String(client?.department || client?.team || '').trim().toLowerCase();
-      if (clientDept && candidates.length > 1) {
-        candidates = candidates.filter(u => {
-          const userDept = String(u.department || u.team || u.departmentName || '').trim().toLowerCase();
-          return userDept && userDept === clientDept;
-        });
-      }
-      if (candidates.length === 1) return candidates[0]._id;
+      const match = uniqueMember(candidates, client);
+      if (match) return activeMemberId(match, client);
     }
-    warnUnmatchedOnce(target.name, client);
+    if (logUnmatched) warnUnmatchedOnce(target.name, client);
   }
 
   return null;
@@ -107,8 +117,10 @@ const notSyncedSince = (ms = RESYNC_AFTER_MS) => ({ clientSyncedAt: { $not: { $g
 // once per client.
 // The Map holds the running promise, not the Query: a Mongoose Query can only be executed once.
 const loadCompanyUsers = (companyId, usersByCompany) => {
-  const read = () => User.find({ company: companyId, isActive: { $ne: false } })
-    .select('_id name email companyRole role jobRoleName employeeType department departmentName team').lean().exec();
+  // Match against historical identities too so an inactive employee's name never
+  // falls through to an active employee with a similar name.
+  const read = () => User.find({ company: companyId })
+    .select('_id name email companyRole role jobRoleName employeeType department departmentName team isActive').lean().exec();
   if (!usersByCompany) return read();
   const key = id(companyId);
   if (!usersByCompany.has(key)) usersByCompany.set(key, read());
@@ -134,11 +146,11 @@ async function syncClient(clientId, { usersByCompany } = {}) {
     await Conversation.updateOne({ _id: existing._id }, { $set: { members: [], admins: [] } });
     global.io?.in(`conversation:${existing._id}`).socketsLeave(`conversation:${existing._id}`);
   }
-  const users = (await loadCompanyUsers(company._id, usersByCompany)).filter(user => internal(user, client));
+  const users = await loadCompanyUsers(company._id, usersByCompany);
   const tasks = await Task().find({ clientId }).select('assigneeId assignee').lean();
   const rawManagers = collectClientManagerValues(client);
   const managers = ids(rawManagers.map(value => resolveMember(value, users, client)));
-  const taskAssignees = ids(tasks.map(task => task.assigneeId ? users.find(user => id(user) === id(task.assigneeId))?._id : resolveMember(task.assignee, users, client)));
+  const taskAssignees = ids(tasks.map(task => resolveMember(task.assigneeId || task.assignee, users, client)));
   const candidates = ids([...managers, ...taskAssignees]);
   const members = client.status === 'Inactive' ? [] : candidates;
   const query = { companyId: company._id, clientId, projectId: { $exists: false } };

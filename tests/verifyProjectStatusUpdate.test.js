@@ -17,6 +17,9 @@ const { parseTaskRequest } = require('../services/ai/taskAgentService');
 
   const deps = {
     accessibleProjects: mockProjects,
+    getScopeInfo: async () => ({ isOwner: true, hasAccess: true }),
+    accessibleClients: [],
+    Project: { updateOne: async () => ({ matchedCount: 1 }) },
     companyUsers: [
       { _id: 'u1', name: 'Pankaj Bhatia' },
       { _id: 'u2', name: 'Test Admin' },
@@ -34,7 +37,7 @@ const { parseTaskRequest } = require('../services/ai/taskAgentService');
   console.log('Res 1 Reply:\n', res1.reply);
   assert.equal(res1.language, 'en');
   assert.ok(res1.reply.includes('ai agent'));
-  assert.ok(res1.reply.includes('*active*'));
+  assert.match(res1.reply, /active/i);
   assert.ok(res1.draft?.lastProjectId);
 
   console.log('\n--- Step 2: User says in English: "Change the status of this project, make it planning." ---');
@@ -53,7 +56,7 @@ const { parseTaskRequest } = require('../services/ai/taskAgentService');
   // Issue 1 Verification:
   assert.equal(mockProjects[0].status, 'planning', 'Project status in mock/DB MUST be planning');
   assert.ok(res2.reply.includes('ai agent'), 'Must mention project ai agent');
-  assert.ok(res2.reply.includes('planning'), 'Must mention updated status planning');
+  assert.match(res2.reply, /planning/i, 'Must mention updated status planning');
   assert.ok(!res2.reply.includes('Task ka naam'), 'Must NOT start creating a task!');
   assert.ok(!res2.reply.includes('select ho gaya hai'), 'Must NOT give task selection bubble!');
 

@@ -289,7 +289,7 @@ function isGenericAffirmative(text) {
   clean = clean.replace(/\b(?:hanji|hnji|haanji|aaji)\b/g, 'haan ji');
   const words = clean.split(/\s+/).filter(Boolean);
   if (words.length === 0 || words.length > 6) return false;
-  if (/^(?:nahi|no|ruko|badlo|रुको|नहीं|ना|बदलो|mat|change)/iu.test(clean)) return false;
+  if (/^(?:nahi|no|ruko|badlo|edit|modify|update|रुको|नहीं|ना|बदलो|एडिट|mat|change)/iu.test(clean)) return false;
 
   // Direct affirmative patterns
   if (/^(?:(?:haan|ha|yes|हाँ|हां|ji)\s+)?(?:create\s+kar\s+do|create\s+karo|create\s+kardo|bana\s+do|banado|banadu|banao|kar\s+do|kardo|theek\s+hai|thik\s+hai|sahi\s+hai|ok|okay|sure|done|confirm|क्रिएट\s*कर\s*दो|बना\s*दो|बनादो|बनादू|कर\s*दो|ठीक\s*है)$/iu.test(clean)) return true;
@@ -334,9 +334,9 @@ function isGenericAffirmative(text) {
   if (isConfirmYes) {
     return { type: 'confirm_yes' };
   }
-  const isConfirmNo = /^(?:nahi|no|ruko|badlo|रुको|नहीं|ना|बदलो|abhi\s+nahi|nahi\s+abhi\s+nahi|kuch\s+change|kuch\s+changes|kuch\s+badalna|change\s+karna\s+hai|kuch\s+badalna\s+hai|changes\s+karne\s+hai|nahi\s+kuch\s+change|nahi\s+mujhe\s+kuch\s+changes\s+karne\s+hai)$/iu.test(clean) ||
-    /\b(?:kuch\s+changes\s+karne|kuch\s+badalna\s+hai|change\s+karna\s+hai|abhi\s+nahi\s+karna|nahi\s+abhi\s+nahi)\b/iu.test(clean) ||
-    /(?:कुछ\s+बदलना\s+है|बदलाव\s+करना\s+है|बदलाव\s+चाहिए)/u.test(clean);
+  const isConfirmNo = /^(?:nahi|no|ruko|badlo|edit|modify|change|update|रुको|नहीं|ना|बदलो|एडिट|abhi\s+nahi|nahi\s+abhi\s+nahi|kuch\s+change|kuch\s+changes|kuch\s+badalna|kuch\s+edit|edit\s+karna\s+hai|edit\s+karein|edit\s+karo|edit\s+kar\s+do|edit\s+kardo|edit\s+it|edit\s+task|edit\s+project|edit\s+client|edit\s+plan|want\s+to\s+edit|i\s+want\s+to\s+edit|need\s+to\s+edit|kuch\s+edit\s+karna\s+hai|mujhe\s+edit\s+karna\s+hai|change\s+karna\s+hai|kuch\s+badalna\s+hai|changes\s+karne\s+hai|changes\s+karne\s+hain|nahi\s+kuch\s+change|nahi\s+mujhe\s+kuch\s+changes\s+karne\s+hai|i\s+want\s+to\s+change|want\s+to\s+change|modify\s+karna\s+hai|update\s+karna\s+hai)$/iu.test(clean) ||
+    /\b(?:kuch\s+changes\s+karne|kuch\s+badalna\s+hai|kuch\s+edit\s+karna|edit\s+karna\s+hai|change\s+karna\s+hai|update\s+karna\s+hai|modify\s+karna\s+hai|abhi\s+nahi\s+karna|nahi\s+abhi\s+nahi)\b/iu.test(clean) ||
+    /(?:कुछ\s+बदलना\s+है|बदलाव\s+करना\s+है|बदलाव\s+चाहिए|एडिट\s+करना\s+है|कुछ\s+एडिट\s+करना\s+है)/u.test(clean);
   if (isConfirmNo) {
     return { type: 'confirm_no' };
   }

@@ -23,6 +23,11 @@ const otpSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  // Wrong guesses for this OTP (see verifyPasswordResetOTP / resetPassword).
+  attempts: {
+    type: Number,
+    default: 0
+  },
   resetTokenId: {
     type: String,
     index: true

@@ -9,6 +9,7 @@
     "utils",
     "validations",
     "HR-CDS",
+    "mcp",
     "config"
   ],
   "ext": "js,json",

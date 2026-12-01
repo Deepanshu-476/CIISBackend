@@ -704,4 +704,210 @@ describe('aiTaskBudget middleware tests', () => {
     assert.equal(res.statusCode, 403, 'Returns HTTP 403');
     assert.equal(res.body?.code, 'AI_ACCESS_DISABLED_BY_ADMIN');
   });
+
+  it('21. Company aiExtraTokens unlocks AI even when daily tokensUsed already exceeds base + extra, without double counting', async () => {
+    const today = aiTaskBudget.getTodayIstDate();
+    const localAiUsage = createMockAiUsageModel();
+    const Company = require('../models/Company');
+    const origFindByIdAndUpdate = Company.findByIdAndUpdate;
+    const updateCalls = [];
+    Company.findByIdAndUpdate = async (id, update) => {
+      updateCalls.push({ id, update });
+      return null;
+    };
+
+    try {
+      localAiUsage.store.set(`comp-extra-tokens:user-extra-tokens:${today}:task_agent`, {
+        user: 'user-extra-tokens',
+        company: 'comp-extra-tokens',
+        date: today,
+        feature: 'task_agent',
+        count: 10,
+        tokensUsed: 35880,
+      });
+
+      const companyDoc = {
+        _id: 'comp-extra-tokens',
+        aiDailyTokenLimit: 25000,
+        aiDailyCallLimit: 35,
+        aiDailySttLimit: 100,
+        aiExtraTokens: 4000,
+        aiExtraCalls: 0,
+        aiExtraStt: 0,
+        selectedPlan: { name: 'Standard', limits: { aiDailyTokens: 25000, aiDailyCalls: 35, aiDailyStt: 100 } },
+      };
+
+      const req = {
+        user: {
+          _id: 'user-extra-tokens',
+          companyRole: 'employee',
+          company: companyDoc,
+        },
+        body: { message: 'create a task for client follow up' },
+        _deps: { AiUsage: localAiUsage },
+      };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      await aiTaskBudget(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.equal(nextCalled, true, 'Request must proceed when company has +4,000 extra tokens even though 35,880 > 29,000');
+
+      const usageSummary = await aiTaskBudget.getEmployeeTokenUsageSummary(
+        { _id: 'user-extra-tokens', companyRole: 'employee', company: companyDoc },
+        localAiUsage
+      );
+      assert.equal(usageSummary.remainingTokens, 4000, 'Company with 0 daily left and 4,000 extra should expose 4,000 remaining tokens');
+
+      await aiTaskBudget.consumeTaskBudget(req, 500);
+      assert.equal(updateCalls.length, 1, 'Company extra balance should be updated once');
+      assert.equal(
+        updateCalls[0].update.$inc.aiExtraTokens,
+        -500,
+        'Only the newly spent 500 tokens must be deducted from aiExtraTokens (no double counting against 35,880)'
+      );
+    } finally {
+      Company.findByIdAndUpdate = origFindByIdAndUpdate;
+    }
+  });
+
+  it('22. Company aiExtraCalls extends daily call budget even when existing count exceeds base limit', async () => {
+    const today = aiTaskBudget.getTodayIstDate();
+    const localAiUsage = createMockAiUsageModel();
+    const Company = require('../models/Company');
+    const origFindByIdAndUpdate = Company.findByIdAndUpdate;
+    const updateCalls = [];
+    Company.findByIdAndUpdate = async (id, update) => {
+      updateCalls.push({ id, update });
+      return null;
+    };
+
+    try {
+      localAiUsage.store.set(`comp-extra-calls:user-extra-calls:${today}:task_agent`, {
+        user: 'user-extra-calls',
+        company: 'comp-extra-calls',
+        date: today,
+        feature: 'task_agent',
+        count: 40,
+        tokensUsed: 5000,
+      });
+
+      const req = {
+        user: {
+          _id: 'user-extra-calls',
+          companyRole: 'employee',
+          company: {
+            _id: 'comp-extra-calls',
+            aiDailyTokenLimit: 25000,
+            aiDailyCallLimit: 35,
+            aiDailySttLimit: 100,
+            aiExtraTokens: 4000,
+            aiExtraCalls: 500,
+            aiExtraStt: 50,
+            selectedPlan: { name: 'Standard', limits: { aiDailyTokens: 25000, aiDailyCalls: 35, aiDailyStt: 100 } },
+          },
+        },
+        body: { message: 'create task for portal deployment' },
+        _deps: { AiUsage: localAiUsage },
+      };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      await aiTaskBudget(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.equal(nextCalled, true, 'Request must proceed when company has +500 extra calls even at 40 count vs 35 base');
+
+      await aiTaskBudget.consumeTaskBudget(req, 100);
+      assert.equal(updateCalls.length, 1);
+      assert.equal(updateCalls[0].update.$inc.aiExtraCalls, -1, 'Should deduct 1 extra call above base daily call limit');
+    } finally {
+      Company.findByIdAndUpdate = origFindByIdAndUpdate;
+    }
+  });
+
+  it('23. Company aiExtraStt extends daily voice STT limit and deducts 1 extra voice note', async () => {
+    const today = aiTaskBudget.getTodayIstDate();
+    const localAiUsage = createMockAiUsageModel();
+    const Company = require('../models/Company');
+    const origFindByIdAndUpdate = Company.findByIdAndUpdate;
+    const updateCalls = [];
+    Company.findByIdAndUpdate = async (id, update) => {
+      updateCalls.push({ id, update });
+      return null;
+    };
+
+    try {
+      localAiUsage.store.set(`comp-extra-stt:user-extra-stt:${today}:stt`, {
+        user: 'user-extra-stt',
+        company: 'comp-extra-stt',
+        date: today,
+        feature: 'stt',
+        count: 100,
+      });
+
+      const req = {
+        user: {
+          _id: 'user-extra-stt',
+          companyRole: 'employee',
+          company: {
+            _id: 'comp-extra-stt',
+            aiDailyTokenLimit: 25000,
+            aiDailyCallLimit: 35,
+            aiDailySttLimit: 100,
+            aiExtraTokens: 0,
+            aiExtraCalls: 0,
+            aiExtraStt: 50,
+          },
+        },
+        _deps: { AiUsage: localAiUsage },
+      };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      await aiTaskBudget.aiSttBudget(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.equal(nextCalled, true, 'Voice STT must proceed when +50 extra voice notes remain');
+
+      await aiTaskBudget.consumeSttBudget(req);
+      assert.equal(updateCalls.length, 1);
+      assert.equal(updateCalls[0].update.$inc.aiExtraStt, -1, 'Should deduct 1 aiExtraStt when base STT quota is exhausted');
+    } finally {
+      Company.findByIdAndUpdate = origFindByIdAndUpdate;
+    }
+  });
+
+  it('24. Free greetings and acknowledgements bypass daily AI call budget when 40 requests are exhausted', async () => {
+    const today = aiTaskBudget.getTodayIstDate();
+    const localAiUsage = createMockAiUsageModel();
+    localAiUsage.store.set(`comp-free-ack:user-free-ack:${today}:task_agent`, {
+      user: 'user-free-ack',
+      company: 'comp-free-ack',
+      date: today,
+      feature: 'task_agent',
+      count: 40,
+      tokensUsed: 1200,
+    });
+
+    for (const phrase of ['Thank you.', 'ok', 'ok wait']) {
+      const req = {
+        user: { _id: 'user-free-ack', companyRole: 'employee', company: 'comp-free-ack' },
+        body: { message: phrase },
+        _deps: { AiUsage: localAiUsage },
+      };
+      const res = createMockRes();
+      let nextCalled = false;
+
+      await aiTaskBudget(req, res, () => {
+        nextCalled = true;
+      });
+
+      assert.equal(nextCalled, true, `"${phrase}" must bypass exhausted 40-request daily limit`);
+    }
+  });
 });

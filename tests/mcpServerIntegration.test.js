@@ -216,6 +216,141 @@ test('CIIS MCP Server Architecture, Security & Tool Gating Tests', async (t) => 
     assert.ok(res.downloadUrl.includes('format=pdf'));
   });
 
+  // 9. Team Directory Tool & Strict Company/Role Isolation
+  await t.test('Execution & Security: list_team_members works for Admin (own company only) and blocks regular employee', async () => {
+    const adminRes = await executeTool('list_team_members', { limit: 20 }, adminAuth);
+    assert.strictEqual(adminRes.companyCode, adminAuth.companyCode);
+    assert.ok(Array.isArray(adminRes.members) && adminRes.members.length > 0);
+    adminRes.members.forEach(m => {
+      assert.ok(m.name);
+      assert.strictEqual(m.password, undefined);
+    });
+
+    await assert.rejects(
+      () => executeTool('list_team_members', {}, empAuth),
+      /Permission Denied/i
+    );
+  });
+
+  // 10. Strict Employee Isolation on Reports & JobRole Escalation Prevention
+  await t.test('Security Guard: Employee cannot export company project/client reports or escalate via jobRole', async () => {
+    await assert.rejects(
+      () => executeTool('export_portal_report', { reportType: 'projects_master' }, empAuth),
+      /Permission Denied/i
+    );
+    await assert.rejects(
+      () => executeTool('export_portal_report', { reportType: 'client_tasks' }, empAuth),
+      /Permission Denied/i
+    );
+
+    const { buildMcpAuthContext } = require('../mcp/auth');
+    const empWithManagerTitle = buildMcpAuthContext({
+      user: {
+        _id: 'emp-title-1',
+        name: 'Sales Rep',
+        companyRole: 'employee',
+        jobRole: 'Sales Manager',
+        companyCode: 'TECH334753'
+      },
+      companyCode: 'TECH334753'
+    });
+    assert.strictEqual(empWithManagerTitle.permissions.isManager, false);
+    assert.strictEqual(empWithManagerTitle.permissions.canAssignTeamTasks, false);
+    assert.strictEqual(empWithManagerTitle.permissions.isAdmin, false);
+
+    assert.throws(
+      () => buildMcpAuthContext({
+        user: { _id: 'client-1', companyRole: 'client', companyCode: 'TECH334753' },
+        companyCode: 'TECH334753'
+      }),
+      /Client accounts cannot access internal/i
+    );
+  });
+
+  // 11. Client Service Task Creation & Normalized Status Filtering
+  await t.test('Execution: create_client_service_task saves valid lowercase status and list_client_tasks queries it cleanly', async () => {
+    const Client = require('../HR-CDS/models/Client');
+    const ClientTask = require('../HR-CDS/models/ClientTask');
+
+    const tempClient = await Client.create({
+      client: '__MCP_Temp_Client__',
+      company: '__MCP_Temp_Co__',
+      city: 'Delhi',
+      companyCode: adminAuth.companyCode,
+      projectManager: [adminAuth.user?.name || 'Admin'],
+      services: ['Web Development'],
+      status: 'Active'
+    });
+
+    try {
+      const previewRes = await executeTool('create_client_service_task', {
+        clientNameOrId: tempClient._id.toString(),
+        serviceName: 'web development',
+        title: 'MCP Client Testing Task',
+        priority: 'Medium',
+        dueDate: '2026-12-03'
+      }, adminAuth);
+      assert.strictEqual(previewRes.requiresConfirmation, true);
+
+      const createRes = await executeTool('create_client_service_task', {
+        clientNameOrId: tempClient._id.toString(),
+        serviceName: 'web development',
+        title: 'MCP Client Testing Task',
+        priority: 'Medium',
+        dueDate: '2026-12-03',
+        confirmed: true
+      }, adminAuth);
+
+      assert.strictEqual(createRes.success, true);
+      assert.strictEqual(createRes.task.title, 'MCP Client Testing Task');
+      assert.strictEqual(createRes.task.service, 'Web Development');
+      assert.strictEqual(createRes.task.status, 'pending');
+
+      const listed = await executeTool('list_client_tasks', {
+        clientNameOrId: tempClient._id.toString(),
+        status: 'Pending'
+      }, adminAuth);
+      assert.strictEqual(listed.total, 1);
+      assert.strictEqual(listed.tasks[0].title, 'MCP Client Testing Task');
+    } finally {
+      await ClientTask.deleteMany({ clientId: tempClient._id });
+      await Client.deleteOne({ _id: tempClient._id });
+    }
+  });
+
+  // 12. update_task Reminder, Repeat Schedule (DD-MM-YYYY) & Checkpoints
+  await t.test('Execution: update_task updates reminderSettings, repeatPattern/repeatDays/repeatEndDate, and checkpoints', async () => {
+    const created = await executeTool('create_personal_task', {
+      title: '__MCP_Update_Reminder_Repeat__',
+      confirmed: true
+    }, empAuth);
+
+    try {
+      const updated = await executeTool('update_task', {
+        taskId: created.task.id.toString(),
+        reminder: 'every 30 min',
+        repeatPattern: 'weekly',
+        repeatDays: ['monday', 'tuesday'],
+        repeatEndDate: '2-12-2026',
+        checkpoints: ['Step 1', 'Step 2']
+      }, empAuth);
+
+      assert.strictEqual(updated.success, true);
+      assert.strictEqual(updated.task.reminderEnabled, true);
+      assert.strictEqual(updated.task.reminderSettings.repeatIntervalMinutes, 30);
+      assert.strictEqual(updated.task.isRecurring, true);
+      assert.strictEqual(updated.task.repeatPattern, 'weekly');
+      assert.strictEqual(updated.task.repeatDays.length, 2);
+      assert.strictEqual(updated.task.checkpointsCount, 2);
+      const endDt = new Date(updated.task.repeatEndDate);
+      assert.strictEqual(endDt.getFullYear(), 2026);
+      assert.strictEqual(endDt.getMonth(), 11); // December (0-indexed)
+      assert.strictEqual(endDt.getDate(), 2);
+    } finally {
+      await Task.deleteOne({ _id: created.task.id });
+    }
+  });
+
   // Cleanup test API keys
   await ApiKey.deleteMany({ _id: { $in: [adminKeyDoc._id, empKeyDoc._id] } });
   await mongoose.disconnect();
