@@ -7,8 +7,8 @@ const mongoose = require('mongoose');
 
 const { parseTaskRequest, formatHumanIstDate, formatAssigneeLabel } = require('../services/ai/taskAgentService');
 const { mergeDraft, extractTaskDraft, normaliseExtracted, classifyAndLogGroqError } = require('../services/ai/taskExtractor');
-const { taskDraftSchema } = require('../services/ai/aiSchemas');
-const { toJsonSchema } = require('@langchain/core/utils/json_schema');
+const { ChatGroq } = require('@langchain/groq');
+const { DEFAULT_MODEL } = require('../services/ai/llm');
 const { resolveAssignee } = require('../services/ai/assigneeResolver');
 const { parseTask } = require('../controllers/aiController');
 const { parseHinglishSlots, applyTitleFallback } = require('../services/ai/hinglishParser');
@@ -478,6 +478,57 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.candidates[1].name, 'Ashutosh Verma');
   });
 
+  it('only reports and broadcasts a project task update after a matching database write', async (t) => {
+    const originalIo = global.io;
+    t.after(() => { global.io = originalIo; });
+    const events = [];
+    global.io = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
+
+    const projectId = String(new mongoose.Types.ObjectId());
+    const taskId = String(new mongoose.Types.ObjectId());
+    const project = {
+      _id: projectId,
+      company: companyId,
+      createdBy: requesterId,
+      projectName: 'Portal',
+      tasks: [{ _id: taskId, title: 'Invoice Review', status: 'pending' }],
+    };
+    const writes = [];
+    let matchedCount = 0;
+    const deps = {
+      accessibleProjects: [project],
+      getScopeInfo: async () => mockScope,
+      Project: {
+        findById: async () => project,
+        updateOne: async (filter, update) => {
+          writes.push({ filter, update });
+          return { matchedCount };
+        },
+      },
+    };
+    const action = { type: 'update_project_task_status', projectId, taskId, targetStatus: 'in-progress' };
+    for (const expectedUpdate of [false, true]) {
+      matchedCount = Number(expectedUpdate);
+      const response = {
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      await parseTask({ user: mockRequester, body: { action, language: 'en' } }, response, deps);
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.body.success, expectedUpdate);
+      assert.equal(response.body.taskUpdated, expectedUpdate);
+      if (expectedUpdate) assert.equal(response.body.updatedTask.status, 'in progress');
+      assert.equal(events.filter(event => event.event === 'ai:task-updated').length, Number(expectedUpdate));
+    }
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].update.$push['tasks.$.activityLogs'].oldValue, 'pending');
+    assert.deepEqual(events.find(event => event.event === 'ai:task-updated'), {
+      room: `user:${requesterId}`,
+      event: 'ai:task-updated',
+      payload: { taskId },
+    });
+  });
+
   it('11. controller error mapping tests (no buffering timeouts)', async () => {
     const origKey = process.env.GROQ_API_KEY;
     delete process.env.GROQ_API_KEY;
@@ -906,39 +957,68 @@ describe('AI Task Agent Suite', () => {
     assert.ok(!result.draft.description.toLowerCase().includes('kal'));
   });
 
-  it('21. ERROR 1: LLM schema must contain ONLY extractable fields with NO propertyNames; real Groq call succeeds without 400', async (t) => {
-    // 1. JSON Schema validation
-    const jsonSchema = toJsonSchema(taskDraftSchema);
-    const schemaStr = JSON.stringify(jsonSchema);
-
-    // Groq structured output rejects propertyNames (unsupported_propertyNames)
-    assert.equal(schemaStr.includes('propertyNames'), false, 'LLM schema must not contain propertyNames');
-
-    // Server-side state tracking fields must NOT be present in LLM schema
-    assert.equal(schemaStr.includes('askCounts'), false, 'LLM schema must not contain askCounts');
-    assert.equal(schemaStr.includes('skipped'), false, 'LLM schema must not contain skipped');
-    assert.equal(schemaStr.includes('asked'), false, 'LLM schema must not contain asked');
-    assert.equal(schemaStr.includes('attachmentsCount'), false, 'LLM schema must not contain attachmentsCount');
-    assert.equal(schemaStr.includes('taskFor'), false, 'LLM schema must not contain taskFor');
-    assert.equal(schemaStr.includes('wantsOthers'), false, 'LLM schema must not contain wantsOthers');
-
-    // 2. Real Groq extraction call to prove HTTP 400 is gone
-    if (!process.env.GROQ_API_KEY || !process.env.GROQ_API_KEY.trim() || process.env.GROQ_API_KEY === 'undefined') {
-      t.skip('Live Groq call skipped: GROQ_API_KEY is not configured in .env');
-      return;
-    }
-
-    // When key is configured, fail loudly on invalid/bad key or 400 error
-    const res = await extractTaskDraft({
-      message: 'Task name Voice Assistant',
-      now: fixedNow,
+  it('21. Groq extraction sends only extractable fields and decodes the response offline', async () => {
+    const requests = [];
+    const model = new ChatGroq({
+      apiKey: 'offline-test-placeholder',
+      model: DEFAULT_MODEL,
+      maxRetries: 0,
+      fetch: async (url, options) => {
+        requests.push({ url: String(url), body: JSON.parse(options.body) });
+        return Response.json({
+          id: 'fixture-completion',
+          model: DEFAULT_MODEL,
+          choices: [{
+            index: 0,
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'fixture-tool-call',
+                type: 'function',
+                function: {
+                  name: 'task_draft',
+                  arguments: JSON.stringify({ title: 'Voice Assistant', priority: 'high' }),
+                },
+              }],
+            },
+          }],
+        });
+      },
     });
-    if (!res) {
-      t.skip('Live Groq call rate-limited (returned null fallback)');
-      return;
+    const draft = await extractTaskDraft({
+      message: 'Task name Voice Assistant, priority high',
+      now: fixedNow,
+      model,
+    });
+
+    assert.equal(requests.length, 1);
+    const [{ url, body }] = requests;
+    assert.equal(new URL(url).pathname, '/openai/v1/chat/completions');
+    assert.match(body.messages.at(-1).content, /Task name Voice Assistant, priority high/);
+    assert.equal(body.tool_choice.function.name, 'task_draft');
+    const { name, parameters } = body.tools[0].function;
+    assert.equal(name, 'task_draft');
+    assert.ok(parameters.properties.title);
+    assert.ok(parameters.properties.priority);
+    assert.doesNotMatch(JSON.stringify(parameters), /"propertyNames"\s*:/);
+    for (const field of ['askCounts', 'skipped', 'asked', 'attachmentsCount', 'taskFor', 'wantsOthers']) {
+      assert.equal(Object.hasOwn(parameters.properties, field), false, field);
     }
-    assert.equal(res.title, 'Voice Assistant');
+    assert.equal(draft?.title, 'Voice Assistant');
+    assert.equal(draft?.priority, 'high');
   });
+
+  if (process.env.GROQ_API_KEY?.trim() && process.env.GROQ_API_KEY.trim() !== 'undefined') {
+    it('Groq accepts the task extraction request with a configured key', async () => {
+      const draft = await extractTaskDraft({
+        message: 'Task name Voice Assistant',
+        now: fixedNow,
+      });
+      assert.equal(draft?.title, 'Voice Assistant');
+    });
+  }
 
   it('22. ERROR 1: Failed LLM extraction call is logged with error code and falls back cleanly to deterministic parser slots', async () => {
     let errorLogged = false;

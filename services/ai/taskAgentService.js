@@ -3189,7 +3189,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
               tItem.remarks.push(statusRemarkDoc);
             }
 
-            await ProjectModel.updateOne(
+            const writeResult = await ProjectModel.updateOne(
               { _id: pDoc._id, "tasks._id": tItem._id },
               {
                 $set: updateFields,
@@ -3200,10 +3200,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
               }
             );
 
-            if (typeof pDoc.markModified === 'function') pDoc.markModified('tasks');
-            try {
-              await pDoc.save();
-            } catch (saveErr) {}
+            if (!writeResult?.matchedCount) throw new Error('Project task no longer matches the update');
 
             updatedDoc = {
               ...(typeof tItem.toObject === 'function' ? tItem.toObject() : tItem),
@@ -3218,7 +3215,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
     }
 
     // Memory mock update fallback for Project tasks
-    if (!updatedDoc) {
+    if (!updatedDoc && !isDbReady) {
       const projList = context.accessibleProjects || deps.accessibleProjects || [];
       for (const p of projList) {
         if (Array.isArray(p.tasks)) {
@@ -4584,13 +4581,14 @@ const lastAskedField = currentDraft.asked.length > 0
         const pUserId = req?.user?._id || req?.user?.id;
 
         let updatedTaskItem = null;
-        let projectName = '';
 
-        if (isDbReady && ProjectModel && targetProjectId) {
+        const canWriteProject = (isDbReady || Boolean(deps.Project))
+          && typeof ProjectModel?.findById === 'function'
+          && typeof ProjectModel?.updateOne === 'function';
+        if (canWriteProject && targetProjectId) {
           try {
             const pDoc = await ProjectModel.findById(targetProjectId);
             if (pDoc) {
-              projectName = pDoc.projectName;
               if (!hasProjectAccess(pDoc, pUserId, req?.user?.role, req?.user)) {
                 const denial = isEn ? "You do not have access to update tasks in this project." : "Aapke paas is project ke tasks update karne ka access nahi hai.";
                 return {
@@ -4614,19 +4612,17 @@ const lastAskedField = currentDraft.asked.length > 0
                   "tasks.$.updatedAt": now,
                   "tasks.$.statusChangedAt": now
                 };
-                tItem.status = nextProjStatus;
+                const previousStatus = tItem.status;
                 if (nextProjStatus === 'completed') {
                   updateFields["tasks.$.completionDate"] = now;
-                  tItem.completionDate = now;
                 } else if (tItem.completionDate) {
                   updateFields["tasks.$.completionDate"] = null;
-                  tItem.completionDate = null;
                 }
 
                 const activityLog = {
                   type: 'status_change',
                   description: `Status changed to ${nextProjStatus} via CIIS AI`,
-                  oldValue: tItem.status,
+                  oldValue: previousStatus,
                   newValue: nextProjStatus,
                   performedBy: pUserId,
                   performedByName: req?.user?.name || 'User',
@@ -4643,14 +4639,7 @@ const lastAskedField = currentDraft.asked.length > 0
                   createdAt: now
                 } : null;
 
-                if (!Array.isArray(tItem.activityLogs)) tItem.activityLogs = [];
-                tItem.activityLogs.push(activityLog);
-                if (statusRemarkDoc) {
-                  if (!Array.isArray(tItem.remarks)) tItem.remarks = [];
-                  tItem.remarks.push(statusRemarkDoc);
-                }
-
-                await ProjectModel.updateOne(
+                const writeResult = await ProjectModel.updateOne(
                   { _id: pDoc._id, "tasks._id": tItem._id },
                   {
                     $set: updateFields,
@@ -4661,11 +4650,15 @@ const lastAskedField = currentDraft.asked.length > 0
                   }
                 );
 
-                if (typeof pDoc.markModified === 'function') pDoc.markModified('tasks');
-                try {
-                  await pDoc.save();
-                } catch (saveErr) {}
-                updatedTaskItem = tItem;
+                if (writeResult?.matchedCount) {
+                  updatedTaskItem = {
+                    ...(typeof tItem.toObject === 'function' ? tItem.toObject() : tItem),
+                    status: nextProjStatus,
+                    updatedAt: now,
+                    statusChangedAt: now,
+                    completionDate: nextProjStatus === 'completed' ? now : null,
+                  };
+                }
               }
             }
           } catch (e) {
@@ -4673,15 +4666,28 @@ const lastAskedField = currentDraft.asked.length > 0
           }
         }
 
-        // Also update memory mock if in deps/context
-        const memProjects = context.accessibleProjects || deps.accessibleProjects || deps.projects || [];
-        const memProj = memProjects.find(p => String(p._id || p.id) === String(targetProjectId));
-        if (memProj && Array.isArray(memProj.tasks)) {
-          const memTask = memProj.tasks.find(t => String(t._id || t.id) === String(targetTaskId));
+        if (!isDbReady && !canWriteProject) {
+          const memProj = accessibleProjects.find(p => String(p._id || p.id) === String(targetProjectId));
+          const memTask = memProj?.tasks?.find(t => String(t._id || t.id) === String(targetTaskId));
           if (memTask) {
             memTask.status = targetStatus.toLowerCase();
             if (!updatedTaskItem) updatedTaskItem = memTask;
           }
+        }
+
+        if (!updatedTaskItem) {
+          const reply = isEn
+            ? 'Could not update the project task. Please check the task and try again.'
+            : 'Project task update nahi ho paya. Task check karke dobara koshish karein.';
+          return {
+            success: false,
+            status: 'open',
+            field: 'welcome',
+            reply,
+            draft: currentDraft,
+            taskUpdated: false,
+            chips: [{ label: 'View Tasks', action: { type: 'view_project_tasks', projectId: targetProjectId } }],
+          };
         }
 
         const rep = isEn

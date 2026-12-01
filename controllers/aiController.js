@@ -66,6 +66,17 @@ exports.parseTask = async (req, res, deps = {}) => {
       }
     }
 
+    if (result?.taskUpdated && result.updatedTaskId) {
+      try {
+        const userId = req.user?._id || req.user?.id;
+        if (userId && global.io) {
+          global.io.to(`user:${String(userId)}`).emit('ai:task-updated', {
+            taskId: String(result.updatedTaskId),
+          });
+        }
+      } catch (_) {}
+    }
+
     return res.status(200).json(result);
   } catch (error) {
     if (error?.code === 'LLM_NOT_CONFIGURED') {

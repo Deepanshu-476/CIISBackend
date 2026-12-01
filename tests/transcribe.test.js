@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const { transcribeAudio, detectAudioFormat, classifyAndLogGroqError, getFilenameForMime } = require('../services/ai/transcribeService');
+const { setCachedKeysForTesting } = require('../services/ai/groqKeyManager');
 const aiController = require('../controllers/aiController');
 const aiTaskBudget = require('../middleware/aiTaskBudget');
 const { aiSttBudget, consumeSttBudget, getSttLimit } = aiTaskBudget;
@@ -76,7 +77,9 @@ describe('Groq Whisper Transcription Suite', () => {
     assert.equal(badErr.code, 'STT_BAD_OUTPUT');
   });
 
-  it('3. transcribeAudio calls Groq endpoint with mock fetch and returns text', async () => {
+  it('3. transcribeAudio calls Groq endpoint with mock fetch and returns text', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
     let capturedUrl = '';
     let capturedHeaders = {};
     let capturedBody = null;
@@ -93,13 +96,12 @@ describe('Groq Whisper Transcription Suite', () => {
     };
 
     const res = await transcribeAudio(sampleWav, { mimetype: 'audio/wav', originalname: 'test.wav' }, {
-      apiKey: 'gsk_test12345',
       fetchFn: mockFetch,
     });
 
     assert.equal(res.text, 'Task kal subah 10 baje tak complete karna hai');
     assert.equal(capturedUrl, 'https://api.groq.com/openai/v1/audio/transcriptions');
-    assert.equal(capturedHeaders.Authorization, 'Bearer gsk_test12345');
+    assert.equal(capturedHeaders.Authorization, 'Bearer offline-transcription-placeholder');
     assert.ok(capturedBody instanceof FormData);
   });
 
@@ -120,14 +122,18 @@ describe('Groq Whisper Transcription Suite', () => {
     const admin = { companyRole: 'admin', role: 'admin' };
     const owner = { companyRole: 'owner', role: 'user' };
 
-    assert.equal(getSttLimit(employee), 120);
+    assert.equal(getSttLimit(employee, { isExplicit: true, sttLimit: 120 }), 120);
     assert.equal(getSttLimit(admin), 300);
     assert.equal(getSttLimit(owner), 300);
 
     // Test limit threshold enforcement in middleware
     let recordedUsage = 120; // reached limit
     const mockReq = {
-      user: { _id: 'emp123', company: 'comp1', companyRole: 'employee' },
+      user: {
+        _id: 'emp123',
+        companyRole: 'employee',
+        company: { _id: 'comp1', selectedPlan: { aiDailySttLimit: 120 } },
+      },
       _deps: {
         AiUsage: {
           findOne: async () => ({ count: recordedUsage }),
@@ -307,7 +313,7 @@ describe('Groq Whisper Transcription Suite', () => {
     assert.equal(mp4Det.mime, 'audio/mp4');
   });
 
-  it('10. real short speech sample fixture transcribes successfully via Groq Whisper', async () => {
+  it('10. speech fixture is available for the optional live Whisper check', async () => {
     const fixtureWebm = path.join(__dirname, 'fixtures', 'speech_sample.webm');
     if (!fs.existsSync(fixtureWebm)) {
       // If webm not present, check wav fixture
@@ -333,32 +339,24 @@ describe('Groq Whisper Transcription Suite', () => {
     }
   });
 
-  it('11. Whisper Prompt Leakage Guard: passes valid phrases ("kal subah 10 baje", "task assign karo", "project") and drops exact prompt match as STT_NO_SPEECH', async () => {
-    const HINDI_PROMPT = 'CIIS AI task management, deadline, status, high priority, kal, aaj, baje, tarikh.';
+  it('11. Whisper Prompt Leakage Guard preserves valid phrases and drops an exact prompt echo', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
 
-    const mockFetchWithText = (textToReturn) => async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ text: textToReturn, segments: [{ text: textToReturn, no_speech_prob: 0.1, avg_logprob: -0.2, compression_ratio: 1.0 }] }),
-    });
+    const mockFetchWithText = (textToReturn) => async (_url, { body }) => {
+      const text = textToReturn ?? body.get('prompt');
+      return Response.json({ text, segments: [
+        { text, no_speech_prob: 0.1, avg_logprob: -0.2, compression_ratio: 1.0 },
+      ] });
+    };
 
-    // 1. "kal subah 10 baje" must pass through
-    const res1 = await transcribeAudio(sampleWav, {}, { apiKey: 'gsk_test', fetchFn: mockFetchWithText('kal subah 10 baje') });
-    assert.equal(res1.text, 'kal subah 10 baje');
+    for (const phrase of ['kal subah 10 baje', 'task assign karo', 'project']) {
+      const result = await transcribeAudio(sampleWav, {}, { fetchFn: mockFetchWithText(phrase) });
+      assert.equal(result.text, phrase);
+    }
 
-    // 2. "task assign karo" must pass through
-    const res2 = await transcribeAudio(sampleWav, {}, { apiKey: 'gsk_test', fetchFn: mockFetchWithText('task assign karo') });
-    assert.equal(res2.text, 'task assign karo');
-
-    // 3. "project" must pass through
-    const res3 = await transcribeAudio(sampleWav, {}, { apiKey: 'gsk_test', fetchFn: mockFetchWithText('project') });
-    assert.equal(res3.text, 'project');
-
-    // 4. Exact prompt text must be dropped with STT_NO_SPEECH
     await assert.rejects(
-      async () => {
-        await transcribeAudio(sampleWav, {}, { apiKey: 'gsk_test', fetchFn: mockFetchWithText(HINDI_PROMPT) });
-      },
+      () => transcribeAudio(sampleWav, {}, { fetchFn: mockFetchWithText() }),
       (err) => {
         assert.equal(err.code, 'STT_NO_SPEECH');
         assert.match(err.message, /Awaaz saaf nahi aayi/);
