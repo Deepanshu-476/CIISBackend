@@ -1,9 +1,12 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const mongoose = require('mongoose');
+const Task = require('../HR-CDS/models/Task');
 const {
   mapRowHeaders,
   parseFlexibleDate,
   parseBulkTasksCsv,
+  createBulkTasks,
 } = require('../services/ai/bulkTaskCsvService');
 
 describe('Bulk Task CSV Parsing Service Tests', () => {
@@ -158,5 +161,50 @@ Deploy Site,Deploy frontend build to prod,Shivani Chandel,25-11-2026,High`;
     assert.equal(res.validTasks.length, 1);
     assert.equal(res.validTasks[0].taskFor, 'others');
     assert.equal(res.validTasks[0].assignee.name, 'Shivani Chandel');
+  });
+});
+
+describe('Bulk task creation', () => {
+  const options = {
+    companyCode: 'test-company',
+    companyId: new mongoose.Types.ObjectId(),
+    createdBy: new mongoose.Types.ObjectId(),
+    tasks: [
+      { title: 'Prepare notes', description: 'Follow up', dueDateTime: '2026-12-31T12:00:00Z' },
+      { title: 'Review notes', description: 'Check accuracy', dueDateTime: '2026-12-31T12:00:00Z' },
+    ],
+  };
+
+  it('validates every row before opening the write transaction', async t => {
+    const transaction = t.mock.method(mongoose.connection, 'transaction', async () => {
+      assert.fail('Invalid rows must not begin a database write.');
+    });
+    await assert.rejects(
+      createBulkTasks({ ...options, tasks: [options.tasks[0], { title: 'Missing description' }] }),
+      { code: 'INVALID_BULK_TASK' }
+    );
+    assert.equal(transaction.mock.callCount(), 0);
+  });
+
+  it('returns the same tasks in import order when a completed mobile batch is retried', async t => {
+    const saved = [];
+    const session = {};
+    const transaction = t.mock.method(mongoose.connection, 'transaction', callback => callback(session));
+    t.mock.method(Task.prototype, 'save', function (settings) {
+      assert.equal(settings.session, session);
+      saved.unshift(this);
+    });
+    t.mock.method(Task, 'find', filter => {
+      assert.equal(filter.companyCode, options.companyCode);
+      return saved.filter(task => filter._id.$in.some(id => id.equals(task._id)));
+    });
+
+    const params = { ...options, importId: 'mobile-import-test' };
+    const first = await createBulkTasks(params);
+    const retry = await createBulkTasks(params);
+    assert.deepEqual(retry.tasks.map(task => task.title), first.tasks.map(task => task.title));
+    assert.equal(retry.count, 2);
+    assert.equal(transaction.mock.callCount(), 1);
+    assert.equal(saved.length, 2);
   });
 });

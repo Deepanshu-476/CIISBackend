@@ -9,6 +9,7 @@ const { generateEmployeeInsight, generateExecutiveInsight } = require('../servic
 
 const FALLBACK_RETRY_MS = 30 * 60 * 1000; // LLM fail hua to 30 min baad dobara try
 const EXEC_TTL_MS = 60 * 60 * 1000;       // executive cache 1 ghanta
+const performanceReportsInFlight = new Map();
 const EXEC_REFRESH_MIN_MS = 10 * 60 * 1000; // manual refresh kam se kam 10 min baad
 
 function ageMs(doc) {
@@ -60,6 +61,40 @@ exports.getDailySummary = async (req, res) => {
         return send(res, doc, false);
     } catch (err) {
         return handleError(res, err, 'ai-daily-summary');
+    }
+};
+
+exports.getPerformanceReport = async (req, res) => {
+    try {
+        res.setHeader('Cache-Control', 'private, no-store');
+        const scope = getCompanyScope(req.user);
+        const userId = req.user._id || req.user.id;
+        const date = istDateString(new Date());
+        const filter = { company: scope.companyObjectId, user: userId, date, kind: 'employee_performance' };
+        const existing = await DailyAiSummary.findOne(filter).lean();
+        if (existing && (existing.model || ageMs(existing) < FALLBACK_RETRY_MS)) {
+            return send(res, existing, true);
+        }
+
+        const key = [scope.companyId, userId, date].join(':');
+        let pending = performanceReportsInFlight.get(key);
+        if (!pending) {
+            pending = (async () => {
+                const metrics = await getEmployeeMetrics({ user: req.user, userId });
+                const { insight, model, tokenUsage } = await generateEmployeeInsight(metrics, { request: req });
+                const report = await DailyAiSummary.findOneAndUpdate(
+                    filter,
+                    { $set: { companyCode: req.user.companyCode, metrics, summary: insight, model, generatedAt: new Date() } },
+                    { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
+                ).lean();
+                return { report, tokenUsage };
+            })().finally(() => performanceReportsInFlight.delete(key));
+            performanceReportsInFlight.set(key, pending);
+        }
+        const { report, tokenUsage } = await pending;
+        return send(res, report, false, tokenUsage ? { tokenUsage } : {});
+    } catch (err) {
+        return handleError(res, err, 'ai-performance-report');
     }
 };
 

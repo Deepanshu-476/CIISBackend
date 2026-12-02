@@ -313,6 +313,12 @@ exports.parseCsvTasks = async (req, res) => {
 
     const { parseBulkTasksCsv } = require('../services/ai/bulkTaskCsvService');
     const result = await parseBulkTasksCsv(csvBuffer, taskType, companyId, null, req.file?.originalname || '');
+    if (result.taskType === 'assigned') {
+      const { hasPageAccess } = require('../middleware/pageAccess');
+      if (!await hasPageAccess(req.user, { paths: ['/ciisUser/admin-task-create'], action: 'edit' })) {
+        return res.status(403).json({ success: false, message: 'Admin Create Task edit access is required.' });
+      }
+    }
 
     let tokenUsage = null;
     try {
@@ -339,7 +345,7 @@ exports.createBulkTasks = async (req, res) => {
     const companyId = req.user?.company?._id || req.user?.company;
     const companyCode = req.user?.companyCode || req.user?.company?.companyCode;
     const createdBy = req.user?._id || req.user?.id;
-    const { tasks, taskType } = req.body;
+    const { tasks, taskType = 'self', importId } = req.body;
 
     if (!Array.isArray(tasks) || tasks.length === 0) {
       return res.status(400).json({
@@ -348,13 +354,28 @@ exports.createBulkTasks = async (req, res) => {
       });
     }
 
+    if (!companyId || !companyCode || !createdBy || !['self', 'assigned'].includes(taskType)) {
+      return res.status(400).json({ success: false, message: 'Company context and a valid task type are required.' });
+    }
+    if (taskType === 'assigned') {
+      const { hasPageAccess } = require('../middleware/pageAccess');
+      if (!await hasPageAccess(req.user, { paths: ['/ciisUser/admin-task-create'], action: 'edit' })) {
+        return res.status(403).json({ success: false, message: 'Admin Create Task edit access is required.' });
+      }
+    }
+
+    if (importId !== undefined && (typeof importId !== 'string' || !/^[a-z0-9-]{12,80}$/i.test(importId))) {
+      return res.status(400).json({ success: false, message: 'Invalid import identifier.' });
+    }
+
     const { createBulkTasks } = require('../services/ai/bulkTaskCsvService');
     const result = await createBulkTasks({
       companyCode,
       companyId,
       createdBy,
       tasks,
-      taskType: taskType || 'self',
+      taskType,
+      importId,
       req,
     });
 
@@ -372,6 +393,9 @@ exports.createBulkTasks = async (req, res) => {
       ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
+    if (error.code === 'INVALID_BULK_TASK' || error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, message: error.message });
+    }
     console.error('createBulkTasks error:', error);
     return res.status(500).json({
       success: false,

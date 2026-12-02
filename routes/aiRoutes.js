@@ -206,6 +206,7 @@ router.get('/superadmin/chat-review/sessions', protect, requirePlatformOwner, ai
 // ---- Insights ----
 // Employee wrap-up summary: employees ke liye 5-7 PM IST window, Owner/Admin 24/7 (aiTimeGate khud skip karta hai)
 router.get('/daily-summary', protect, aiInsightsLimiter, aiTimeGate, insights.getDailySummary);
+router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget, insights.getPerformanceReport);
 // CEO / Executive radar: sirf Owner/Admin (employee ko 403)
 router.get('/executive-insights', protect, restrictTo('Owner', 'Admin'), aiExecutiveController.getExecutiveInsights);
 

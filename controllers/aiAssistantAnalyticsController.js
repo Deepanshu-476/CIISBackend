@@ -44,7 +44,7 @@ exports.getAnalytics = async (req, res) => {
     const filter = { date: { $gte: from, $lte: to } };
     if (req.query.companyId) {
       if (!mongoose.Types.ObjectId.isValid(String(req.query.companyId))) return res.status(400).json({ success: false, message: 'Invalid companyId' });
-      filter.company = req.query.companyId;
+      filter.company = new mongoose.Types.ObjectId(String(req.query.companyId));
     }
     const [rows, unknownTermRows, companies] = await Promise.all([
       Analytics.aggregate([
