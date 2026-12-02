@@ -760,7 +760,7 @@ const getMergedTaskList = (req, view, fetchers) => {
     } = require('./taskHelper');
     const list = view === 'all'
       ? (await Promise.all([
-        fetchPersonalTaskList(req, { includeCreatedForOthers: true }),
+        fetchPersonalTaskList(req),
         fetchAssignedToMeTaskList(req),
         fetchAssignedClientTaskList(req),
         fetchAssignedProjectTaskList(req)
