@@ -45,6 +45,10 @@ function isExportQuery(message) {
   const m = message.trim();
   if (m.length < 3) return false;
 
+  // A report can be the work described by a task title.
+  if (/^(?:prepare|draft|write)\b/i.test(m) &&
+      !/\b(?:attendance|tasks?|projects?|clients?|export|download|pdf|csv|xlsx|excel|sheet)\b/i.test(m)) return false;
+
   // 1. Explicit export/sheet/report keyword
   if (EXPORT_VERB_REGEX.test(m)) {
     return true;

@@ -256,7 +256,7 @@ const typedActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('create_client_task'), client: z.string().optional(), value: z.any().optional() }),
   z.object({ type: z.literal('set_intent'), intent: z.string().optional(), value: z.any().optional() }),
   z.object({ type: z.literal('add_member'), name: z.string().optional(), userId: z.string().optional() }),
-  z.object({ type: z.literal('set_team_members'), members: z.array(z.any()).optional(), value: z.any().optional() }),
+  z.object({ type: z.literal('set_team_members'), members: z.array(z.any()).optional(), userIds: z.array(z.string()).optional(), value: z.any().optional() }),
   z.object({ type: z.literal('set_client_services'), services: z.array(z.string()).optional(), value: z.any().optional() }),
   z.object({ type: z.literal('remove_member'), name: z.string().optional(), userId: z.string().optional() }),
   z.object({ type: z.literal('show_more_members'), page: z.number().optional() }),

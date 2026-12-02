@@ -479,6 +479,53 @@ currentlyAssignedAssets: [{
 
 userSchema.index({ company: 1, email: 1 }, { unique: true });
 
+// The platform owner is recognised by this email (see isPlatformOwner in authMiddleware).
+// Emails are only unique inside a company, so without this guard any employee could change
+// their email to it and become platform owner. Only the account that already holds it may keep it.
+const RESERVED_OWNER_EMAIL = 'ashutoshrai130@gmail.com';
+const reservedOwnerError = () => Object.assign(
+  new Error('This email address is reserved and cannot be used.'),
+  { status: 400, statusCode: 400, code: 'RESERVED_EMAIL' }
+);
+const isReservedOwnerEmail = (value) => String(value || '').trim().toLowerCase() === RESERVED_OWNER_EMAIL;
+
+userSchema.pre('validate', async function (next) {
+  try {
+    if (!isReservedOwnerEmail(this.email)) return next();
+    if (!this.isNew && !this.isModified('email')) return next();
+    const holder = await mongoose.model('User').findOne({ email: RESERVED_OWNER_EMAIL, _id: { $ne: this._id } }).select('_id').lean();
+    if (holder || !this.isNew) return next(reservedOwnerError());
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+});
+
+const getUpdateEmail = (update = {}) => {
+  if (!update) return undefined;
+  if (update.$set && update.$set.email !== undefined) return update.$set.email;
+  if (update.email !== undefined) return update.email;
+  if (update.$setOnInsert && update.$setOnInsert.email !== undefined) return update.$setOnInsert.email;
+  return undefined;
+};
+const guardReservedEmailUpdate = async function (next) {
+  try {
+    const nextEmail = getUpdateEmail(this.getUpdate());
+    if (!isReservedOwnerEmail(nextEmail)) return next();
+    // Allowed only when every matched account is already the owner account.
+    const others = await this.model.countDocuments({
+      $and: [this.getFilter(), { email: { $ne: RESERVED_OWNER_EMAIL } }],
+    });
+    if (others > 0 || this.getOptions()?.upsert) return next(reservedOwnerError());
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
+userSchema.pre('findOneAndUpdate', guardReservedEmailUpdate);
+userSchema.pre('updateOne', guardReservedEmailUpdate);
+userSchema.pre('updateMany', guardReservedEmailUpdate);
+
 
 userSchema.index({ company: 1, createdAt: -1 });
 userSchema.index({ company: 1, isActive: 1, createdAt: -1 });

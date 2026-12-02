@@ -1,8 +1,47 @@
+const mongoose = require('mongoose');
 const { parseRequestSchema } = require('../services/ai/aiSchemas');
-const { parseTaskRequest } = require('../services/ai/taskAgentService');
+const { parseTaskRequest, parseProjectStatusChange } = require('../services/ai/taskAgentService');
 const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
-const { consumeSttBudget } = require('../middleware/aiTaskBudget');
+const { consumeSttBudget, getEmployeeTokenUsageSummary } = require('../middleware/aiTaskBudget');
+
+const sttEntityCache = new Map();
+const STT_ENTITY_CACHE_MS = 60000;
+
+async function getCompanySttEntityNames(companyCode) {
+  const code = String(companyCode || '').trim();
+  if (!code || mongoose.connection.readyState !== 1) return [];
+  const cached = sttEntityCache.get(code);
+  if (cached && cached.expiresAt > Date.now()) return cached.names;
+
+  try {
+    const User = mongoose.models.User || require('../models/User');
+    const Client = mongoose.models.Client || require('../HR-CDS/models/Client');
+    const ProjectMod = mongoose.models.Project || require('../HR-CDS/models/Project').Project;
+    const [users, projects, clients] = await Promise.all([
+      User.find({ companyCode: code, isActive: { $ne: false } }).select('name').limit(25).lean(),
+      ProjectMod.find({ companyCode: code, isActive: { $ne: false } }).select('projectName').limit(15).lean(),
+      Client.find({ companyCode: code }).select('client').limit(15).lean(),
+    ]);
+    const names = [
+      ...users.map(u => u.name),
+      ...projects.map(p => p.projectName),
+      ...clients.map(c => c.client),
+    ].filter(Boolean);
+    sttEntityCache.set(code, { names, expiresAt: Date.now() + STT_ENTITY_CACHE_MS });
+    return names;
+  } catch {
+    return [];
+  }
+}
+
+const emitTokenUsageUpdate = (user, tokenUsage) => {
+  try {
+    const userId = user?._id || user?.id;
+    if (!userId || !tokenUsage || !global?.io) return;
+    global.io.to(`user:${String(userId)}`).emit('ai:usage-updated', { tokenUsage });
+  } catch (_) {}
+};
 
 
 
@@ -32,7 +71,7 @@ exports.parseTask = async (req, res, deps = {}) => {
     const { message, language, draft, pick, action } = validation.data;
 
     // Verify LLM provider is configured if free-text message extraction is needed
-    if (!action && message) {
+    if (!action && message && !parseProjectStatusChange(message)) {
       hasLLM();
     }
 
@@ -45,6 +84,40 @@ exports.parseTask = async (req, res, deps = {}) => {
       pick,
       action,
     }, activeDeps);
+
+    if (result && typeof result === 'object') {
+      if (!result.tokenUsage) {
+        try {
+          const tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+          if (tokenUsage) result.tokenUsage = tokenUsage;
+        } catch (_) {}
+      }
+      if (result.tokenUsage) {
+        emitTokenUsageUpdate(req.user, result.tokenUsage);
+      }
+    }
+
+    if (result?.taskUpdated && result.updatedTaskId) {
+      try {
+        const userId = req.user?._id || req.user?.id;
+        if (userId && global.io) {
+          global.io.to(`user:${String(userId)}`).emit('ai:task-updated', {
+            taskId: String(result.updatedTaskId),
+          });
+        }
+      } catch (_) {}
+    }
+
+    if (result?.projectUpdated && result.updatedProjectId) {
+      try {
+        const userId = req.user?._id || req.user?.id;
+        if (userId && global.io) {
+          global.io.to(`user:${String(userId)}`).emit('ai:project-updated', {
+            projectId: String(result.updatedProjectId),
+          });
+        }
+      } catch (_) {}
+    }
 
     return res.status(200).json(result);
   } catch (error) {
@@ -123,12 +196,16 @@ exports.transcribe = async (req, res, deps = {}) => {
 
     const transcribeFn = (req?._deps && req._deps.transcribeAudio) || (deps && deps.transcribeAudio) || transcribeAudio;
     const consumeBudgetFn = (req?._deps && req._deps.consumeSttBudget) || (deps && deps.consumeSttBudget) || consumeSttBudget;
+    const entityNames = transcribeFn === transcribeAudio
+      ? await getCompanySttEntityNames(companyCode)
+      : [];
 
     const result = await transcribeFn(req.file.buffer, {
       mimetype: req.file.mimetype,
       originalname: req.file.originalname,
       size: req.file.size,
       language: req.body?.language || 'hi',
+      entityNames,
     });
 
     try {
@@ -137,11 +214,18 @@ exports.transcribe = async (req, res, deps = {}) => {
       console.error('consumeSttBudget error:', budgetErr?.message || budgetErr);
     }
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       text: result.text || '',
       duration: result.duration,
       language: result.language,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     if (error?.code === 'STT_NO_SPEECH') {
@@ -223,9 +307,16 @@ exports.parseCsvTasks = async (req, res) => {
     const { parseBulkTasksCsv } = require('../services/ai/bulkTaskCsvService');
     const result = await parseBulkTasksCsv(csvBuffer, taskType, companyId, null, req.file?.originalname || '');
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(200).json({
       success: true,
       data: result,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     console.error('parseCsvTasks error:', error);
@@ -260,11 +351,18 @@ exports.createBulkTasks = async (req, res) => {
       req,
     });
 
+    let tokenUsage = null;
+    try {
+      tokenUsage = await getEmployeeTokenUsageSummary(req.user);
+      if (tokenUsage) emitTokenUsageUpdate(req.user, tokenUsage);
+    } catch (_) {}
+
     return res.status(201).json({
       success: true,
       message: `${result.count} tasks successfully create ho gaye!`,
       count: result.count,
       tasks: result.tasks,
+      ...(tokenUsage ? { tokenUsage } : {}),
     });
   } catch (error) {
     console.error('createBulkTasks error:', error);

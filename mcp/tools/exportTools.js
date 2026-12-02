@@ -65,7 +65,12 @@ const exportTools = [
       if (args.reportType === 'attendance' && !ctx.permissions.canViewAllAttendance) {
         return false;
       }
-      if (args.reportType === 'clients_master' && !ctx.permissions.canManageClients) {
+      if ((args.reportType === 'clients_master' || args.reportType === 'client_tasks') &&
+          !ctx.permissions.canManageClients && !ctx.permissions.canManageClientServices) {
+        return false;
+      }
+      if ((args.reportType === 'projects_master' || args.reportType === 'project_tasks') &&
+          !ctx.permissions.canAssignTeamTasks) {
         return false;
       }
       return true;
@@ -75,6 +80,14 @@ const exportTools = [
 
       if (reportType === 'attendance' && !ctx.permissions.canViewAllAttendance) {
         throw new Error('Permission denied: You do not have permission to export company attendance reports.');
+      }
+      if ((reportType === 'clients_master' || reportType === 'client_tasks') &&
+          !ctx.permissions.canManageClients && !ctx.permissions.canManageClientServices) {
+        throw new Error('Permission denied: You do not have permission to export client reports.');
+      }
+      if ((reportType === 'projects_master' || reportType === 'project_tasks') &&
+          !ctx.permissions.canAssignTeamTasks) {
+        throw new Error('Permission denied: You do not have permission to export project reports.');
       }
 
       const ext = format === 'pdf' ? '.pdf' : (format === 'csv' ? '.csv' : '.xlsx');

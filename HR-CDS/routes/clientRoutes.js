@@ -107,7 +107,8 @@ router.get('/portal-companies', async (req, res, next) => {
     const queryOr = [];
     if (userId) queryOr.push({ userId });
     if (email) queryOr.push({ email: email });
-    if (additionalClientIds.length) queryOr.push({ _id: { $in: additionalClientIds } });
+    // Linked client ids only count inside the user's own company.
+    if (additionalClientIds.length) queryOr.push({ _id: { $in: additionalClientIds }, companyCode });
     if (name) queryOr.push({ client: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i'), companyCode });
 
     const User = require('../../models/User');
@@ -161,19 +162,59 @@ router.put('/companies/:companyId', updateCompany);
 router.delete('/companies/:companyId', deleteCompany);
 
 
+// Receipts and payments: the client must belong to the caller's company, and a client
+// login may only touch its own account.
+const callerCompanyCode = (user = {}) => String(user.companyCode || user.company?.companyCode || '').trim().toUpperCase();
+const requireSameCompanyClient = (param) => async (req, res, next) => {
+  try {
+    const Client = require('../models/Client');
+    const id = req.params[param];
+    if (!require('mongoose').Types.ObjectId.isValid(String(id || ''))) {
+      return res.status(400).json({ success: false, message: 'Invalid client id' });
+    }
+    const client = await Client.findById(id).select('_id companyCode').lean();
+    if (!client) return res.status(404).json({ success: false, message: 'Client not found' });
+    const code = callerCompanyCode(req.user);
+    if (!code || String(client.companyCode || '').trim().toUpperCase() !== code) {
+      return res.status(404).json({ success: false, message: 'Client not found' });
+    }
+    const { canSeeClient } = require('../../middleware/pageAccess');
+    if (typeof canSeeClient === 'function' && !(await canSeeClient(req.user, client._id))) {
+      return res.status(403).json({ success: false, message: 'You can only see your own client account.' });
+    }
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
+
 router.post('/:id/extend-subscription', extendClientSubscription);
 router.patch('/renew-subscription/:id', renewClientSubscription);
 router.delete('/subscription/:id', removeClientSubscription);
 router.post('/due-invoice/:id', addClientDueInvoice);
-router.post('/upload-receipt/:id', uploadReceipt.single('receipt'), uploadClientReceipt);
-router.patch('/:id/receipt/:receiptId/payment-done', markClientReceiptPaymentDone);
-router.patch('/:id/receipt/:receiptId/status', updateClientReceiptStatus);
-router.delete('/:id/receipt/:receiptId', deleteClientReceipt);
+router.post('/upload-receipt/:id', requireSameCompanyClient('id'), uploadReceipt.single('receipt'), uploadClientReceipt);
+router.patch('/:id/receipt/:receiptId/payment-done', requireSameCompanyClient('id'), markClientReceiptPaymentDone);
+router.patch('/:id/receipt/:receiptId/status', requireSameCompanyClient('id'), updateClientReceiptStatus);
+router.delete('/:id/receipt/:receiptId', requireSameCompanyClient('id'), deleteClientReceipt);
 
 
-router.get('/receipt-image/:filename', (req, res) => {
+router.get('/receipt-image/:filename', async (req, res) => {
   try {
     const { filename } = req.params;
+    // Serve the file only if it belongs to a client of the caller's company.
+    const Client = require('../models/Client');
+    const safeName = require('path').basename(String(filename || ''));
+    const owner = await Client.findOne({
+      companyCode: callerCompanyCode(req.user) || '__none__',
+      'paymentReceipts.receiptImage': { $regex: `${safeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$` },
+    }).select('_id').lean();
+    if (!owner) {
+      return res.status(404).json({ success: false, message: 'Receipt image not found' });
+    }
+    const { canSeeClient } = require('../../middleware/pageAccess');
+    if (typeof canSeeClient === 'function' && !(await canSeeClient(req.user, owner._id))) {
+      return res.status(404).json({ success: false, message: 'Receipt image not found' });
+    }
     
     
     const imagePath = resolveReceiptFile(filename);
@@ -206,7 +247,7 @@ router.get('/receipt-image/:filename', (req, res) => {
 });
 
 
-router.get('/client/:clientId/receipt/:receiptId', async (req, res) => {
+router.get('/client/:clientId/receipt/:receiptId', requireSameCompanyClient('clientId'), async (req, res) => {
   try {
     const { clientId, receiptId } = req.params;
     const Client = require('../models/Client');

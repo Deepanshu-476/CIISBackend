@@ -228,6 +228,25 @@ const getSttLimit = (user, companyLimits = null) => {
  * Middleware: Checks whether user has remaining budget for today without incrementing.
  * Action-based turns and skip turns do not consume budget.
  */
+const FREE_DETERMINISTIC_TEXT_RX = /^(?:create\s+(?:personal\s+)?task|create\s+task\s+in\s+project|assign\s+task\s+to\s+someone|view\s+tasks|skip|cancel|edit|main\s+menu|menu|ok(?:ay|ey|e)?|wait(?:\s+a\s+(?:sec(?:ond)?|min(?:ute)?))?|ok\s+wait|ruko|thank\s*you|thanks?|dhanyawad|shukriya|hi+|he+y+|hello+|namaste|good\s+(?:morning|afternoon|evening)|bye|goodbye)[\s!.,?।]*$/iu;
+
+const isDeterministicOrFreeMessage = (req) => Boolean(
+  req?.body?.action ||
+  req?.body?.pick ||
+  req?.body?.pickProject ||
+  (req?.body?.message && FREE_DETERMINISTIC_TEXT_RX.test(String(req.body.message).trim()))
+);
+
+const getEffectiveCompanyLimits = async (req) => {
+  const companyRef = req?.user?.company;
+  const companyId = companyRef?._id || companyRef;
+  // In live DB mode (no unit-test mock _deps), always fetch fresh Company limits so upgrades/top-ups apply immediately
+  if (mongoose.connection.readyState === 1 && !req?._deps?.AiUsage && companyId) {
+    return await getCompanyAiLimits(companyId);
+  }
+  return await getCompanyAiLimits(companyRef);
+};
+
 const aiTaskBudget = async (req, res, next) => {
   try {
     if (!req.user || !req.user.company) {
@@ -247,7 +266,7 @@ const aiTaskBudget = async (req, res, next) => {
 
     const companyId = req.user.company?._id || req.user.company;
     const todayIst = getTodayIstDate();
-    const limits = await getCompanyAiLimits(req.user.company);
+    const limits = await getEffectiveCompanyLimits(req);
 
     const isOwnerAdmin = isOwnerOrAdmin(req.user);
     const aiConfig = req.user.aiConfig;
@@ -336,8 +355,10 @@ const aiTaskBudget = async (req, res, next) => {
     }
 
     const baseCallLimit = getLimit(req.user, limits);
-    const callLimit = baseCallLimit + (limits.extraCalls || 0);
-    const totalAllowedTokens = limits.tokenLimit + (limits.extraTokens || 0);
+    const extraCallsAvailable = Math.max(0, Number(limits.extraCalls || 0));
+    const callLimit = baseCallLimit + extraCallsAvailable;
+    const extraTokensAvailable = Math.max(0, Number(limits.extraTokens || 0));
+    const totalAllowedTokens = limits.tokenLimit + extraTokensAvailable;
 
     const effectiveTokenLimit = (!isOwnerAdmin && aiConfig && !aiConfig.isUnlimited && typeof aiConfig.customDailyTokenLimit === 'number' && aiConfig.customDailyTokenLimit > 0)
       ? Math.min(totalAllowedTokens, aiConfig.customDailyTokenLimit)
@@ -368,32 +389,35 @@ const aiTaskBudget = async (req, res, next) => {
     const currentCount = record ? record.count || 0 : 0;
     const currentTokens = record ? record.tokensUsed || 0 : 0;
 
-    // Action-based turns, cancel, confirm, and deterministic button clicks should NOT be blocked by budget check
-    const isActionOrDeterministic = Boolean(
-      req.body?.action ||
-      req.body?.pick ||
-      req.body?.pickProject ||
-      (req.body?.message && /^(?:create\s+(?:personal\s+)?task|create\s+task\s+in\s+project|assign\s+task\s+to\s+someone|view\s+tasks|skip|cancel|edit)$/i.test(String(req.body.message).trim()))
-    );
+    // Action-based turns, cancel, confirm, and deterministic button/greeting turns should NOT be blocked by budget check
+    const isActionOrDeterministic = isDeterministicOrFreeMessage(req);
+
+    // Remaining tokens = (daily quota remaining) + (unused company top-up wallet), avoiding double-counting consumed top-ups
+    const isCustomQuota = !isOwnerAdmin && aiConfig && !aiConfig.isUnlimited && typeof aiConfig.customDailyTokenLimit === 'number' && aiConfig.customDailyTokenLimit > 0 && aiConfig.customDailyTokenLimit < limits.tokenLimit;
+    const dailyTokenCap = isCustomQuota ? aiConfig.customDailyTokenLimit : limits.tokenLimit;
+    const dailyTokensRemaining = Math.max(0, dailyTokenCap - currentTokens);
+    const totalTokensRemaining = dailyTokensRemaining + (isCustomQuota ? 0 : extraTokensAvailable);
+
+    const dailyCallsRemaining = Math.max(0, baseCallLimit - currentCount);
+    const totalCallsRemaining = dailyCallsRemaining + extraCallsAvailable;
 
     if (!isActionOrDeterministic) {
-      // 1. Check token budget (Primary)
-      if (currentTokens >= effectiveTokenLimit) {
-        const isCustomQuota = effectiveTokenLimit < totalAllowedTokens;
+      // 1. Check token budget (Primary: daily quota + unused top-up balance)
+      if (totalTokensRemaining <= 0) {
         return res.status(429).json({
           success: false,
           code: isCustomQuota ? 'EMPLOYEE_TOKEN_LIMIT_REACHED' : 'AI_TOKEN_LIMIT_REACHED',
           message: isCustomQuota
-            ? `Aapka daily AI token quota (${effectiveTokenLimit.toLocaleString()} tokens) pura ho chuka hai. Kripya apne company admin se limit badhwane ke liye sampark karein.`
+            ? `Aapka daily AI token quota (${dailyTokenCap.toLocaleString()} tokens) pura ho chuka hai. Kripya apne company admin se limit badhwane ke liye sampark karein.`
             : `Aaj ka daily AI token limit (${totalAllowedTokens.toLocaleString()} tokens) exceed ho gaya hai. Kripya kal dobara koshish karein ya extra tokens ke liye company admin se sampark karein.`,
-          limit: effectiveTokenLimit,
+          limit: isCustomQuota ? dailyTokenCap : totalAllowedTokens,
           current: currentTokens,
           tokensUsed: currentTokens,
         });
       }
 
-      // 2. Check call budget (RPM/Spam Guard)
-      if (currentCount >= callLimit) {
+      // 2. Check call budget (RPM/Spam Guard: base daily calls + unused extra calls)
+      if (totalCallsRemaining <= 0) {
         return res.status(429).json({
           success: false,
           code: 'AI_CALL_LIMIT_REACHED',
@@ -483,12 +507,26 @@ const consumeTaskBudget = async (req, tokensUsed = 780) => {
   const AiUsageModel = req?._deps?.AiUsage || AiUsage;
   const updatedDoc = await AiUsageModel.findOneAndUpdate(filter, update, options);
 
-  // If company has extra top-up tokens and user exceeded plan limit, deduct from extra tokens (Platform Key only)
+  // If company has extra top-up tokens/calls and user exceeded base daily quota, deduct exact delta from wallet (Platform Key only)
   try {
-    if (!isClientKey && limits && limits.extraTokens > 0 && updatedDoc && updatedDoc.tokensUsed > limits.tokenLimit) {
-      const deduction = Math.min(limits.extraTokens, actualTokens);
-      if (deduction > 0) {
-        await Company.findByIdAndUpdate(companyId, { $inc: { aiExtraTokens: -deduction } });
+    if (!isClientKey && limits && updatedDoc) {
+      const companyInc = {};
+      if (limits.extraTokens > 0 && updatedDoc.tokensUsed > limits.tokenLimit) {
+        const prevTokens = Math.max(0, (updatedDoc.tokensUsed || 0) - actualTokens);
+        const prevOverage = Math.max(0, prevTokens - limits.tokenLimit);
+        const newOverage = Math.max(0, (updatedDoc.tokensUsed || 0) - limits.tokenLimit);
+        const overageDelta = Math.max(0, newOverage - prevOverage);
+        const tokenDeduction = Math.min(limits.extraTokens, overageDelta);
+        if (tokenDeduction > 0) {
+          companyInc.aiExtraTokens = -tokenDeduction;
+        }
+      }
+      const baseCallLimit = getLimit(req.user, limits);
+      if (limits.extraCalls > 0 && updatedDoc.count > baseCallLimit) {
+        companyInc.aiExtraCalls = -1;
+      }
+      if (Object.keys(companyInc).length > 0 && typeof Company.findByIdAndUpdate === 'function') {
+        await Company.findByIdAndUpdate(companyId, { $inc: companyInc });
       }
     }
   } catch (e) {
@@ -560,7 +598,9 @@ const aiSttBudget = async (req, res, next) => {
       });
     }
 
-    const limit = getSttLimit(req.user, limits);
+    const baseSttLimit = getSttLimit(req.user, limits);
+    const extraSttAvailable = Math.max(0, Number(limits.extraStt || 0));
+    const limit = baseSttLimit + extraSttAvailable;
 
     const filter = {
       company: companyId,
@@ -575,8 +615,9 @@ const aiSttBudget = async (req, res, next) => {
       : (await AiUsageModel.findOneAndUpdate(filter, { $setOnInsert: filter }, { upsert: true, new: true }));
 
     const currentCount = record ? record.count || 0 : 0;
+    const sttRemaining = Math.max(0, baseSttLimit - currentCount) + extraSttAvailable;
 
-    if (currentCount >= limit) {
+    if (sttRemaining <= 0) {
       return res.status(429).json({
         success: false,
         code: 'STT_RATE_LIMIT',
@@ -632,12 +673,102 @@ const consumeSttBudget = async (req) => {
   };
 
   const AiUsageModel = req?._deps?.AiUsage || AiUsage;
-  return await AiUsageModel.findOneAndUpdate(filter, update, options);
+  const updatedDoc = await AiUsageModel.findOneAndUpdate(filter, update, options);
+  try {
+    const limits = await getEffectiveCompanyLimits(req);
+    const baseSttLimit = getSttLimit(req.user, limits);
+    if (limits && limits.aiApiKeySource !== 'client' && limits.extraStt > 0 && updatedDoc && updatedDoc.count > baseSttLimit) {
+      if (typeof Company.findByIdAndUpdate === 'function') {
+        await Company.findByIdAndUpdate(companyId, { $inc: { aiExtraStt: -1 } });
+      }
+    }
+  } catch (e) {}
+  return updatedDoc;
+};
+
+/**
+ * Returns the authenticated user's personal daily AI token usage and quota summary.
+ */
+const getEmployeeTokenUsageSummary = async (user, AiUsageOverride = null) => {
+  if (!user) return null;
+  const userId = user._id || user.id;
+  const companyId = user.company?._id || user.company;
+  if (!userId || !companyId) return null;
+
+  const limits = (mongoose.connection.readyState === 1 && !AiUsageOverride)
+    ? await getCompanyAiLimits(companyId)
+    : await getCompanyAiLimits(user.company || companyId);
+  const todayIst = getTodayIstDate();
+  const isOwnerAdmin = isOwnerOrAdmin(user);
+  const aiConfig = user.aiConfig || null;
+
+  let tokensUsed = 0;
+  try {
+    const AiUsageModel = AiUsageOverride || AiUsage;
+    if (AiUsageOverride) {
+      const record = await AiUsageModel.findOne({
+        company: companyId,
+        user: userId,
+        date: todayIst,
+        feature: 'task_agent',
+      });
+      tokensUsed = record ? Number(record.tokensUsed || 0) : 0;
+    } else if (mongoose.connection.readyState === 1) {
+      const record = await AiUsageModel.findOne({
+        company: companyId,
+        user: userId,
+        date: todayIst,
+        feature: 'task_agent',
+      }).lean();
+      tokensUsed = record ? Number(record.tokensUsed || 0) : 0;
+    }
+  } catch (err) {
+    console.error('getEmployeeTokenUsageSummary error:', err.message);
+  }
+
+  let tokenLimit = null;
+  let remainingTokens = null;
+  let isUnlimited = false;
+
+  if (limits.aiApiKeySource === 'client') {
+    if (isOwnerAdmin || (aiConfig && aiConfig.isUnlimited)) {
+      isUnlimited = true;
+    } else {
+      tokenLimit = aiConfig?.customDailyTokenLimit ?? limits.byokDefaultEmployeeDailyTokens ?? 10000;
+      remainingTokens = Math.max(0, tokenLimit - tokensUsed);
+    }
+  } else {
+    const baseTokenLimit = Number(limits.tokenLimit || 0);
+    const extraTokens = Math.max(0, Number(limits.extraTokens || 0));
+    const hasCustomCap = !isOwnerAdmin && aiConfig && !aiConfig.isUnlimited && typeof aiConfig.customDailyTokenLimit === 'number' && aiConfig.customDailyTokenLimit > 0 && aiConfig.customDailyTokenLimit < baseTokenLimit;
+    if (hasCustomCap) {
+      tokenLimit = aiConfig.customDailyTokenLimit;
+      remainingTokens = Math.max(0, tokenLimit - tokensUsed);
+    } else {
+      const dailyRemaining = Math.max(0, baseTokenLimit - tokensUsed);
+      remainingTokens = dailyRemaining + extraTokens;
+      tokenLimit = Math.max(baseTokenLimit + extraTokens, tokensUsed + remainingTokens);
+    }
+  }
+
+  const percentUsed = (tokenLimit && tokenLimit > 0)
+    ? Math.min(100, Math.round((tokensUsed / tokenLimit) * 100))
+    : 0;
+
+  return {
+    tokensUsed,
+    tokenLimit,
+    remainingTokens,
+    percentUsed,
+    isUnlimited,
+    aiApiKeySource: limits.aiApiKeySource,
+  };
 };
 
 aiTaskBudget.getTodayIstDate = getTodayIstDate;
 aiTaskBudget.isOwnerOrAdmin = isOwnerOrAdmin;
 aiTaskBudget.getCompanyAiLimits = getCompanyAiLimits;
+aiTaskBudget.getEmployeeTokenUsageSummary = getEmployeeTokenUsageSummary;
 aiTaskBudget.getLimit = getLimit;
 aiTaskBudget.consumeTaskBudget = consumeTaskBudget;
 aiTaskBudget.getSttLimit = getSttLimit;

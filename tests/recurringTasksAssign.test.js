@@ -9,6 +9,7 @@ const {
   normalizeTaskRecurrenceFields,
   getNextRecurringDate,
   buildRecurringTaskClone,
+  stopTaskRecurrenceSeries,
   getIndiaDayRange,
 } = require('../HR-CDS/utils/taskRecurrence');
 const {
@@ -172,4 +173,57 @@ test('assignedTaskController.createTaskForOthers enforces recurrence validation'
   await createTaskForOthers(req, res);
   assert.equal(res.statusCode, 400);
   assert.equal(res.data?.error, 'Please select repeat end date.');
+});
+
+test('stopTaskRecurrenceSeries clears recurrence on source task and remaining occurrences while deleting future pending ones', async (t) => {
+  const sourceId = new Types.ObjectId();
+  const occurrenceId = new Types.ObjectId();
+  const sourceTask = {
+    _id: sourceId,
+    isRecurring: true,
+    repeatPattern: 'weekly',
+    recurringPattern: 'weekly',
+    repeatDays: ['monday', 'friday'],
+    nextRecurringDate: new Date('2026-12-07T10:30:00.000Z'),
+    recurrenceEndDate: new Date('2026-12-31T18:29:59.999Z'),
+    async save() { return this; },
+  };
+  const occurrenceTask = {
+    _id: occurrenceId,
+    recurrenceSourceId: sourceId,
+    overallStatus: 'in-progress',
+    isRecurring: true,
+    repeatPattern: 'weekly',
+    recurringPattern: 'weekly',
+    repeatDays: ['monday', 'friday'],
+    nextRecurringDate: new Date('2026-12-07T10:30:00.000Z'),
+    recurrenceEndDate: new Date('2026-12-31T18:29:59.999Z'),
+  };
+
+  let deleteQuery = null;
+  let updateFilter = null;
+  let updateSet = null;
+  t.mock.method(Task, 'deleteMany', async (q) => { deleteQuery = q; return { deletedCount: 2 }; });
+  t.mock.method(Task, 'updateMany', async (f, u) => { updateFilter = f; updateSet = u; return { modifiedCount: 2 }; });
+
+  const result = await stopTaskRecurrenceSeries({
+    TaskModel: Task,
+    sourceTask,
+    requestedTask: occurrenceTask,
+    stoppedAt: new Date('2026-11-30T08:00:00.000Z'),
+  });
+
+  assert.equal(sourceTask.isRecurring, false);
+  assert.equal(sourceTask.repeatPattern, 'none');
+  assert.equal(sourceTask.recurrenceEndDate, null);
+  assert.equal(result.isRecurring, false);
+  assert.equal(result.repeatPattern, 'none');
+  assert.equal(result.nextRecurringDate, null);
+  assert.equal(result.recurrenceEndDate, null);
+  assert.equal(String(deleteQuery.recurrenceSourceId), String(sourceId));
+  assert.equal(deleteQuery.overallStatus, 'pending');
+  assert.equal(updateSet.$set.isRecurring, false);
+  assert.equal(updateSet.$set.repeatPattern, 'none');
+  assert.equal(updateSet.$set.recurrenceEndDate, null);
+  assert.ok(updateFilter.$or.some(c => String(c.recurrenceSourceId) === String(sourceId)));
 });

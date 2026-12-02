@@ -358,9 +358,61 @@ const validateRecurrenceSettings = (settings, dueDateTime) => {
   return null;
 };
 
+const STOPPED_RECURRENCE_FIELDS = {
+  isRecurring: false,
+  repeatPattern: 'none',
+  recurringPattern: 'none',
+  repeatDays: [],
+  nextRecurringDate: null,
+  recurrenceEndDate: null,
+};
+
+const stopTaskRecurrenceSeries = async ({
+  TaskModel,
+  sourceTask,
+  requestedTask = null,
+  stoppedAt = new Date(),
+}) => {
+  const stoppedValues = {
+    ...STOPPED_RECURRENCE_FIELDS,
+    recurrenceStoppedAt: stoppedAt,
+  };
+  const primaryTask = sourceTask || requestedTask;
+  if (!primaryTask) return null;
+
+  Object.assign(primaryTask, stoppedValues);
+  await primaryTask.save();
+
+  const sourceId = primaryTask.recurrenceSourceId || primaryTask._id;
+  if (sourceId) {
+    await TaskModel.deleteMany({
+      recurrenceSourceId: sourceId,
+      overallStatus: 'pending',
+      dueDateTime: { $gt: stoppedAt },
+    });
+
+    const occurrenceIds = [primaryTask._id, requestedTask?._id].filter(Boolean);
+    await TaskModel.updateMany(
+      {
+        $or: [
+          { recurrenceSourceId: sourceId },
+          ...(occurrenceIds.length ? [{ _id: { $in: occurrenceIds } }] : []),
+        ],
+      },
+      { $set: stoppedValues }
+    );
+  }
+
+  if (requestedTask && String(requestedTask._id) !== String(primaryTask._id)) {
+    Object.assign(requestedTask, stoppedValues);
+  }
+  return requestedTask || primaryTask;
+};
+
 module.exports = {
   INDIA_OFFSET_MS,
   MAX_RECURRENCE_DAYS,
+  STOPPED_RECURRENCE_FIELDS,
   validateRecurrenceSettings,
   normalizeRepeatPattern,
   normalizeRepeatDays,
@@ -368,6 +420,7 @@ module.exports = {
   normalizeTaskRecurrenceFields,
   getNextRecurringDate,
   buildRecurringTaskClone,
+  stopTaskRecurrenceSeries,
   toValidDate,
   getIndiaDayRange,
 };

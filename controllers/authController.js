@@ -112,7 +112,7 @@ const LOCK_TIME = 15 * 60 * 1000;
 
 
 const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 };
 
 const isRealEmailSent = (emailResult) => Boolean(
@@ -339,10 +339,14 @@ const createClientUserForPasswordReset = async (client, password, companyScope =
   return user;
 };
 
+// Login OTPs are stored as a SHA-256 hash. Plain records (made before this change, 5 min life)
+// still match so nobody is logged out mid-login.
+const hashLoginOTP = (otp) => crypto.createHash("sha256").update(String(otp).trim()).digest("hex");
 const isValidLoginOTP = (otpRecord, submittedOTP) => {
   if (!otpRecord || !otpRecord.otp || !submittedOTP) return false;
   const normalizedOTP = String(submittedOTP).trim();
-  return otpRecord.otp === normalizedOTP;
+  if (!/^\d{6}$/.test(normalizedOTP)) return false;
+  return otpRecord.otp === hashLoginOTP(normalizedOTP) || otpRecord.otp === normalizedOTP;
 };
 
 const buildCompanyDetails = serializeCompanyDetails;
@@ -813,9 +817,10 @@ exports.companyLogin = async (req, res) => {
     const isPasswordValid = await bcrypt.compare(password, user.password);
 
     if (!isPasswordValid) {
-      const updatedAttempts = (user.failedLoginAttempts || 0) + 1;
+      // After a lock has expired the count starts again.
+      const updatedAttempts = ((user.lockUntil && user.lockUntil <= Date.now()) ? 0 : (user.loginAttempts || 0)) + 1;
       const updateData = {
-        failedLoginAttempts: updatedAttempts,
+        loginAttempts: updatedAttempts,
       };
 
       if (updatedAttempts >= 5) {
@@ -827,7 +832,7 @@ exports.companyLogin = async (req, res) => {
         ...loginDebugBase,
         userId: user._id,
         companyCode: company.companyCode,
-        failedLoginAttempts: updatedAttempts,
+        loginAttempts: updatedAttempts,
         remainingAttempts: Math.max(0, 5 - updatedAttempts),
       });
 
@@ -843,7 +848,7 @@ exports.companyLogin = async (req, res) => {
     
     await User.findByIdAndUpdate(user._id, {
       $set: {
-        failedLoginAttempts: 0,
+        loginAttempts: 0,
         lockUntil: null,
         lastLogin: new Date(),
       },
@@ -882,7 +887,7 @@ exports.companyLogin = async (req, res) => {
     
     await LoginOTP.create({
       email: user.email,
-      otp,
+      otp: hashLoginOTP(otp),
       tempToken,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000) 
     });
@@ -1347,9 +1352,10 @@ exports.login = async (req, res) => {
     const isPasswordValid = await bcrypt.compare(password, user.password);
 
     if (!isPasswordValid) {
-      const updatedAttempts = (user.failedLoginAttempts || 0) + 1;
+      // After a lock has expired the count starts again.
+      const updatedAttempts = ((user.lockUntil && user.lockUntil <= Date.now()) ? 0 : (user.loginAttempts || 0)) + 1;
       const updateData = {
-        failedLoginAttempts: updatedAttempts,
+        loginAttempts: updatedAttempts,
       };
 
       if (updatedAttempts >= 5) {
@@ -1460,7 +1466,7 @@ exports.login = async (req, res) => {
     
     await User.findByIdAndUpdate(user._id, {
       $set: {
-        failedLoginAttempts: 0,
+        loginAttempts: 0,
         lockUntil: null,
       },
     });
@@ -1498,7 +1504,7 @@ exports.login = async (req, res) => {
     
     await LoginOTP.create({
       email: user.email,
-      otp,
+      otp: hashLoginOTP(otp),
       tempToken,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000) 
     });
@@ -1615,10 +1621,28 @@ exports.verifyLoginOTP = async (req, res) => {
       verified: false
     });
 
-    if (!otpRecord || !isValidLoginOTP(otpRecord, otp)) {
+    if (!otpRecord) {
       return res.status(400).json({
         success: false,
         message: "Invalid OTP"
+      });
+    }
+    // Wrong guesses count: after 3 the OTP is thrown away and the user must log in again.
+    if (otpRecord.attempts >= 3) {
+      await LoginOTP.deleteOne({ _id: otpRecord._id });
+      return res.status(429).json({ success: false, message: "Too many failed attempts. Please login again." });
+    }
+    if (otpRecord.expiresAt < new Date()) {
+      await LoginOTP.deleteOne({ _id: otpRecord._id });
+      return res.status(400).json({ success: false, message: "OTP has expired" });
+    }
+    if (!isValidLoginOTP(otpRecord, otp)) {
+      otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+      await otpRecord.save();
+      return res.status(400).json({
+        success: false,
+        message: "Invalid OTP",
+        attemptsLeft: Math.max(0, 3 - otpRecord.attempts)
       });
     }
 
@@ -1824,7 +1848,7 @@ exports.resendLoginOTP = async (req, res) => {
     
     await LoginOTP.create({
       email,
-      otp,
+      otp: hashLoginOTP(otp),
       tempToken,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000)
     });
@@ -2067,11 +2091,21 @@ exports.verifyPasswordResetOTP = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and valid 6-digit OTP are required' });
     }
 
-    const otpQuery = { email: cleanEmail, otp };
+    const otpQuery = { email: cleanEmail, verified: { $ne: true } };
     if (companyScope?.companyCode) otpQuery.companyCode = companyScope.companyCode;
     const otpRecord = await OTP.findOne(otpQuery).sort({ createdAt: -1 });
 
     if (!otpRecord) return res.status(400).json({ success: false, message: 'Invalid OTP' });
+    // Max 5 wrong guesses per OTP, then a new one must be requested.
+    if ((otpRecord.attempts || 0) >= 5) {
+      await OTP.deleteOne({ _id: otpRecord._id });
+      return res.status(429).json({ success: false, message: 'Too many wrong OTPs. Request a new OTP.' });
+    }
+    if (otpRecord.otp !== otp) {
+      otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+      await otpRecord.save();
+      return res.status(400).json({ success: false, message: 'Invalid OTP', attemptsLeft: Math.max(0, 5 - otpRecord.attempts) });
+    }
     if (otpRecord.expiresAt < new Date()) {
       await OTP.deleteOne({ _id: otpRecord._id });
       return res.status(400).json({ success: false, message: 'OTP expired. Request a new OTP.' });
@@ -2300,9 +2334,10 @@ exports.superAdminLogin = async (req, res) => {
     const isPasswordValid = await bcrypt.compare(password, user.password);
 
     if (!isPasswordValid) {
-      const updatedAttempts = (user.failedLoginAttempts || 0) + 1;
+      // After a lock has expired the count starts again.
+      const updatedAttempts = ((user.lockUntil && user.lockUntil <= Date.now()) ? 0 : (user.loginAttempts || 0)) + 1;
       const updateData = {
-        failedLoginAttempts: updatedAttempts,
+        loginAttempts: updatedAttempts,
       };
 
       if (updatedAttempts >= 5) {
@@ -2322,7 +2357,7 @@ exports.superAdminLogin = async (req, res) => {
     
     await User.findByIdAndUpdate(user._id, {
       $set: {
-        failedLoginAttempts: 0,
+        loginAttempts: 0,
         lockUntil: null,
       },
     });
@@ -2354,7 +2389,7 @@ exports.superAdminLogin = async (req, res) => {
     
     await LoginOTP.create({
       email: user.email,
-      otp,
+      otp: hashLoginOTP(otp),
       tempToken,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000),
     });
@@ -2456,10 +2491,28 @@ exports.verifySuperAdminOTP = async (req, res) => {
       verified: false,
     });
 
-    if (!otpRecord || !isValidLoginOTP(otpRecord, otp)) {
+    if (!otpRecord) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid OTP"
+      });
+    }
+    // Wrong guesses count: after 3 the OTP is thrown away and the user must log in again.
+    if (otpRecord.attempts >= 3) {
+      await LoginOTP.deleteOne({ _id: otpRecord._id });
+      return res.status(429).json({ success: false, message: "Too many failed attempts. Please login again." });
+    }
+    if (otpRecord.expiresAt < new Date()) {
+      await LoginOTP.deleteOne({ _id: otpRecord._id });
+      return res.status(400).json({ success: false, message: "OTP has expired" });
+    }
+    if (!isValidLoginOTP(otpRecord, otp)) {
+      otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+      await otpRecord.save();
       return res.status(400).json({
         success: false,
         message: "Invalid OTP",
+        attemptsLeft: Math.max(0, 3 - otpRecord.attempts)
       });
     }
 
@@ -2643,7 +2696,7 @@ exports.resendSuperAdminOTP = async (req, res) => {
 
     await LoginOTP.create({
       email,
-      otp,
+      otp: hashLoginOTP(otp),
       tempToken: newTempToken,
       expiresAt: new Date(Date.now() + 5 * 60 * 1000),
     });
@@ -2920,17 +2973,29 @@ exports.resetPassword = async (req, res) => {
       }
       otpQuery = { email: cleanEmail, verified: true, resetTokenId: decoded.resetTokenId };
     } else {
-      otpQuery = { email: cleanEmail, otp };
+      otpQuery = { email: cleanEmail, verified: { $ne: true } };
     }
 
     if (companyScope?.companyCode) {
       otpQuery.companyCode = companyScope.companyCode;
     }
 
-    const otpRecord = await OTP.findOne(otpQuery);
+    const otpRecord = await OTP.findOne(otpQuery).sort({ createdAt: -1 });
 
     if (!otpRecord)
       return res.status(400).json({ message: 'Invalid OTP' });
+    if (!resetToken) {
+      // Direct OTP reset: same wrong-guess limit as the verify step.
+      if ((otpRecord.attempts || 0) >= 5) {
+        await OTP.deleteOne({ _id: otpRecord._id });
+        return res.status(429).json({ message: 'Too many wrong OTPs. Request a new OTP.' });
+      }
+      if (otpRecord.otp !== String(otp).trim()) {
+        otpRecord.attempts = (otpRecord.attempts || 0) + 1;
+        await otpRecord.save();
+        return res.status(400).json({ message: 'Invalid OTP' });
+      }
+    }
 
     if (otpRecord.expiresAt < new Date())
       return res.status(400).json({ message: 'OTP expired' });

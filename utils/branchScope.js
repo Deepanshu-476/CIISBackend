@@ -48,14 +48,26 @@ const scopedUserIds = async (user = {}, requestedBranch = '') => {
   return rows.map(row => row._id);
 };
 
+const registerRequestNoBranchCondition = () => ({
+  $and: [
+    { $or: [{ branch: null }, { branch: { $exists: false } }] },
+    { $or: [{ assignedBranches: { $size: 0 } }, { assignedBranches: { $exists: false } }] }
+  ]
+});
+
+const registerRequestBranchConditionForIds = (branchIds = []) => {
+  const validIds = [...new Set((Array.isArray(branchIds) ? branchIds : []).map(idOf).filter(id => mongoose.isValidObjectId(id)))];
+  const noBranch = registerRequestNoBranchCondition();
+  if (!validIds.length) return noBranch;
+  return { $or: [{ branch: { $in: validIds } }, { assignedBranches: { $in: validIds } }, noBranch] };
+};
+
 // Register requests: a branch-limited viewer sees requests for their branches plus requests
 // that have no branch yet (otherwise nobody but the owner would ever see those).
 const registerRequestBranchCondition = (user = {}) => {
   const allowed = allowedBranchIds(user);
   if (allowed === null) return {};
-  const noBranch = { $and: [{ $or: [{ branch: null }, { branch: { $exists: false } }] }, { $or: [{ assignedBranches: { $size: 0 } }, { assignedBranches: { $exists: false } }] }] };
-  if (!allowed.length) return noBranch;
-  return { $or: [{ branch: { $in: allowed } }, { assignedBranches: { $in: allowed } }, noBranch] };
+  return registerRequestBranchConditionForIds(allowed);
 };
 
 // Route guard for actions on one record. `resolveUserIds(req)` returns the user id(s) the record
@@ -75,4 +87,4 @@ const requireRecordInBranches = (resolveUserIds, { label = 'records', message = 
   }
 };
 
-module.exports = { canSeeAllBranches, allowedBranchIds, userBranchCondition, viewerBranchIds, scopedUserIds, registerRequestBranchCondition, requireRecordInBranches };
+module.exports = { canSeeAllBranches, allowedBranchIds, userBranchCondition, viewerBranchIds, scopedUserIds, registerRequestBranchCondition, registerRequestBranchConditionForIds, requireRecordInBranches };

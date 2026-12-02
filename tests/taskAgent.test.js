@@ -1,4 +1,5 @@
 require('dotenv').config();
+process.env.DISABLE_SCHEDULED_JOBS = 'true';
 const { describe, it } = require('node:test');
 const test = it;
 const assert = require('node:assert/strict');
@@ -6,11 +7,11 @@ const mongoose = require('mongoose');
 
 const { parseTaskRequest, formatHumanIstDate, formatAssigneeLabel } = require('../services/ai/taskAgentService');
 const { mergeDraft, extractTaskDraft, normaliseExtracted, classifyAndLogGroqError } = require('../services/ai/taskExtractor');
-const { taskDraftSchema } = require('../services/ai/aiSchemas');
-const { toJsonSchema } = require('@langchain/core/utils/json_schema');
+const { ChatGroq } = require('@langchain/groq');
+const { DEFAULT_MODEL } = require('../services/ai/llm');
 const { resolveAssignee } = require('../services/ai/assigneeResolver');
 const { parseTask } = require('../controllers/aiController');
-const { parseHinglishSlots, applyTitleFallback } = require('../services/ai/hinglishParser');
+const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle } = require('../services/ai/hinglishParser');
 const Task = require('../HR-CDS/models/Task');
 
 describe('AI Task Agent Suite', () => {
@@ -107,6 +108,27 @@ describe('AI Task Agent Suite', () => {
     assert.match(listing.reply, /1\. \*\*Invoice Review\*\* — \*pending\*/);
   });
 
+  it('updates the exact personal task in a named command and stops on equally good matches', async () => {
+    const partial = { _id: new mongoose.Types.ObjectId(), title: 'Invoice Review Draft', taskFor: 'self', overallStatus: 'pending' };
+    const exact = { _id: new mongoose.Types.ObjectId(), title: 'Invoice Review', taskFor: 'self', overallStatus: 'pending' };
+    const deps = {
+      getScopeInfo: async () => mockScope,
+      accessibleClients: [{ _id: 'client-1', client: 'An unrelated client', company: 'Review Digital' }],
+      tasks: [partial, exact],
+    };
+    const result = await parseTaskRequest({ req: mockReq, message: 'Mark my task Invoice Review as completed', language: 'en' }, deps);
+    assert.equal(result.taskUpdated, true, result.reply);
+    assert.equal(exact.overallStatus, 'completed');
+    assert.equal(partial.overallStatus, 'pending');
+    assert.doesNotMatch(result.reply, /Client:/);
+
+    const duplicate = { ...partial, _id: new mongoose.Types.ObjectId() };
+    const ambiguous = await parseTaskRequest({ req: mockReq, message: 'Mark my task Invoice Review Draft as completed', language: 'en' }, { ...deps, tasks: [partial, duplicate] });
+    assert.ok(!ambiguous.taskUpdated);
+    assert.equal(partial.overallStatus, 'pending');
+    assert.equal(duplicate.overallStatus, 'pending');
+  });
+
   it('1. missing title -> needs_input asks title in Hinglish and Hindi speech', async () => {
     const result = await parseTaskRequest({
       req: mockReq,
@@ -156,7 +178,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.status, 'needs_input');
     assert.deepEqual(result.missing, ['dueDateTime']);
     assert.equal(result.field, 'dueDateTime');
-    assert.equal(result.reply, 'Ye task kab tak complete hona chahiye? Date aur time batayein.');
+    assert.match(result.reply, /specify the date and time/i);
     assert.ok(result.chips.length > 0);
     result.chips.forEach(chip => {
       assert.ok(chip.label);
@@ -197,11 +219,11 @@ describe('AI Task Agent Suite', () => {
     // Next optional field is priority
     assert.equal(result.field, 'priority');
     assert.ok(result.reply.includes('Priority kya rakhein? Low, Medium ya High?'));
-    assert.ok(result.reply.includes('Samajh gaya:'));
-    assert.ok(result.reply.includes('Kya samjha:'));
+    assert.match(result.reply, /Samajh gaya.*Voice change/s);
+    assert.match(result.reply, /Pipeline connection/);
   });
 
-  it('4. skip words mark field as skipped and move to next question', async () => {
+  it('4. skip words keep a required description pending', async () => {
     // Current draft has title and dueDateTime; currently asking description
     const draft = {
       title: 'Voice change',
@@ -225,15 +247,16 @@ describe('AI Task Agent Suite', () => {
     });
 
     assert.equal(extractCalled, false, 'Skip words must not invoke LLM extractor');
-    assert.ok(result.draft.skipped.includes('description'));
-    assert.equal(result.draft.description, '');
-    // Next question is priority
-    assert.equal(result.field, 'priority');
+    assert.ok(!result.draft.skipped.includes('description'));
+    assert.equal(result.draft.description, null);
+    assert.equal(result.field, 'description');
+    assert.match(result.reply, /description zaroori hai/);
   });
 
   it('5. "baaki sab default" skips all remaining optional fields and reaches ready', async () => {
     const draft = {
       title: 'Voice change',
+      description: 'Update the pipeline recording',
       dueDateTime: '2026-10-13T10:00:00+05:30',
       asked: ['title', 'dueDateTime'],
     };
@@ -260,7 +283,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.payload.endpoint, '/tasks/self/create');
     assert.equal(result.payload.multipart, true);
     assert.equal(result.payload.fields.title, 'Voice change');
-    assert.equal(result.payload.fields.description, '', 'Empty description must stay blank in payload');
+    assert.equal(result.payload.fields.description, draft.description);
     assert.equal(result.payload.fields.priority, 'medium');
     assert.equal(result.payload.fields.priorityDays, '1');
     assert.equal(result.payload.fields.repeatPattern, 'none');
@@ -324,7 +347,7 @@ describe('AI Task Agent Suite', () => {
     const futureIso = '2026-10-13T18:00:00+05:30';
     const draft = {
       title: 'Submit quarterly GST report',
-      description: '',
+      description: 'Review the statement and submit the report',
       dueDateTime: futureIso,
       priority: 'high',
       status: 'in-progress',
@@ -357,7 +380,7 @@ describe('AI Task Agent Suite', () => {
 
     // Fields checks
     assert.equal(p.fields.title, 'Submit quarterly GST report');
-    assert.equal(p.fields.description, '');
+    assert.equal(p.fields.description, draft.description);
     assert.equal(p.fields.dueDateTime, futureIso);
     assert.equal(p.fields.priority, 'high');
     assert.equal(p.fields.status, 'in-progress');
@@ -403,11 +426,13 @@ describe('AI Task Agent Suite', () => {
         assigneeName: 'Rahul',
       }),
       getScopeInfo: async () => ({ hasAccess: false, isOwner: false, branchIds: [], departmentIds: [] }),
+      strictPermissions: true,
     });
 
     assert.equal(result.draft.assigneeName, null);
     assert.equal(result.draft.assigneeId, null);
-    assert.ok(result.notices.some(n => n.includes('permission nahi hai')));
+    assert.equal(result.draft.taskFor, 'self');
+    assert.ok(result.notices.some(n => /don’t have permission|permission nahi hai/.test(n)));
   });
 
   it('10. multiple assignees -> needs_disambiguation with candidates for admin', async () => {
@@ -451,6 +476,138 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.candidates.length, 2);
     assert.equal(result.candidates[0].name, 'Ashutosh Sharma');
     assert.equal(result.candidates[1].name, 'Ashutosh Verma');
+  });
+
+  it('updates the named project from both screenshot commands while a task draft is open', async (t) => {
+    const originalIo = global.io;
+    t.after(() => { global.io = originalIo; });
+    const events = [];
+    global.io = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
+    const tenant = 'fixture-company';
+    const projectId = String(new mongoose.Types.ObjectId());
+    const otherProject = {
+      _id: String(new mongoose.Types.ObjectId()), company: tenant,
+      projectName: 'Previous context', status: 'active', createdBy: requesterId,
+    };
+    const project = {
+      _id: projectId, company: tenant, projectName: 'TechSoft Core Platform',
+      status: 'active', priority: 'high', createdBy: requesterId,
+    };
+    let matchedCount = 1;
+    const writes = [];
+    const deps = {
+      accessibleProjects: [otherProject, project],
+      accessibleClients: [],
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, hasAccess: true }),
+      extractFn: async () => { throw new Error('Named project status must be deterministic'); },
+      Project: {
+        updateOne: async (filter, update, options) => {
+          writes.push({ filter, update, options });
+          return { matchedCount };
+        },
+      },
+    };
+    const user = { ...mockRequester, company: tenant, companyRole: 'owner' };
+    const draft = { intent: 'task_project', asked: ['title'], lastProjectId: otherProject._id };
+    const run = async (message, requester = user) => {
+      const response = {
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      await parseTask({ user: requester, body: { message, draft, language: 'en' } }, response, deps);
+      assert.equal(response.statusCode, 200);
+      return response.body;
+    };
+    for (const message of [
+      'Change status of project TechSoft Core Platform to planning',
+      'Change status of TechSoft Core Platform project to planning',
+    ]) {
+      project.status = 'active';
+      const result = await run(message);
+      assert.equal(result.projectUpdated, true);
+      assert.equal(result.updatedProjectId, projectId);
+      assert.match(result.reply, /TechSoft Core Platform.*Planning/);
+      assert.equal(project.status, 'planning');
+      assert.equal(otherProject.status, 'active');
+    }
+    assert.deepEqual(writes[0], {
+      filter: { _id: projectId, company: tenant },
+      update: { $set: { status: 'planning' } },
+      options: { runValidators: true },
+    });
+    assert.deepEqual(events.filter(({event}) => event === 'ai:project-updated'), [
+      { room: `user:${requesterId}`, event: 'ai:project-updated', payload: { projectId } },
+      { room: `user:${requesterId}`, event: 'ai:project-updated', payload: { projectId } },
+    ]);
+
+    for (const [message, actor] of [
+      ['Change status of project Unknown project to planning', user],
+      ['Change status of project TechSoft Core Platform to pending', user],
+      ['Change status of project TechSoft Core Platform to planning', {
+        ...user, company: 'other-fixture-company', companyCode: 'OTHER',
+      }],
+    ]) {
+      const result = await run(message, actor);
+      assert.equal(result.success, false);
+      assert.equal(result.projectUpdated, undefined);
+    }
+    assert.equal(writes.length, 2);
+    matchedCount = 0;
+    const failed = await run('Change status of project TechSoft Core Platform to active');
+    assert.equal(failed.success, false);
+    assert.equal(project.status, 'planning');
+    assert.equal(events.filter(({event}) => event === 'ai:project-updated').length, 2);
+  });
+
+  it('only reports and broadcasts a project task update after a matching database write', async (t) => {
+    const originalIo = global.io;
+    t.after(() => { global.io = originalIo; });
+    const events = [];
+    global.io = { to: room => ({ emit: (event, payload) => events.push({ room, event, payload }) }) };
+
+    const projectId = String(new mongoose.Types.ObjectId());
+    const taskId = String(new mongoose.Types.ObjectId());
+    const project = {
+      _id: projectId,
+      company: companyId,
+      createdBy: requesterId,
+      projectName: 'Portal',
+      tasks: [{ _id: taskId, title: 'Invoice Review', status: 'pending' }],
+    };
+    const writes = [];
+    let matchedCount = 0;
+    const deps = {
+      accessibleProjects: [project],
+      getScopeInfo: async () => mockScope,
+      Project: {
+        findById: async () => project,
+        updateOne: async (filter, update) => {
+          writes.push({ filter, update });
+          return { matchedCount };
+        },
+      },
+    };
+    const action = { type: 'update_project_task_status', projectId, taskId, targetStatus: 'in-progress' };
+    for (const expectedUpdate of [false, true]) {
+      matchedCount = Number(expectedUpdate);
+      const response = {
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      await parseTask({ user: mockRequester, body: { action, language: 'en' } }, response, deps);
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.body.success, expectedUpdate);
+      assert.equal(response.body.taskUpdated, expectedUpdate);
+      if (expectedUpdate) assert.equal(response.body.updatedTask.status, 'in progress');
+      assert.equal(events.filter(event => event.event === 'ai:task-updated').length, Number(expectedUpdate));
+    }
+    assert.equal(writes.length, 2);
+    assert.equal(writes[1].update.$push['tasks.$.activityLogs'].oldValue, 'pending');
+    assert.deepEqual(events.find(event => event.event === 'ai:task-updated'), {
+      room: `user:${requesterId}`,
+      event: 'ai:task-updated',
+      payload: { taskId },
+    });
   });
 
   it('11. controller error mapping tests (no buffering timeouts)', async () => {
@@ -529,7 +686,7 @@ describe('AI Task Agent Suite', () => {
     }
   });
 
-  it('14. assignee question asked twice with unknown answer stops looping and offers chips [Khud ke liye] [Naam type karein]', async () => {
+  it('14. an unknown assignee prompts for the full name and keeps assignment controls', async () => {
     const adminReq = { user: { ...mockRequester, companyRole: 'owner' } };
     const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'] };
 
@@ -556,9 +713,8 @@ describe('AI Task Agent Suite', () => {
     });
 
     assert.equal(turn2.field, 'assignee');
-    // On second time asking assignee with no progress, should offer [Khud ke liye] [Naam type karein]
-    assert.ok(turn2.chips.some(c => c.label === 'Khud ke liye'));
-    assert.ok(turn2.chips.some(c => c.label === 'Naam type karein'));
+    assert.match(turn2.reply, /poora naam|full name/i);
+    assert.ok(turn2.chips.some(c => c.action.type === 'cancel'));
     assert.notEqual(turn2.reply, turn1.reply, 'Should not repeat identical message');
   });
 
@@ -617,12 +773,8 @@ describe('AI Task Agent Suite', () => {
     assert.equal(res.draft.dueDateTime, '2026-10-13T10:10:00+05:30');
     assert.equal(res.draft.assigneeName, null);
 
-    // Verify acknowledgment and Kya samjha summary
-    assert.ok(res.reply.includes('Samajh gaya:'));
-    assert.ok(res.reply.includes('naam, description, priority aur due date mil gaye.'));
-    assert.ok(res.reply.includes('Kya samjha:'));
-    assert.ok(res.reply.includes('naam = "A Voice Assistant"'));
-    assert.ok(res.reply.includes('Task ka status kya rakhna hai?'));
+    assert.match(res.reply, /noted the details.*A Voice Assistant.*Priority.*Due date/s);
+    assert.match(res.reply, /What should be the task status/);
 
     // Verify chips for status
     assert.ok(res.chips.some(c => c.label === 'Pending'));
@@ -673,10 +825,9 @@ describe('AI Task Agent Suite', () => {
         assigneeName: null,
       }),
     });
-    // Nothing extracted, name NOT taken as title or assignee, asks title
-    assert.equal(selfTurn.field, 'title');
-    assert.equal(selfTurn.draft.title, null);
-    assert.equal(selfTurn.draft.assigneeName, null);
+    assert.equal(selfTurn.field, 'welcome');
+    assert.equal(selfTurn.draft, null);
+    assert.ok(selfTurn.chips.some(c => c.action.intent === 'self_task'));
   });
 
   it('18. multi-turn draft is preserved across turns and chips never reset filled fields', async () => {
@@ -887,39 +1038,68 @@ describe('AI Task Agent Suite', () => {
     assert.ok(!result.draft.description.toLowerCase().includes('kal'));
   });
 
-  it('21. ERROR 1: LLM schema must contain ONLY extractable fields with NO propertyNames; real Groq call succeeds without 400', async (t) => {
-    // 1. JSON Schema validation
-    const jsonSchema = toJsonSchema(taskDraftSchema);
-    const schemaStr = JSON.stringify(jsonSchema);
-
-    // Groq structured output rejects propertyNames (unsupported_propertyNames)
-    assert.equal(schemaStr.includes('propertyNames'), false, 'LLM schema must not contain propertyNames');
-
-    // Server-side state tracking fields must NOT be present in LLM schema
-    assert.equal(schemaStr.includes('askCounts'), false, 'LLM schema must not contain askCounts');
-    assert.equal(schemaStr.includes('skipped'), false, 'LLM schema must not contain skipped');
-    assert.equal(schemaStr.includes('asked'), false, 'LLM schema must not contain asked');
-    assert.equal(schemaStr.includes('attachmentsCount'), false, 'LLM schema must not contain attachmentsCount');
-    assert.equal(schemaStr.includes('taskFor'), false, 'LLM schema must not contain taskFor');
-    assert.equal(schemaStr.includes('wantsOthers'), false, 'LLM schema must not contain wantsOthers');
-
-    // 2. Real Groq extraction call to prove HTTP 400 is gone
-    if (!process.env.GROQ_API_KEY || !process.env.GROQ_API_KEY.trim() || process.env.GROQ_API_KEY === 'undefined') {
-      t.skip('Live Groq call skipped: GROQ_API_KEY is not configured in .env');
-      return;
-    }
-
-    // When key is configured, fail loudly on invalid/bad key or 400 error
-    const res = await extractTaskDraft({
-      message: 'Task name Voice Assistant',
-      now: fixedNow,
+  it('21. Groq extraction sends only extractable fields and decodes the response offline', async () => {
+    const requests = [];
+    const model = new ChatGroq({
+      apiKey: 'offline-test-placeholder',
+      model: DEFAULT_MODEL,
+      maxRetries: 0,
+      fetch: async (url, options) => {
+        requests.push({ url: String(url), body: JSON.parse(options.body) });
+        return Response.json({
+          id: 'fixture-completion',
+          model: DEFAULT_MODEL,
+          choices: [{
+            index: 0,
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'fixture-tool-call',
+                type: 'function',
+                function: {
+                  name: 'task_draft',
+                  arguments: JSON.stringify({ title: 'Voice Assistant', priority: 'high' }),
+                },
+              }],
+            },
+          }],
+        });
+      },
     });
-    if (!res) {
-      t.skip('Live Groq call rate-limited (returned null fallback)');
-      return;
+    const draft = await extractTaskDraft({
+      message: 'Task name Voice Assistant, priority high',
+      now: fixedNow,
+      model,
+    });
+
+    assert.equal(requests.length, 1);
+    const [{ url, body }] = requests;
+    assert.equal(new URL(url).pathname, '/openai/v1/chat/completions');
+    assert.match(body.messages.at(-1).content, /Task name Voice Assistant, priority high/);
+    assert.equal(body.tool_choice.function.name, 'task_draft');
+    const { name, parameters } = body.tools[0].function;
+    assert.equal(name, 'task_draft');
+    assert.ok(parameters.properties.title);
+    assert.ok(parameters.properties.priority);
+    assert.doesNotMatch(JSON.stringify(parameters), /"propertyNames"\s*:/);
+    for (const field of ['askCounts', 'skipped', 'asked', 'attachmentsCount', 'taskFor', 'wantsOthers']) {
+      assert.equal(Object.hasOwn(parameters.properties, field), false, field);
     }
-    assert.equal(res.title, 'Voice Assistant');
+    assert.equal(draft?.title, 'Voice Assistant');
+    assert.equal(draft?.priority, 'high');
   });
+
+  if (process.env.GROQ_API_KEY?.trim() && process.env.GROQ_API_KEY.trim() !== 'undefined') {
+    it('Groq accepts the task extraction request with a configured key', async () => {
+      const draft = await extractTaskDraft({
+        message: 'Task name Voice Assistant',
+        now: fixedNow,
+      });
+      assert.equal(draft?.title, 'Voice Assistant');
+    });
+  }
 
   it('22. ERROR 1: Failed LLM extraction call is logged with error code and falls back cleanly to deterministic parser slots', async () => {
     let errorLogged = false;
@@ -1021,6 +1201,7 @@ describe('AI Task Agent Suite', () => {
       action: { type: 'skip_all' },
       draft: {
         title: 'Report submit',
+        description: 'Submit the revised report',
         dueDateTime: '2026-10-13T17:00:00+05:30',
         asked: ['title', 'dueDateTime'],
       },
@@ -1040,6 +1221,7 @@ describe('AI Task Agent Suite', () => {
       action: { type: 'skip_all' },
       draft: {
         title: 'Report submit',
+        description: 'Submit the revised report',
         dueDateTime: '2026-10-13T17:00:00+05:30',
         status: 'onhold',
         asked: ['title', 'dueDateTime', 'status'],
@@ -1184,6 +1366,263 @@ describe('AI Task Agent Suite', () => {
     assert.equal(jsonBody.draft.assigneeLedger[1].status, 'resolved');
     assert.equal(jsonBody.draft.assignees.length, 1);
     assert.equal(jsonBody.draft.assignees[0].name, 'Gaurav Verma');
+  });
+
+  it('26. Typing "Edit" manually on a ready draft enters awaitingEdit and asks what to change', async () => {
+    const readyDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Kgxitsutbk',
+      description: 'Ice fgkiguf',
+      dueDateTime: '2026-12-01T18:00:00+05:30',
+      priority: 'High',
+      status: 'In Progress',
+      priorityDays: '1',
+      reminder: false,
+      repeatPattern: 'none',
+      checkpoints: [],
+      asked: ['title', 'description', 'dueDateTime', 'priority', 'status', 'priorityDays', 'reminder', 'repeatPattern', 'checkpoints', 'attachments'],
+      skipped: ['attachments'],
+    };
+
+    const resEn = await parseTaskRequest({
+      req: mockReq,
+      message: 'Edit',
+      language: 'en',
+      draft: readyDraft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resEn.status, 'ready');
+    assert.equal(resEn.draft.awaitingEdit, true);
+    assert.match(resEn.reply, /what changes you would like to make/i);
+    assert.ok(Array.isArray(resEn.chips) && resEn.chips.some(c => c.action?.type === 'ask'));
+
+    const resHi = await parseTaskRequest({
+      req: mockReq,
+      message: 'edit karna hai',
+      language: 'hinglish',
+      draft: readyDraft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resHi.status, 'ready');
+    assert.equal(resHi.draft.awaitingEdit, true);
+    assert.match(resHi.reply, /kya changes karne hain/i);
+  });
+
+  it('27. Skip remaining and "baaki sab default" preserve existing attachmentsCount > 0', async () => {
+    const draftWithAttachment = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Attach test',
+      description: 'Check image preservation',
+      dueDateTime: '2026-12-01T18:00:00+05:30',
+      attachmentsCount: 1,
+      asked: ['title', 'description', 'dueDateTime', 'attachments'],
+      skipped: [],
+    };
+
+    const resSkipAction = await parseTaskRequest({
+      req: mockReq,
+      action: { type: 'skip_all' },
+      draft: draftWithAttachment,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resSkipAction.status, 'ready');
+    assert.equal(resSkipAction.draft.attachmentsCount, 1);
+    assert.equal(resSkipAction.preview.attachmentsCount, 1);
+
+    const resSkipText = await parseTaskRequest({
+      req: mockReq,
+      message: 'baaki sab default',
+      draft: draftWithAttachment,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+    });
+
+    assert.equal(resSkipText.status, 'ready');
+    assert.equal(resSkipText.draft.attachmentsCount, 1);
+    assert.equal(resSkipText.preview.attachmentsCount, 1);
+  });
+
+  it('routes explicit task status commands including typo "chaneg" even when a title draft is open', async () => {
+    const openTitleDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      asked: ['title'],
+      skipped: [],
+    };
+    const makeTask = (status = 'in-progress') => ({
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status,
+      overallStatus: status,
+    });
+
+    for (const msg of [
+      'chaneg status of chat GPT testing to completed',
+      'change status of chat GPT testing to completed',
+      'chaneg status of chat GPT testing task to completed',
+      'change status of task chat GPT testing to completed',
+    ]) {
+      const task = makeTask('in progress');
+      const res = await parseTaskRequest({
+        req: mockReq,
+        message: msg,
+        draft: openTitleDraft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => mockScope,
+        tasks: [task],
+      });
+
+      assert.equal(res.taskUpdated, true, `Expected taskUpdated for: ${msg}`);
+      assert.equal(res.draft, null);
+      assert.equal(task.status, 'completed');
+    }
+  });
+
+  it('handles Hinglish "ta" typo even when a project shares the task name, and falls back to LLM for noisy typos', async () => {
+    const collidingProject = {
+      _id: String(new mongoose.Types.ObjectId()),
+      projectName: 'chat GPT testing',
+      status: 'active',
+      createdBy: mockReq.user._id,
+    };
+    const taskWithCollidingProject = {
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status: 'in progress',
+      overallStatus: 'in progress',
+    };
+
+    const resTa = await parseTaskRequest({
+      req: mockReq,
+      message: 'chat GPT testing task ta status completed kardo',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      accessibleProjects: [collidingProject],
+      tasks: [taskWithCollidingProject],
+    });
+
+    assert.equal(resTa.taskUpdated, true);
+    assert.equal(taskWithCollidingProject.status, 'completed');
+
+    const taskForLlmFallback = {
+      _id: String(new mongoose.Types.ObjectId()),
+      title: 'chat GPT testing',
+      status: 'in progress',
+      overallStatus: 'in progress',
+    };
+    let llmCalled = 0;
+    const resLlm = await parseTaskRequest({
+      req: mockReq,
+      message: 'vo chatgpt tstng wala kam ho gya usko cmpltd krdo',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      tasks: [taskForLlmFallback],
+      llmUpdateFn: async ({ taskTitles }) => {
+        llmCalled += 1;
+        assert.ok(taskTitles.includes('chat GPT testing'));
+        return JSON.stringify({ targetTitle: 'chat GPT testing', status: 'completed', priority: null });
+      },
+    });
+
+    assert.equal(llmCalled, 1);
+    assert.equal(resLlm.taskUpdated, true);
+    assert.equal(taskForLlmFallback.status, 'completed');
+  });
+
+  it('assigns to compound name "Vansh Test" cleanly from Devanagari "को assign करो" without defaulting to self', async () => {
+    const vanshId = String(new mongoose.Types.ObjectId());
+    const companyUsers = [
+      { _id: mockReq.user._id, name: 'Test Admin', role: 'admin', companyCode: mockReq.user.companyCode },
+      { _id: vanshId, name: 'Vansh Test', role: 'employee', companyCode: mockReq.user.companyCode },
+    ];
+    const msg = 'अच्छा अभी ने एक task बनाओ वो task Vansh test को assign करो और उसका नाम रखना checking all employee task, description रख देना उसका checking of task of all employees.';
+
+    const res1 = await parseTaskRequest({
+      req: { user: { ...mockReq.user, role: 'admin', companyRole: 'admin' } },
+      message: msg,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, isAdmin: true, hasAccess: true }),
+      companyUsers,
+      extractFn: async () => ({
+        title: 'Checking all employee task',
+        description: 'Checking of task of all employees',
+      }),
+    });
+
+    assert.equal(res1.draft.intent, 'task_assigned_user');
+    assert.equal(res1.draft.taskFor, 'others');
+    assert.equal(res1.draft.assigneeId, vanshId);
+    assert.equal(res1.draft.assigneeName, 'Vansh Test');
+  });
+
+  it('never treats typo personal-task commands like "create my personsal task" as task title and asks for title', async () => {
+    assert.equal(isInvalidOrCommandTitle('Create my personsal task', 'create my personsal task'), true);
+    assert.equal(isInvalidOrCommandTitle('crete my prsonal taks', 'crete my prsonal taks'), true);
+    assert.equal(isInvalidOrCommandTitle('Prepare personal tax summary', 'Prepare personal tax summary'), false);
+
+    const resTypo = await parseTaskRequest({
+      req: mockReq,
+      message: 'create my personsal task',
+      language: 'en',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      extractFn: async () => ({
+        title: 'Create my personsal task',
+        description: null,
+      }),
+    });
+
+    assert.equal(resTypo.status, 'needs_input');
+    assert.equal(resTypo.field, 'title');
+    assert.equal(resTypo.draft.title, null);
+  });
+
+  it('invokes agentic orchestrator when caller passes no offline mocks (even though deps.clientTasks hydrates internally)', async () => {
+    let groqCalls = 0;
+    const resAgent = await parseTaskRequest({
+      req: mockReq,
+      message: 'create my personsal task',
+      language: 'en',
+      draft: null,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      accessibleProjects: [],
+      companyUsers: [{ _id: mockReq.user._id, name: 'Test', role: 'employee', companyCode: mockReq.user.companyCode }],
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return {
+          model: 'openai/gpt-oss-120b',
+          content: 'Sure! What should the task title be?',
+          toolCalls: [],
+          usage: { total_tokens: 120 },
+        };
+      },
+    });
+
+    assert.equal(groqCalls, 1);
+    assert.equal(resAgent.meta?.agentic, true);
+    assert.match(resAgent.reply, /task title/i);
   });
 });
 

@@ -718,15 +718,33 @@ const getProjectTaskAssignedBy = (task, project) => {
   return task.createdBy || creationLog?.performedBy || project.createdBy;
 };
 
-const fetchPersonalTaskList = async (req, { includeCreatedForOthers = false } = {}) => {
-  const companyCode = req.user.companyCode;
+const getTaskManagementCompanyFilter = companyCode => {
   const baseCode = typeof companyCode === 'string' ? companyCode.split('-')[0].trim() : '';
-  const companyFilter = baseCode ? { $regex: new RegExp('^' + baseCode + '(-|$)', 'i') } : companyCode;
+  return baseCode ? { $regex: new RegExp('^' + baseCode + '(-|$)', 'i') } : companyCode;
+};
 
+const getPersonalTaskCriteria = userId => ({ createdBy: userId, taskFor: 'self' });
+
+const getAssignedTaskCriteria = (userId, groupIds) => ({
+  taskFor: 'others',
+  createdBy: { $ne: userId },
+  $or: [{ assignedUsers: userId }, { assignedGroups: { $in: groupIds } }]
+});
+
+const getClientTaskAssigneeCriteria = user => {
+  const userId = user._id || user.id;
+  return [
+    { assigneeId: userId },
+    ...[...new Set([userId?.toString(), user.name, user.email].filter(Boolean))]
+      .map(assignee => ({ assignee }))
+  ];
+};
+
+const fetchPersonalTaskList = async (req, { includeCreatedForOthers = false } = {}) => {
   const tasks = await Task.find({
-    companyCode: companyFilter,
-    createdBy: req.user._id,
-    ...(includeCreatedForOthers ? { taskFor: { $in: ['self', 'others'] } } : { taskFor: 'self' }),
+    companyCode: getTaskManagementCompanyFilter(req.user.companyCode),
+    ...getPersonalTaskCriteria(req.user._id),
+    ...(includeCreatedForOthers ? { taskFor: { $in: ['self', 'others'] } } : {}),
     isActive: true
   })
     // Remarks and status history are loaded by their dedicated detail endpoints.
@@ -766,19 +784,10 @@ const fetchAssignedToMeTaskList = async (req) => {
   const groups = await Group.find({ members: currentUserId, isActive: true }).select('_id').lean();
   const groupIds = groups.map(g => g._id);
 
-  const companyCode = req.user.companyCode;
-  const baseCode = typeof companyCode === 'string' ? companyCode.split('-')[0].trim() : '';
-  const companyFilter = baseCode ? { $regex: new RegExp('^' + baseCode + '(-|$)', 'i') } : companyCode;
-
   const tasks = await Task.find({
-    companyCode: companyFilter,
+    companyCode: getTaskManagementCompanyFilter(req.user.companyCode),
     isActive: true,
-    taskFor: 'others',
-    createdBy: { $ne: currentUserId },
-    $or: [
-      { assignedUsers: currentUserId },
-      { assignedGroups: { $in: groupIds } }
-    ]
+    ...getAssignedTaskCriteria(currentUserId, groupIds)
   })
     .select('-remarks -statusHistory')
     .populate('assignedUsers', TASK_USER_POPULATE_FIELDS)
@@ -802,23 +811,13 @@ const fetchAssignedToMeTaskList = async (req) => {
 };
 
 const fetchAssignedClientTaskList = async (req) => {
-  const companyCode = getRequestCompanyCode(req);
-  const baseCode = typeof companyCode === 'string' ? companyCode.split('-')[0].trim() : '';
-  const companyFilter = baseCode ? { $regex: new RegExp('^' + baseCode + '(-|$)', 'i') } : companyCode;
+  const companyFilter = getTaskManagementCompanyFilter(getRequestCompanyCode(req));
 
   const clients = await Client.find(companyFilter ? { companyCode: companyFilter } : {}).select('_id').lean();
   const clientIds = clients.map(c => c._id);
-  const currentUser = req.user;
-
   const tasks = await ClientTask.find({
     clientId: { $in: clientIds },
-    $or: [
-      { assigneeId: currentUser._id },
-      { assignee: currentUser.id?.toString() },
-      { assignee: currentUser._id?.toString() },
-      { assignee: currentUser.name },
-      { assignee: currentUser.email }
-    ].filter(Boolean)
+    $or: getClientTaskAssigneeCriteria(req.user)
   })
     .select('-remarks -activityLogs')
     .populate('clientId', 'client name email company phone companyCode')
@@ -1023,11 +1022,16 @@ module.exports = {
   sortTasksNewestFirst,
   paginateTasks,
   getRequestCompanyCode,
+  getTaskManagementCompanyFilter,
+  getPersonalTaskCriteria,
+  getAssignedTaskCriteria,
+  getClientTaskAssigneeCriteria,
   createNotification,
   createActivityLog,
   enrichStatusInfo,
   sendTaskCreationEmail,
   applyCleanListFilters,
+  getCleanTaskStatus,
   sendCleanTaskList,
   trimStatusHistoryForList,
   normalizeProjectTaskStatus,

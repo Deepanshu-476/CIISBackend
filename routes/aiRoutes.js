@@ -7,6 +7,7 @@ const { protect, restrictTo } = require('../middleware/authMiddleware');
 const aiTaskBudget = require('../middleware/aiTaskBudget');
 const aiTimeGate = require('../middleware/aiTimeGate');
 const aiController = require('../controllers/aiController');
+const aiChatHistoryController = require('../controllers/aiChatHistoryController');
 const insights = require('../controllers/aiInsightsController');
 const aiExecutiveController = require('../controllers/aiExecutiveController');
 
@@ -169,10 +170,13 @@ router.get('/task-agent/entitlement', protect, async (req, res) => {
       });
     }
 
+    const tokenUsage = await aiTaskBudget.getEmployeeTokenUsageSummary(req.user);
+
     return res.json({
       success: true,
       hasAiAccess: true,
       code: null,
+      tokenUsage,
     });
   } catch (err) {
     console.error('AI entitlement check error:', err);
@@ -183,6 +187,9 @@ router.post('/task-agent/parse', protect, aiParseLimiter, aiTaskBudget, aiContro
 router.post('/transcribe', protect, aiSttLimiter, aiTaskBudget.aiSttBudget, handleAudioUpload, aiController.transcribe);
 router.post('/task-agent/parse-csv', protect, aiParseLimiter, aiTaskBudget, handleCsvUpload, aiController.parseCsvTasks);
 router.post('/task-agent/bulk-create', protect, aiParseLimiter, aiTaskBudget, aiController.createBulkTasks);
+router.get('/task-agent/sessions', protect, aiChatHistoryController.listSessions);
+router.put('/task-agent/sessions/:sessionId', protect, aiChatHistoryController.upsertSession);
+router.delete('/task-agent/sessions/:sessionId', protect, aiChatHistoryController.deleteSession);
 
 // ---- Insights ----
 // Employee wrap-up summary: employees ke liye 5-7 PM IST window, Owner/Admin 24/7 (aiTimeGate khud skip karta hai)

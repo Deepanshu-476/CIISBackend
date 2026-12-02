@@ -184,6 +184,10 @@ const mapAlertRow = (alert) => {
 const overviewCache = new Map();
 const OVERVIEW_TTL = 60000;
 
+exports.clearOverviewCache = () => {
+  overviewCache.clear();
+};
+
 exports.getDashboardOverview = async (req, res) => {
   try {
     const user = req.user;

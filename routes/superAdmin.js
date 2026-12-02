@@ -29,7 +29,14 @@ const superAdminLoginLimiter = rateLimit({
 });
 
 
-router.post('/login', superAdminLoginLimiter, async (req, res) => {
+// Old password-only login: it handed out a token without the email OTP step. The app uses
+// POST /api/auth/superadmin/login (password + OTP), so this route is switched off.
+router.post('/login', superAdminLoginLimiter, (req, res) => res.status(410).json({
+  success: false,
+  message: 'This login is no longer available. Use the Super Admin login page (password + OTP).',
+}));
+
+router.post('/login-legacy-disabled', (req, res, next) => next('route'), async (req, res) => {
   try {
     const { email, password } = req.body;
     
