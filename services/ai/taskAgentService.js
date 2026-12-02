@@ -104,6 +104,7 @@ const { resolveAssignee, escapeRegex } = require('./assigneeResolver');
 const { getModelName } = require('./llm');
 const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
 const { runPortalAgentTurn, buildPortalAgentContext } = require('./agentOrchestrator');
+const { findApprovedPhraseRule } = require('./aiAssistantAnalytics');
 const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
@@ -279,6 +280,7 @@ function detectMessageLanguage(text, fallback = 'hinglish') {
 const CHIT_CHAT_GREETINGS = [
   /^(?:gud|good)?\s*(?:morning|afternoon|evening|night)\b/i,
   /^(?:hi+|he+y+|hello+|namaste+|namaskar+|pranam+|salaam+|wassup|sup)\b/i,
+  /^hlo+\s+(?:kasi|kaisi|kaise|kesi|kese)\s+ho\b/i,
   /\b(?:how\s+(?:are|r)\s+u|how\s+are\s+you|how\s+is\s+it\s+going|how's\s+it\s+going|how\s+do\s+you\s+do)\b/i,
   /\b(?:kaise\s+ho|kya\s+haal\s+hai|kaisa\s+hai|sab\s+theek\s+hai|sab\s+kaisa\s+hai)\b/i,
   /\b(?:who\s+are\s+you|tum\s+kaun\s+ho|aap\s+kaun\s+hai[n]?|tumhara\s+naam\s+kya\s+hai|aapka\s+naam\s+kya\s+hai)\b/i,
@@ -6488,7 +6490,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?assign(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|assign\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
+  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?(?:assign|असाइन|सौंप)(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|(?:assign|असाइन|सौंप)\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     currentDraft.pendingToolCall ||
@@ -6497,6 +6499,11 @@ const lastAskedField = currentDraft.asked.length > 0
     (currentDraft.client && String(currentDraft.client).trim()) ||
     (Array.isArray(currentDraft.asked) && currentDraft.asked.length > 0)
   );
+  const approvedPhraseRule = !isDraftInProgress && trimmedMessage
+    ? await findApprovedPhraseRule(trimmedMessage)
+    : null;
+  const isPendingToolConfirmationTurn = Boolean(draft?.pendingToolCall?.name) &&
+    /^(?:yes|yeah|yep|ok(?:ay)?|confirm|save|create|do it|go ahead|haan|han|ha|theek(?: hai)?|kar do|kardo|bana do|bana dijiye|add kr do isko|add kar do isko|create kr do|create kar do|haan bana do|yes do it)[.!\s]*$/iu.test(trimmedMessage);
 
   const explicitLang = (language && language !== 'auto') ? language : null;
   const uidLangKey = reqUser?._id || reqUser?.id ? String(reqUser._id || reqUser.id) : null;
@@ -6638,6 +6645,13 @@ const lastAskedField = currentDraft.asked.length > 0
     !actionHandled &&
     !action &&
     !pick &&
+    !isChitChatOrGreeting(trimmedMessage) &&
+    // Explicit assignment wording is parsed locally so Groq cannot downgrade it to self-task.
+    !isExplicitAssignCommand &&
+    !approvedPhraseRule &&
+    // Resolve follow-up answers against the current structured draft first.
+    // In particular, short date/time replies must not be treated as new chat.
+    (!isDraftInProgress || isPendingToolConfirmationTurn) &&
     Boolean(trimmedMessage) &&
     deps.useAgenticOrchestrator !== false &&
     lastAskedField !== 'attachments' &&
@@ -6883,12 +6897,22 @@ const lastAskedField = currentDraft.asked.length > 0
     };
   }
 
-  const detectedIntentResult = detectIntent({
+  let detectedIntentResult = detectIntent({
     message: trimmedMessage,
     draft: currentDraft,
     canAssignOthers,
     accessibleProjects,
   });
+  if (approvedPhraseRule && !isDraftInProgress) {
+    detectedIntentResult = {
+      ...detectedIntentResult,
+      intent: approvedPhraseRule.intent,
+      isSupported: true,
+      isExplicit: true,
+      isAmbiguous: false,
+      reason: 'superadmin_approved_phrase_rule',
+    };
+  }
 
   // Typo-heavy update fallback: allow Groq LLM inside handleCrmUpdate to rescue natural/misspelled mutations
   if (!actionHandled && !isDraftInProgress && trimmedMessage && !isActionOrCreationCommand(trimmedMessage) && !isCrmTaskUpdate(trimmedMessage) && !isCrmQuery(trimmedMessage) && /\b(?:done|cmpltd|khtm|khatam|ho\s*gya|hogaya|stts|status|priority|prio|update|udpate|chaneg|chnage|krdo|kar\s*do|kr\s*de|kardo)\b/i.test(trimmedMessage)) {
@@ -7993,22 +8017,29 @@ const lastAskedField = currentDraft.asked.length > 0
     currentDraft.intent = 'create_client_plan';
   }
 
-  // Permission enforcement: if user cannot assign others, force to self_task
+  // Permission enforcement: never silently change an assignment request into
+  // a personal task. The user must explicitly choose a permitted alternative.
   const requestsPersonalTaskAssignment = currentDraft.intent === 'self_task' && !actionHandled && !isDraftInProgress && isExplicitAssignCommand;
   if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user' || requestsPersonalTaskAssignment) && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
-    currentDraft.taskFor = 'self';
-    currentDraft.wantsOthers = false;
-    currentDraft.intent = 'self_task';
-    currentDraft.assigneeName = null;
-    currentDraft.assigneeId = null;
-    currentDraft.assigneeLabel = null;
-    currentDraft.assignees = [];
-    currentDraft.assignedUsers = [];
-    currentDraft.pendingAssigneeNames = [];
-    currentDraft.assigneeLedger = [];
-    notices.push(userLang === 'en'
-      ? 'You don’t have permission to assign tasks to others. This draft is for a personal task.'
-      : 'Aapko dusron ko task assign karne ki permission nahi hai, isliye ye draft personal task ke liye hai.');
+    const denial = userLang === 'en'
+      ? 'You do not have permission to assign tasks to other people. I have not created or changed any task. You can ask an administrator for access, or explicitly request a personal task.'
+      : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya. Access ke liye administrator se baat karein, ya personal task explicitly maangein.';
+    return {
+      success: true,
+      status: 'needs_input',
+      field: 'intent',
+      reply: denial,
+      speech: denial,
+      speakText: denial,
+      speakTextHi: userLang === 'en' ? null : denial,
+      draft: null,
+      chips: [],
+      notices: [],
+      canAssignOthers,
+      language: userLang,
+      intent: { type: 'permission_denied' },
+      meta: { model: modelName },
+    };
   }
 
   // -------------------------------------------------------------
@@ -10545,17 +10576,25 @@ const lastAskedField = currentDraft.asked.length > 0
 
     if (wantsAssignee) {
       if (!canAssignOthers && currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan' && currentDraft.intent !== 'create_client') {
-        currentDraft.taskFor = 'self';
-        currentDraft.wantsOthers = false;
-        currentDraft.intent = 'self_task';
-        currentDraft.assigneeName = null;
-        currentDraft.assigneeId = null;
-        currentDraft.assigneeLabel = null;
-        currentDraft.assignees = [];
-        currentDraft.assignedUsers = [];
-        currentDraft.pendingAssigneeNames = [];
-        currentDraft.assigneeLedger = [];
-        notices.push('Aapko dusron ko task assign karne ki permission nahi hai, isliye ye aapke liye banaunga.');
+        const denial = userLang === 'en'
+          ? 'You do not have permission to assign tasks to other people. I have not created or changed any task. You can ask an administrator for access, or explicitly request a personal task.'
+          : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya. Access ke liye administrator se baat karein, ya personal task explicitly maangein.';
+        return {
+          success: true,
+          status: 'needs_input',
+          field: 'intent',
+          reply: denial,
+          speech: denial,
+          speakText: denial,
+          speakTextHi: userLang === 'en' ? null : denial,
+          draft: null,
+          chips: [],
+          notices: [],
+          canAssignOthers,
+          language: userLang,
+          intent: { type: 'permission_denied' },
+          meta: { model: modelName },
+        };
       } else {
         if (!Array.isArray(currentDraft.assigneeLedger) || currentDraft.assigneeLedger.length === 0) {
           const rawName = currentDraft.assigneeName || currentDraft.assigneeLabel;

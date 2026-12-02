@@ -3,6 +3,7 @@ const { parseRequestSchema } = require('../services/ai/aiSchemas');
 const { parseTaskRequest, parseProjectStatusChange } = require('../services/ai/taskAgentService');
 const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
+const { recordTurn: recordAiAnalytics } = require('../services/ai/aiAssistantAnalytics');
 const { consumeSttBudget, getEmployeeTokenUsageSummary } = require('../middleware/aiTaskBudget');
 
 const sttEntityCache = new Map();
@@ -84,6 +85,9 @@ exports.parseTask = async (req, res, deps = {}) => {
       pick,
       action,
     }, activeDeps);
+
+    const analyticsEntityNames = await getCompanySttEntityNames(companyCode);
+    await recordAiAnalytics({ req, message, result, language, tokens: result?.meta?.totalTokens, entityNames: analyticsEntityNames });
 
     if (result && typeof result === 'object') {
       if (!result.tokenUsage) {
@@ -207,6 +211,8 @@ exports.transcribe = async (req, res, deps = {}) => {
       language: req.body?.language || 'hi',
       entityNames,
     });
+
+    await recordAiAnalytics({ req, message: result.text, language: result.language || req.body?.language || 'hi', stt: true, audioSeconds: result.duration, entityNames });
 
     try {
       await consumeBudgetFn(req);

@@ -400,7 +400,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(p.fields.createdBy, undefined);
   });
 
-  it('9. assignee handling: non-privileged employee falls back to self with notice', async () => {
+  it('9. assignee handling: non-privileged employee is denied without silently creating a personal task', async () => {
     const employeeReq = {
       user: {
         _id: new mongoose.Types.ObjectId(),
@@ -429,10 +429,9 @@ describe('AI Task Agent Suite', () => {
       strictPermissions: true,
     });
 
-    assert.equal(result.draft.assigneeName, null);
-    assert.equal(result.draft.assigneeId, null);
-    assert.equal(result.draft.taskFor, 'self');
-    assert.ok(result.notices.some(n => /don’t have permission|permission nahi hai/.test(n)));
+    assert.equal(result.draft, null);
+    assert.equal(result.intent.type, 'permission_denied');
+    assert.match(result.reply, /permission nahi hai|do not have permission/i);
   });
 
   it('10. multiple assignees -> needs_disambiguation with candidates for admin', async () => {
@@ -1573,6 +1572,33 @@ describe('AI Task Agent Suite', () => {
     assert.equal(res1.draft.assigneeName, 'Vansh Test');
   });
 
+  it('routes Hindi-script assignment wording through the deterministic task parser', async () => {
+    const vanshId = String(new mongoose.Types.ObjectId());
+    let groqCalls = 0;
+    const res = await parseTaskRequest({
+      req: { user: { ...mockReq.user, role: 'admin', companyRole: 'admin' } },
+      message: 'एक टास्क बनाओ, टास्क Vansh को असाइन करो, नाम टेस्टिंग ऑफ पोर्टल रखो',
+      language: 'hi',
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, isAdmin: true, hasAccess: true }),
+      companyUsers: [
+        { _id: mockReq.user._id, name: 'Test Admin', role: 'admin', companyCode: mockReq.user.companyCode },
+        { _id: vanshId, name: 'Vansh', role: 'employee', companyCode: mockReq.user.companyCode },
+      ],
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return { content: 'Create a personal task?', toolCalls: [] };
+      },
+      extractFn: async () => ({ title: 'Testing of portal', description: null }),
+    });
+
+    assert.equal(groqCalls, 0);
+    assert.equal(res.draft.intent, 'task_assigned_user');
+    assert.equal(res.draft.taskFor, 'others');
+    assert.equal(res.draft.assigneeId, vanshId);
+  });
+
   it('never treats typo personal-task commands like "create my personsal task" as task title and asks for title', async () => {
     assert.equal(isInvalidOrCommandTitle('Create my personsal task', 'create my personsal task'), true);
     assert.equal(isInvalidOrCommandTitle('crete my prsonal taks', 'crete my prsonal taks'), true);
@@ -1623,6 +1649,44 @@ describe('AI Task Agent Suite', () => {
     assert.equal(groqCalls, 1);
     assert.equal(resAgent.meta?.agentic, true);
     assert.match(resAgent.reply, /task title/i);
+  });
+
+  it('parses date/time follow-ups against an active draft without spending a Groq turn', async () => {
+    let groqCalls = 0;
+    const draft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      wantsOthers: false,
+      title: 'Report testing',
+      description: 'testing',
+      assigneeName: null,
+      assigneeId: null,
+      assignees: [],
+      asked: ['title', 'assignee', 'dueDateTime'],
+      skipped: [],
+      dueDateTime: null,
+      priority: 'High',
+      status: 'in-progress',
+    };
+    const result = await parseTaskRequest({
+      req: mockReq,
+      message: 'आज शाम 7 बजे',
+      language: 'hi',
+      draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return { content: 'Please provide more details.', toolCalls: [] };
+      },
+      companyUsers: [{ _id: 'vansh-1', name: 'Vansh', role: 'employee', companyCode: mockReq.user.companyCode }],
+    });
+
+    assert.equal(groqCalls, 0);
+    assert.ok(result.draft.dueDateTime, 'due date/time should be captured from the follow-up');
+    assert.equal(result.draft.title, 'Report testing');
+    assert.equal(result.draft.taskFor, 'self');
   });
 });
 

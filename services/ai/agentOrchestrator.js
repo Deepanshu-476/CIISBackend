@@ -611,14 +611,18 @@ Core Instructions:
       return {
         success: true,
         status: 'open',
-        field: 'welcome',
+        field: lastMutation ? 'welcome' : (currentDraft?.lastAskedField || 'welcome'),
         reply: replyText,
         speech: replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
         speakText: replyText,
         speakTextHi: isEn ? null : replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
         language: userLang,
-        draft: null,
-        chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+        // A conversational reply must not erase an in-progress portal workflow.
+        // Preserve the structured draft; explicit reset/cancel handlers clear it.
+        draft: !lastMutation && currentDraft && Object.keys(currentDraft).length > 0 ? currentDraft : null,
+        chips: !lastMutation && currentDraft && Object.keys(currentDraft).length > 0
+          ? []
+          : [{ label: 'Main menu', action: { type: 'reset' } }],
         candidates: [],
         notices: [],
         ...(lastMutation || {}),

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 
 const { parseTaskRequest } = require('../services/ai/taskAgentService');
-const { buildPortalAgentContext, formatToolsForGroq } = require('../services/ai/agentOrchestrator');
+const { buildPortalAgentContext, formatToolsForGroq, runPortalAgentTurn } = require('../services/ai/agentOrchestrator');
 const { getAvailableTools, executeTool } = require('../mcp/tools');
 
 describe('Agentic Tool-Calling Orchestrator', () => {
@@ -44,6 +44,30 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.ok(adminTools.includes('create_client_plan'));
     assert.ok(adminTools.includes('get_attendance_summary'));
     assert.ok(!adminTools.includes('preview_task'));
+  });
+
+  it('preserves an active structured draft when Groq replies without a tool call', async () => {
+    const activeDraft = {
+      intent: 'task_assigned_user',
+      title: 'Report testing',
+      taskFor: 'others',
+      assigneeName: 'Vansh',
+      asked: ['title', 'assignee', 'dueDateTime'],
+      lastAskedField: 'dueDateTime',
+    };
+    const result = await runPortalAgentTurn({
+      message: 'आज शाम 7 बजे',
+      req: adminReq,
+      currentDraft: activeDraft,
+      userLang: 'hinglish',
+      deps: {
+        callGroqChatFn: async () => ({ content: 'Got it.', toolCalls: [] }),
+      },
+    });
+
+    assert.equal(result.draft, activeDraft);
+    assert.equal(result.field, 'dueDateTime');
+    assert.equal(result.draft.assigneeName, 'Vansh');
   });
 
   it('returns Preview Card from tool call, confirms on "add kr do isko", and starts fresh on "bna do task ek or new"', async () => {

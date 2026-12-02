@@ -10,6 +10,9 @@ const aiController = require('../controllers/aiController');
 const aiChatHistoryController = require('../controllers/aiChatHistoryController');
 const insights = require('../controllers/aiInsightsController');
 const aiExecutiveController = require('../controllers/aiExecutiveController');
+const aiAssistantAnalyticsController = require('../controllers/aiAssistantAnalyticsController');
+const aiSuperadminChatReviewController = require('../controllers/aiSuperadminChatReviewController');
+const { requirePlatformOwner } = require('../middleware/authMiddleware');
 
 const aiParseLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -190,6 +193,15 @@ router.post('/task-agent/bulk-create', protect, aiParseLimiter, aiTaskBudget, ai
 router.get('/task-agent/sessions', protect, aiChatHistoryController.listSessions);
 router.put('/task-agent/sessions/:sessionId', protect, aiChatHistoryController.upsertSession);
 router.delete('/task-agent/sessions/:sessionId', protect, aiChatHistoryController.deleteSession);
+
+// Aggregate-only AI usage analytics and phrase rules; never returns chat transcripts.
+router.get('/superadmin/analytics', protect, requirePlatformOwner, aiAssistantAnalyticsController.getAnalytics);
+router.get('/superadmin/phrase-rules', protect, requirePlatformOwner, aiAssistantAnalyticsController.listRules);
+router.post('/superadmin/phrase-rules/test', protect, requirePlatformOwner, aiAssistantAnalyticsController.testRule);
+router.post('/superadmin/phrase-rules', protect, requirePlatformOwner, aiAssistantAnalyticsController.saveRule);
+router.delete('/superadmin/phrase-rules/:ruleId', protect, requirePlatformOwner, aiAssistantAnalyticsController.deleteRule);
+router.get('/superadmin/chat-review/employees', protect, requirePlatformOwner, aiSuperadminChatReviewController.listEmployees);
+router.get('/superadmin/chat-review/sessions', protect, requirePlatformOwner, aiSuperadminChatReviewController.listEmployeeSessions);
 
 // ---- Insights ----
 // Employee wrap-up summary: employees ke liye 5-7 PM IST window, Owner/Admin 24/7 (aiTimeGate khud skip karta hai)
