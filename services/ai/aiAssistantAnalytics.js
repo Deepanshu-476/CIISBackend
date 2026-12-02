@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Analytics = require('../../models/AiAssistantAnalytics');
 const UnknownTermAnalytics = require('../../models/AiUnknownTermAnalytics');
 const PhraseRule = require('../../models/AiPhraseRule');
@@ -13,7 +14,7 @@ const SAFE_TERMS = new Set([
   '\u0915\u0930\u0928\u093e', '\u091c\u094b\u0921\u093c\u094b', '\u0938\u094c\u0902\u092a\u094b',
   '\u0926\u093f\u0916\u093e\u0913', '\u0906\u091c', '\u0915\u0932',
 ]);
-const COMMON_WORDS = new Set('a an the and or but if then please for to from of in on at by with is are am was were be been being i me my we our you your he she they it this that these those what when where why how can could should would will may do does did done have has had not no yes okay ok sure hai hain ho hun hoon kya kaise kyun kab kahan mai main mera meri mere mujhe hum aap ap ko ke ki ka se tak kar karo karna karne karein krdo kardo bhi hi bas aur ya ek ye yeh vo woh wo hai tha thi the ho gaya gya ji nahi nahin mat raha rahi rahe chahiye batao btao dikhao dikhayein bolo boliye'.split(/\s+/));
+const COMMON_WORDS = new Set('a an the and or but if then please for to from of in on at by with is are am was were be been being i me my we our you your he she they it this that these those what when where why how can could should would will may do does did done have has had not no yes okay ok sure now hai hain ho hun hoon kya kaise kyun kab kahan mai main mera meri mere mujhe hum aap ap ko ke ki ka se tak abhi kar karo karna karne karein krdo kardo bhi hi bas aur ya ek ye yeh vo woh wo hai tha thi the ho gaya gya ji nahi nahin mat raha rahi rahe chahiye batao btao dikhao dikhayein bolo boliye'.split(/\s+/));
 for (const word of [
   '\u0915\u0943\u092a\u092f\u093e', '\u092e\u0948\u0902', '\u092e\u0941\u091d\u0947', '\u0939\u092e', '\u0906\u092a',
   '\u0915\u094d\u092f\u093e', '\u0915\u0948\u0938\u0947', '\u0915\u094d\u092f\u094b\u0902', '\u0915\u092c', '\u0915\u0939\u093e\u0901', '\u0915\u0939\u093e\u0902',
@@ -118,7 +119,10 @@ async function findApprovedPhraseRule(message) {
   // Do not apply a learned action rule to questions, negations, or cancellations.
   if (/\b(?:not|no|dont|don't|never|cancel|stop|kya|kyun|kaise|batao|dikhao|can|could|should|how|what|why)\b/i.test(normalized) || /(?:नहीं|मत|क्यों|कैसे|क्या|रद्द)/u.test(String(message || ''))) return null;
   if (Date.now() >= ruleCache.expiresAt) {
-    const rules = await PhraseRule.find({ enabled: true }).select('phrase intent').lean().catch(() => []);
+    const canQueryRules = mongoose.connection.readyState === 1 || PhraseRule.find !== mongoose.Model.find;
+    const rules = canQueryRules
+      ? await PhraseRule.find({ enabled: true }).select('phrase intent').lean().catch(() => [])
+      : [];
     ruleCache = { rules, expiresAt: Date.now() + 10_000 };
   }
   const rules = ruleCache.rules;

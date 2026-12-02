@@ -11,17 +11,23 @@ async function validatedPhraseSignature(text, companyId) {
   const reviewableTerms = getReviewableTerms(text);
   let approvedCandidates = [];
   if (reviewableTerms.length) {
-    const existingRules = await PhraseRule.find({}).select('phrase').lean();
+    const canQueryRules = mongoose.connection.readyState === 1 || PhraseRule.find !== mongoose.Model.find;
+    const existingRules = canQueryRules
+      ? await PhraseRule.find({}).select('phrase').lean()
+      : [];
     const alreadyApproved = new Set(existingRules.flatMap(rule => normalizePhrase(rule.phrase).split(/\s+/)));
     approvedCandidates = reviewableTerms.filter(term => alreadyApproved.has(term));
     const needsReview = reviewableTerms.filter(term => !alreadyApproved.has(term));
     if (needsReview.length) {
       if (!companyId || !mongoose.Types.ObjectId.isValid(String(companyId))) return '';
-      const rows = await UnknownTermAnalytics.aggregate([
-        { $match: { company: new mongoose.Types.ObjectId(String(companyId)), term: { $in: needsReview } } },
-        { $group: { _id: '$term', count: { $sum: '$count' } } },
-        { $match: { count: { $gte: 3 } } },
-      ]);
+      const canQueryTerms = mongoose.connection.readyState === 1 || UnknownTermAnalytics.aggregate !== mongoose.Model.aggregate;
+      const rows = canQueryTerms
+        ? await UnknownTermAnalytics.aggregate([
+            { $match: { company: new mongoose.Types.ObjectId(String(companyId)), term: { $in: needsReview } } },
+            { $group: { _id: '$term', count: { $sum: '$count' } } },
+            { $match: { count: { $gte: 3 } } },
+          ])
+        : [];
       approvedCandidates.push(...rows.map(row => row._id));
     }
     if (reviewableTerms.some(term => !approvedCandidates.includes(term))) return '';

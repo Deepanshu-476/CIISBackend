@@ -315,37 +315,38 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     let seenSystemPrompt = '';
     let seenToolNames = [];
 
-    const res = await parseTaskRequest({
+    const res = await runPortalAgentTurn({
       req: adminReq,
       message: 'एक task बनाओ वो task Vansh test को assign करो',
-    }, {
-      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
-      companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
-      accessibleProjects: [{ _id: 'p1', projectName: 'Portal Rebuild' }],
-      accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
-      callGroqChatFn: async ({ messages, tools }) => {
-        seenSystemPrompt = messages[0].content;
-        seenToolNames = tools.map(t => t.function.name);
-        return {
-          content: '',
-          toolCalls: [{
-            id: 'call_assign_direct',
-            function: {
-              name: 'assign_task',
-              arguments: JSON.stringify({
-                title: 'Checking task',
-                assigneeNameOrEmail: 'Vansh Test',
-                confirmed: false,
-              }),
-            },
-          }],
-        };
+      deps: {
+        getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+        companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
+        accessibleProjects: [{ _id: 'p1', projectName: 'Portal Rebuild' }],
+        accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
+        callGroqChatFn: async ({ messages, tools }) => {
+          seenSystemPrompt = messages[0].content;
+          seenToolNames = tools.map(t => t.function.name);
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_assign_direct',
+              function: {
+                name: 'assign_task',
+                arguments: JSON.stringify({
+                  title: 'Checking task',
+                  assigneeNameOrEmail: 'Vansh Test',
+                  confirmed: false,
+                }),
+              },
+            }],
+          };
+        },
+        executeToolFn: async (_name, args) => ({
+          requiresConfirmation: true,
+          previewCard: 'Preview',
+          taskData: { ...args, confirmed: true },
+        }),
       },
-      executeToolFn: async (_name, args) => ({
-        requiresConfirmation: true,
-        previewCard: 'Preview',
-        taskData: { ...args, confirmed: true },
-      }),
     });
 
     assert.match(seenSystemPrompt, /Team Members: Vansh Test/);
