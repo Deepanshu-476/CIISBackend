@@ -1,8 +1,39 @@
+const mongoose = require('mongoose');
 const { parseRequestSchema } = require('../services/ai/aiSchemas');
 const { parseTaskRequest, parseProjectStatusChange } = require('../services/ai/taskAgentService');
 const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
 const { consumeSttBudget, getEmployeeTokenUsageSummary } = require('../middleware/aiTaskBudget');
+
+const sttEntityCache = new Map();
+const STT_ENTITY_CACHE_MS = 60000;
+
+async function getCompanySttEntityNames(companyCode) {
+  const code = String(companyCode || '').trim();
+  if (!code || mongoose.connection.readyState !== 1) return [];
+  const cached = sttEntityCache.get(code);
+  if (cached && cached.expiresAt > Date.now()) return cached.names;
+
+  try {
+    const User = mongoose.models.User || require('../models/User');
+    const Client = mongoose.models.Client || require('../HR-CDS/models/Client');
+    const ProjectMod = mongoose.models.Project || require('../HR-CDS/models/Project').Project;
+    const [users, projects, clients] = await Promise.all([
+      User.find({ companyCode: code, isActive: { $ne: false } }).select('name').limit(25).lean(),
+      ProjectMod.find({ companyCode: code, isActive: { $ne: false } }).select('projectName').limit(15).lean(),
+      Client.find({ companyCode: code }).select('client').limit(15).lean(),
+    ]);
+    const names = [
+      ...users.map(u => u.name),
+      ...projects.map(p => p.projectName),
+      ...clients.map(c => c.client),
+    ].filter(Boolean);
+    sttEntityCache.set(code, { names, expiresAt: Date.now() + STT_ENTITY_CACHE_MS });
+    return names;
+  } catch {
+    return [];
+  }
+}
 
 const emitTokenUsageUpdate = (user, tokenUsage) => {
   try {
@@ -165,12 +196,16 @@ exports.transcribe = async (req, res, deps = {}) => {
 
     const transcribeFn = (req?._deps && req._deps.transcribeAudio) || (deps && deps.transcribeAudio) || transcribeAudio;
     const consumeBudgetFn = (req?._deps && req._deps.consumeSttBudget) || (deps && deps.consumeSttBudget) || consumeSttBudget;
+    const entityNames = transcribeFn === transcribeAudio
+      ? await getCompanySttEntityNames(companyCode)
+      : [];
 
     const result = await transcribeFn(req.file.buffer, {
       mimetype: req.file.mimetype,
       originalname: req.file.originalname,
       size: req.file.size,
       language: req.body?.language || 'hi',
+      entityNames,
     });
 
     try {

@@ -89,6 +89,10 @@ const assetRequestSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'
   },
+  rejectedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  },
   returnRequestedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'

@@ -351,6 +351,90 @@ test('CIIS MCP Server Architecture, Security & Tool Gating Tests', async (t) => 
     }
   });
 
+  // 13. Regular Employee Sees & Works ONLY on Clients Where They Are Added as Member
+  await t.test('Execution & Security: Employee sees assigned member clients only and cannot access unassigned clients', async () => {
+    const Client = require('../HR-CDS/models/Client');
+    const ClientTask = require('../HR-CDS/models/ClientTask');
+
+    const memberClient = await Client.create({
+      client: '__MCP_Emp_Member_Client__',
+      company: '__MCP_Emp_Co__',
+      city: 'Delhi',
+      companyCode: empAuth.companyCode,
+      projectManager: [regularEmployee.email || regularEmployee.name],
+      services: ['SEO'],
+      email: 'secret-client@example.com',
+      phone: '9999999999',
+      status: 'Active'
+    });
+
+    const otherClient = await Client.create({
+      client: '__MCP_Unassigned_Client__',
+      company: '__MCP_Other_Co__',
+      city: 'Mumbai',
+      companyCode: empAuth.companyCode,
+      projectManager: ['__Someone_Else_Manager__'],
+      services: ['Design'],
+      status: 'Active'
+    });
+
+    try {
+      const empOverview = await executeTool('list_clients_overview', { search: '__MCP_' }, empAuth);
+      const returnedIds = empOverview.clients.map(c => String(c.id));
+      assert.ok(returnedIds.includes(String(memberClient._id)), 'Assigned member client must be visible to employee');
+      assert.strictEqual(returnedIds.includes(String(otherClient._id)), false, 'Unassigned client must remain hidden from employee');
+
+      const memberEntry = empOverview.clients.find(c => String(c.id) === String(memberClient._id));
+      assert.strictEqual(memberEntry.email, undefined, 'Employee overview must omit private client email');
+      assert.strictEqual(memberEntry.phone, undefined, 'Employee overview must omit private client phone');
+      assert.deepStrictEqual(memberEntry.services, ['SEO']);
+
+      // Unassigned client access must throw Permission Denied
+      await assert.rejects(
+        () => executeTool('list_client_tasks', { clientNameOrId: otherClient._id.toString() }, empAuth),
+        /Permission Denied/i
+      );
+      await assert.rejects(
+        () => executeTool('create_client_service_task', {
+          clientNameOrId: otherClient._id.toString(),
+          serviceName: 'Design',
+          title: 'Unauthorized Task',
+          confirmed: true
+        }, empAuth),
+        /Permission Denied/i
+      );
+
+      // Trying to assign a task on assigned client to someone else must fail for regular employee
+      await assert.rejects(
+        () => executeTool('create_client_service_task', {
+          clientNameOrId: memberClient._id.toString(),
+          serviceName: 'SEO',
+          title: 'Self Only Violation',
+          assigneeNameOrEmail: adminUser.email,
+          confirmed: true
+        }, empAuth),
+        /Permission Denied/i
+      );
+
+      // Creating task for self on assigned member client succeeds
+      const createdTask = await executeTool('create_client_service_task', {
+        clientNameOrId: memberClient._id.toString(),
+        serviceName: 'SEO',
+        title: '__MCP_Emp_Client_Task__',
+        confirmed: true
+      }, empAuth);
+      assert.strictEqual(createdTask.success, true);
+      assert.strictEqual(createdTask.task.client, '__MCP_Emp_Member_Client__');
+
+      const listed = await executeTool('list_client_tasks', { clientNameOrId: memberClient._id.toString() }, empAuth);
+      assert.strictEqual(listed.total, 1);
+      assert.strictEqual(listed.tasks[0].title, '__MCP_Emp_Client_Task__');
+    } finally {
+      await ClientTask.deleteMany({ clientId: { $in: [memberClient._id, otherClient._id] } });
+      await Client.deleteMany({ _id: { $in: [memberClient._id, otherClient._id] } });
+    }
+  });
+
   // Cleanup test API keys
   await ApiKey.deleteMany({ _id: { $in: [adminKeyDoc._id, empKeyDoc._id] } });
   await mongoose.disconnect();

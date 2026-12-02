@@ -1571,16 +1571,17 @@ exports.exportClientTasksReport = async (req, res) => {
 exports.exportProjectsMasterReport = async (req, res) => {
   try {
     const companyCode = getEffectiveCompanyCode(req);
+    const companyId = getEffectiveCompanyId(req);
     const format = String(req.query.format || 'xlsx').toLowerCase();
 
-    const filter = {
-      $or: [
-        { companyCode },
-        { company: getEffectiveCompanyId(req) }
-      ]
-    };
+    const companyFilters = [];
+    if (companyCode) companyFilters.push({ companyCode });
+    if (companyId && mongoose.isValidObjectId(companyId)) companyFilters.push({ company: companyId });
+    if (!companyFilters.length) return res.status(403).json({ success: false, message: 'Company information is required to export projects.' });
+    const filter = { $or: companyFilters };
 
     const projects = await Project.find(filter)
+      .select('projectName name status priority managers users startDate endDate createdAt tasks.status')
       .populate('managers', 'name email')
       .populate('users', 'name email employeeId')
       .sort({ createdAt: -1 })

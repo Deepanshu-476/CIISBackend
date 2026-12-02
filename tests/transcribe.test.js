@@ -364,4 +364,83 @@ describe('Groq Whisper Transcription Suite', () => {
       }
     );
   });
+
+  it('12. Auto mode retries with Hindi when Whisper detects Urdu/Arabic script and rejects persistent Urdu output', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
+
+    const seenLanguages = [];
+    const urduRetryFetch = async (_url, { body }) => {
+      const lang = body.get('language');
+      seenLanguages.push(lang || 'auto');
+      if (!lang) {
+        return Response.json({
+          text: 'دیکھتے رہو چکو چل رہا ہے کیا چل رہا ہے کیا نہیں',
+          language: 'ur',
+          duration: 3.1,
+          segments: [{ text: 'دیکھتے رہو چکو چل رہا ہے', no_speech_prob: 0.1, avg_logprob: -0.2, compression_ratio: 1.1 }],
+        });
+      }
+      return Response.json({
+        text: 'Dekhte raho kya chal raha hai kya nahi',
+        language: 'hi',
+        duration: 3.1,
+        segments: [{ text: 'Dekhte raho kya chal raha hai kya nahi', no_speech_prob: 0.1, avg_logprob: -0.2, compression_ratio: 1.1 }],
+      });
+    };
+
+    const recovered = await transcribeAudio(sampleWav, { language: 'auto' }, { fetchFn: urduRetryFetch });
+    assert.deepEqual(seenLanguages, ['auto', 'hi']);
+    assert.equal(recovered.text, 'Dekhte raho kya chal raha hai kya nahi');
+    assert.equal(recovered.language, 'hi');
+
+    const persistentUrduFetch = async () => Response.json({
+      text: 'دیکھتے رہو کیا چل رہا ہے',
+      language: 'ur',
+      duration: 2.0,
+      segments: [{ text: 'دیکھتے رہو کیا چل رہا ہے', no_speech_prob: 0.1, avg_logprob: -0.2, compression_ratio: 1.1 }],
+    });
+
+    await assert.rejects(
+      () => transcribeAudio(sampleWav, { language: 'auto' }, { fetchFn: persistentUrduFetch }),
+      (err) => {
+        assert.equal(err.code, 'STT_NO_SPEECH');
+        assert.match(err.message, /Awaaz saaf nahi aayi/);
+        return true;
+      }
+    );
+  });
+
+  it('13. Whisper prompt sent to Groq always stays within 896-character API cap', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
+
+    let capturedPrompt = '';
+    const checkPromptFetch = async (_url, { body }) => {
+      capturedPrompt = body.get('prompt') || '';
+      return Response.json({ text: 'task create karo', language: 'hi' });
+    };
+
+    await transcribeAudio(sampleWav, { language: 'auto' }, { fetchFn: checkPromptFetch });
+    assert.ok(capturedPrompt.length > 0 && capturedPrompt.length <= 896, `Prompt length ${capturedPrompt.length} exceeds 896`);
+
+    const oversized = 'A'.repeat(1200);
+    await transcribeAudio(sampleWav, { language: 'hi' }, { fetchFn: checkPromptFetch, prompt: oversized });
+    assert.ok(capturedPrompt.length <= 896, `Overridden prompt length ${capturedPrompt.length} exceeds 896`);
+  });
+
+  it('14. Dynamic Whisper prompt includes company entities <= 880 chars and repairs phonetic mishears', () => {
+    const { buildDynamicWhisperPrompt, repairTranscriptEntities } = require('../services/ai/transcribeService');
+    const prompt = buildDynamicWhisperPrompt(null, ['Vansh Test', 'Bloom and Blush', 'Portal Rebuild']);
+    assert.ok(prompt.length <= 880);
+    assert.match(prompt, /Vansh Test/);
+    assert.match(prompt, /Bloom and Blush/);
+
+    const repaired = repairTranscriptEntities('ek task Wansh text ko assign karo for Bloom n Blush', ['Vansh Test', 'Bloom and Blush']);
+    assert.equal(repaired, 'ek task Vansh Test ko assign karo for Bloom and Blush');
+
+    // Should never corrupt normal CRM words
+    const safeNormal = repairTranscriptEntities('task pending hai status completed kardo', ['Vansh Test']);
+    assert.equal(safeNormal, 'task pending hai status completed kardo');
+  });
 });

@@ -1096,7 +1096,7 @@ exports.getProjectById = async (req, res) => {
     // Run project metadata query and task aggregation in parallel
     const [project, aggResults] = await Promise.all([
       Project.findById(id)
-        .select('projectName description company companyCode branch users managers status startDate endDate priority pdfFile createdBy createdAt updatedAt')
+        .select('projectName description company companyCode branch users managers status startDate endDate priority pdfFile milestones createdBy createdAt updatedAt')
         .populate('users', PROJECT_USER_POPULATE_FIELDS)
         .populate('managers', PROJECT_USER_POPULATE_FIELDS)
         .populate('createdBy', PROJECT_USER_POPULATE_FIELDS)
@@ -1142,6 +1142,7 @@ exports.getProjectById = async (req, res) => {
                         {
                           $and: [
                             { $eq: [{ $toLower: { $ifNull: ["$$t.status", "pending"] } }, "pending"] },
+                            { $ne: [{ $ifNull: ["$$t.dueDate", null] }, null] },
                             { $lt: ["$$t.dueDate", now] }
                           ]
                         }
@@ -1180,6 +1181,15 @@ exports.getProjectById = async (req, res) => {
                         ["onhold", "on hold"]
                       ]
                     }
+                  }
+                }
+              },
+              reopenedTasks: {
+                $size: {
+                  $filter: {
+                    input: { $ifNull: ["$tasks", []] },
+                    as: "t",
+                    cond: { $in: [{ $toLower: { $ifNull: ["$$t.status", "pending"] } }, ["reopen", "re-open", "reopened"]] }
                   }
                 }
               },
@@ -1413,6 +1423,7 @@ exports.getProjectById = async (req, res) => {
         inProgressTasks: 0,
         overdueTasks: 0,
         onHoldTasks: 0,
+        reopenedTasks: 0,
         cancelledTasks: 0,
         unassignedTasks: 0,
         progress: 0,
@@ -3311,6 +3322,37 @@ exports.updateProjectManagers = async (req, res) => {
 // ---------------------------------------------------------------------------
 // Project end date and closing ("Set new date" / "Close when done")
 // ---------------------------------------------------------------------------
+
+const milestoneManager = async (req, res) => {
+  const project = await Project.findById(req.params.id).select('company companyCode users managers createdBy milestones');
+  if (!project) { res.status(404).json({ message: 'Project not found' }); return null; }
+  const allowed = projectBelongsToUserCompany(project, req.user) && (isProjectAdmin(req.user) || idsEqual(project.createdBy, req.user.id) || (project.managers || []).some(m => idsEqual(m, req.user.id)) || await hasCompanyTaskWriteGrant(req).catch(() => false));
+  if (!allowed) { res.status(403).json({ message: 'Only a project manager can update milestones.' }); return null; }
+  return project;
+};
+
+exports.addMilestone = async (req, res) => {
+  try {
+    const title = String(req.body?.title || '').trim();
+    if (!title || title.length > 120) return res.status(400).json({ message: 'Enter a milestone title (up to 120 characters).' });
+    const project = await milestoneManager(req, res);
+    if (!project) return;
+    const milestone = { _id: new mongoose.Types.ObjectId(), title, completed: false, createdAt: new Date() };
+    await Project.updateOne({ _id: project._id }, { $push: { milestones: milestone } });
+    return res.status(201).json({ milestone });
+  } catch (error) { return res.status(500).json({ message: 'Could not add milestone.' }); }
+};
+
+exports.updateMilestone = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.milestoneId) || typeof req.body?.completed !== 'boolean') return res.status(400).json({ message: 'Invalid milestone update.' });
+    const project = await milestoneManager(req, res);
+    if (!project) return;
+    const result = await Project.updateOne({ _id: project._id, 'milestones._id': req.params.milestoneId }, { $set: { 'milestones.$.completed': req.body.completed } });
+    if (!result.matchedCount) return res.status(404).json({ message: 'Milestone not found.' });
+    return res.json({ success: true });
+  } catch (error) { return res.status(500).json({ message: 'Could not update milestone.' }); }
+};
 
 exports.updateProjectSchedule = async (req, res) => {
   try {

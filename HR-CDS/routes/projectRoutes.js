@@ -43,6 +43,8 @@ router.put("/:id", protect, [
 router.delete("/:id", protect, projectController.deleteProject);
 // End date / close project from the project page.
 router.patch("/:id/schedule", protect, projectController.updateProjectSchedule);
+router.post("/:id/milestones", protect, projectController.addMilestone);
+router.patch("/:id/milestones/:milestoneId", protect, projectController.updateMilestone);
 // Set / change / remove the project manager from the project page.
 router.patch("/:id/managers", protect, projectController.updateProjectManagers);
 
