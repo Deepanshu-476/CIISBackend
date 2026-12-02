@@ -112,6 +112,13 @@ const TaskSchema = new Schema(
     // When a user last changed the status; the task list shows the task on this day.
     statusChangedAt: { type: Date, default: null },
     priority: { type: String, enum: PRIORITY_LEVELS, default: "medium" },
+    effortSize: { type: String, enum: ['small', 'medium', 'large'], default: null },
+    qualityReviews: [{
+      outcome: { type: String, enum: ['pass', 'needs-rework'], required: true },
+      reviewedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+      reviewedAt: { type: Date, default: Date.now },
+      note: { type: String, trim: true, maxlength: 500, default: '' },
+    }],
     status: { type: String, enum: TASK_STATUS, default: "pending" },
     pdfFile: {
       filename: String,

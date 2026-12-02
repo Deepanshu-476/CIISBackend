@@ -110,6 +110,7 @@ const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler'
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
 const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
 const { detectUserIntent, normalizeTranscript } = require('./sttNormalizer');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 const User = require('../../models/User');
 const Department = require('../../models/Department');
 const SidebarConfig = require('../../models/SidebarConfig');
@@ -10286,6 +10287,18 @@ const lastAskedField = currentDraft.asked.length > 0
       ? (labels.length === 2 ? `${labels[0]} and ${labels[1]}` : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`)
       : (labels.length === 2 ? `${labels[0]} aur ${labels[1]}` : `${labels.slice(0, -1).join(', ')} aur ${labels[labels.length - 1]}`);
 
+    const englishLabelMap = {
+      project: 'Project',
+      naam: 'Title',
+      description: 'Description',
+      priority: 'Priority',
+      status: 'Status',
+      'due date': 'Due date',
+      assignee: 'Assignee',
+      reminder: 'Reminder',
+      checkpoints: 'Checkpoints',
+    };
+
     const hindiLabelMap = {
       project: 'प्रोजेक्ट',
       naam: 'नाम',
@@ -10298,18 +10311,18 @@ const lastAskedField = currentDraft.asked.length > 0
       checkpoints: 'चेकपॉइंट्स',
     };
 
+    const formatEnglishSummaryLines = () => newlyExtracted.map((item) => {
+      const lbl = englishLabelMap[item.label] || (item.label.charAt(0).toUpperCase() + item.label.slice(1));
+      const cleanDisplay = transliterateDevanagariToHinglish(String(item.display || ''));
+      return `• **${lbl}**: ${cleanDisplay}`;
+    }).join('\n');
+
     if (isEnUser) {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = item.label === 'naam' ? 'Title' : (item.label.charAt(0).toUpperCase() + item.label.slice(1));
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Got it! I have noted the details:\n${summaryLines}\n\n`;
       speechPrefix = `Got it! Noted ${joinedLabels}. `;
     } else {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = hindiLabelMap[item.label] || item.label;
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Samajh gaya! Maine ye details note kar li hain:\n${summaryLines}\n\n`;
       const speechLabels = newlyExtracted.map((item) => hindiLabelMap[item.label] || item.label);
       const joinedSpeechLabels = speechLabels.length === 2
@@ -12835,7 +12848,7 @@ const lastAskedField = currentDraft.asked.length > 0
     success: true,
     status: 'ready',
     field: 'ready',
-    reply: finalReply,
+    reply: transliterateDevanagariToHinglish(finalReply),
     speech: finalSpeech,
     speakText: finalReply ? finalReply.split('\n')[0] : (userLang === 'en' ? 'Draft is ready.' : 'Draft taiyar hai.'),
     speakTextHi: userLang === 'en' ? null : (currentDraft.intent === 'create_client' ? `Client "${currentDraft.client}" का Draft तैयार है। क्या मैं create कर दूं?` : (finalSpeech || 'Draft तैयार है।')),

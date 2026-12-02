@@ -15,6 +15,7 @@
 
 const path = require('path');
 const { executeWithGroqFallback, getGroqApiKeys, getActiveSttModelName } = require('./groqKeyManager');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 const GROQ_AUDIO_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 const DEFAULT_MODEL = 'whisper-large-v3';
 
@@ -568,7 +569,8 @@ async function transcribeAudio(audioBuffer, options = {}, deps = {}) {
 
     // Check: Text sanity filter (repeated chars > 6, token repetition > 4, prompt leaks)
     const sanitizedText = sanitizeTranscript(effectiveText || rawText);
-    const repairedText = repairTranscriptEntities(sanitizedText, options.entityNames);
+    const hinglishText = transliterateDevanagariToHinglish(sanitizedText);
+    const repairedText = repairTranscriptEntities(hinglishText, options.entityNames);
 
     return {
       text: repairedText,

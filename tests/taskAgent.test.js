@@ -12,6 +12,9 @@ const { DEFAULT_MODEL } = require('../services/ai/llm');
 const { resolveAssignee } = require('../services/ai/assigneeResolver');
 const { parseTask } = require('../controllers/aiController');
 const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle } = require('../services/ai/hinglishParser');
+const { transcribeAudio } = require('../services/ai/transcribeService');
+const { runPortalAgentTurn } = require('../services/ai/agentOrchestrator');
+const { DEVANAGARI_RE } = require('../services/ai/devanagariToHinglish');
 const Task = require('../HR-CDS/models/Task');
 
 describe('AI Task Agent Suite', () => {
@@ -1715,6 +1718,84 @@ describe('AI Task Agent Suite', () => {
       assert.equal(res.status, 'cancelled', `Expected "${msg}" to cancel draft cleanly`);
       assert.equal(res.intent?.type, 'cancel');
     }
+  });
+
+  it('transcribeAudio converts Devanagari Whisper transcript into clean Roman Hinglish', async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        text: 'मेरा टास्क बना दो प्रायोरिटी हाई स्टेटस पेंडिंग आज शाम ५ बजे।',
+        duration: 2.5,
+        language: 'hi',
+      }),
+    });
+
+    const result = await transcribeAudio(
+      Buffer.alloc(256, 1),
+      {
+        language: 'hi',
+        mimetype: 'audio/webm',
+        originalname: 'voice.webm',
+        company: { aiApiKeySource: 'client', customGroqApiKey: 'gsk-test-mock-key' },
+      },
+      { fetchFn: mockFetch, apiKey: 'gsk-test-mock-key' }
+    );
+
+    assert.equal(DEVANAGARI_RE.test(result.text), false, `Expected zero Devanagari in "${result.text}"`);
+    assert.match(result.text, /\btask\b/i);
+    assert.match(result.text, /\bpriority\b/i);
+    assert.match(result.text, /\bhigh\b/i);
+    assert.match(result.text, /\bstatus\b/i);
+    assert.match(result.text, /\bpending\b/i);
+    assert.match(result.text, /\b5 baje\b/i);
+  });
+
+  it('parseTaskRequest keeps visible field labels strictly in English even in Hindi/Hinglish mode', async () => {
+    const res = await parseTaskRequest({
+      req: mockReq,
+      message: 'mera task testing bug fix priority medium status pending reminder nahi',
+      language: 'hi',
+      draft: {
+        intent: 'self_task',
+        taskFor: 'self',
+        wantsOthers: false,
+        title: 'Testing bug fix',
+        asked: ['title'],
+        skipped: [],
+      },
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      companyUsers: [],
+    });
+
+    assert.equal(DEVANAGARI_RE.test(res.reply), false, `Expected zero Devanagari in reply: ${res.reply}`);
+    assert.match(res.reply, /\*\*Priority\*\*/);
+    assert.match(res.reply, /\*\*Status\*\*/);
+    assert.match(res.reply, /\*\*Reminder\*\*/);
+    assert.doesNotMatch(res.reply, /प्रायोरिटी|स्टेटस|रिमाइंडर/);
+  });
+
+  it('runPortalAgentTurn converts Devanagari LLM output into Roman Hinglish', async () => {
+    const turn = await runPortalAgentTurn({
+      message: 'aaj ke tasks dikhao',
+      req: mockReq,
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'आज के सभी टास्क कम्प्लीट हैं। • **प्रायोरिटी**: हाई',
+          toolCalls: [],
+          usage: { total_tokens: 42 },
+        }),
+      },
+    });
+
+    assert.ok(turn);
+    assert.equal(DEVANAGARI_RE.test(turn.reply), false, `Expected zero Devanagari in LLM reply: ${turn.reply}`);
+    assert.match(turn.reply, /\bpriority\b/i);
+    assert.match(turn.reply, /\bhigh\b/i);
   });
 });
 

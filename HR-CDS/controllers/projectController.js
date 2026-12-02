@@ -14,6 +14,7 @@ const notifyDirectUsers = async options => {
 const { enqueueCompletionJob, enqueueBackgroundJob } = require("../utils/backgroundJobQueue");
 const { sendEmail } = require("../../utils/sendEmail");
 const { normalizeTaskReminderSettings } = require("../utils/taskReminderSettings");
+const { requireEffortSize, normalizeEffortSize } = require("../utils/taskEffort");
 const User = require("../../models/User");
 const Branch = require("../../models/Branch");
 const mongoose = require("mongoose");
@@ -1899,6 +1900,7 @@ exports.addTask = async (req, res) => {
 
       const { id } = req.params;
       const { title, description, assignedTo, dueDate, priority, status, checkpoints } = req.body;
+      const effortSize = normalizeEffortSize(req.body.effortSize) || null;
 
       // Only what the access check and the response need: a big project (hundreds of tasks,
       // thousands of notifications) is megabytes, and reading all of it took ~16s per request.
@@ -1968,6 +1970,7 @@ exports.addTask = async (req, res) => {
         mentions: require("../utils/projectChatEvents").ids(parseMentionIds(req.body.mentions)),
         description: description?.trim() || "",
         priority: priority?.toLowerCase(),
+        effortSize,
         status: status?.toLowerCase() || 'pending',
         checkpoints: parseTaskCheckpoints(checkpoints),
         reminderSettings: normalizeTaskReminderSettings(req.body),
@@ -2220,6 +2223,12 @@ exports.updateTask = async (req, res) => {
 
       if (key === 'priority' || key === 'status') {
         if (updateData[key]) task[key] = updateData[key].toLowerCase();
+        return;
+      }
+
+      if (key === 'effortSize') {
+        const effortSize = normalizeEffortSize(updateData[key]);
+        if (effortSize) task.effortSize = effortSize;
         return;
       }
 

@@ -166,6 +166,13 @@ const taskSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
     },
+    effortSize: { type: String, enum: ['small', 'medium', 'large'], default: null },
+    qualityReviews: [{
+      outcome: { type: String, enum: ['pass', 'needs-rework'], required: true },
+      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+      reviewedAt: { type: Date, default: Date.now },
+      note: { type: String, trim: true, maxlength: 500, default: '' },
+    }],
 
 
 

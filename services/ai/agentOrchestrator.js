@@ -12,6 +12,7 @@ const { getAvailableTools, executeTool } = require('../../mcp/tools');
 const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
 const { getModelName } = require('./llm');
 const { parseHinglishSlots } = require('./hinglishParser');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 
 const MAX_TOOL_ITERATIONS = 4;
 const MAX_HISTORY_TURNS = 8;
@@ -646,7 +647,12 @@ Core Instructions:
 4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
    - For direct follow-up questions about the chat ("kya task ban gaya?", "what happened just now?"), check the recent conversation history first and answer directly without dumping a long list unless the user asks for a list.
    - For listing tasks/clients/projects, pass concise filters (e.g. search/limit: 10) instead of fetching everything, then answer cleanly matching ONLY what the user asked.
-   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Hinglish'} with clean bullet points.`;
+   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Roman Hinglish (Latin alphabet ONLY — NEVER output Devanagari/Hindi script)'} with clean bullet points. Always keep all portal/task field labels strictly in English (e.g. Title, Description, Priority, Status, Due Date, Assignee, Reminder, Checkpoints, Project).
+5. Employee performance questions:
+   - Always call get_employee_performance (it returns score, attendance, previous period comparison, AND current.taskSignals with every task's title, description, activeTrackedHours, elapsedTurnaroundHours, checkpoints, and deadline status).
+   - Use YOUR FULL ANALYTICAL BRAIN — never give generic robotic bullets! Read each task's title + description to judge its real complexity and typical completion time, then compare against how much time the employee actually took (activeTrackedHours / elapsedTurnaroundHours), the full-day task flow, and attendance (present/late/halfDay/absent, excluding approved leaves/holidays/week-offs).
+   - Explicitly praise specific named tasks completed fast or well before deadline.
+   - For any task taking noticeably longer than normal OR still in-progress/overdue, give crisp, senior-level practical coaching naming that task: e.g. mention roughly what that kind of task normally takes vs time already spent, suggest logging extra mid-task additions as Checkpoints or splitting them into a New Task so performance isn't penalized, and suggest taking a quick push/help from a senior if stuck on an issue. Keep suggestions tight, specific, and grounded strictly in returned metrics.`;
 
   const rawHistory = Array.isArray(history) && history.length > 0
     ? history
@@ -696,8 +702,9 @@ Core Instructions:
 
     const toolCalls = Array.isArray(llmRes.toolCalls) ? llmRes.toolCalls : [];
     if (toolCalls.length === 0) {
-      const replyText = String(llmRes.content || '').trim();
-      if (!replyText) return null;
+      const rawReplyText = String(llmRes.content || '').trim();
+      if (!rawReplyText) return null;
+      const replyText = transliterateDevanagariToHinglish(rawReplyText);
 
       const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
       const updatedTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
