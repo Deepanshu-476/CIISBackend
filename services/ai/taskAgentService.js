@@ -3824,6 +3824,84 @@ function getPermissionDeniedReply(intent, allowedIntents = ['self_task'], user =
 const tenantMetaCache = new Map();
 const TENANT_CACHE_TTL_MS = 60 * 1000;
 
+function isTaskCreationStatusQuery(message = '') {
+  const text = String(message || '').trim().toLowerCase().replace(/[?!।]+$/g, '').replace(/\s+/g, ' ');
+  if (!text || text.length > 180) return false;
+  return /^(?:kya\s+)?(?:maine\s+)?(?:task|kaam)\s+(?:ban\s+gaya|bana\s+diya|create\s+ho\s+gaya|created\s+ho\s+gaya|ban\s+chuka|create\s+kar\s+diya)(?:\s+(?:hai|tha|kya|na))?$/.test(text) ||
+    /^(?:task|kaam)\s+(?:banaya|bana|ho\s+gaya|create\s+kiya|save\s+hua)(?:\s+(?:hai|tha|kya|na))?$/.test(text) ||
+    /^(?:did\s+you|have\s+you)\s+(?:create|make)\s+(?:the\s+)?(?:task|work)(?:\s+(?:already|yet))?$/.test(text) ||
+    /^(?:is|was|did)\s+(?:the\s+)?(?:task|work)\s+(?:created|made|saved)(?:\s+already)?$/.test(text) ||
+    /^(?:क्या\s*)?(?:टास्क|काम)\s+(?:बन\s+गया|बना\s+दिया|बन\s+चुका|बनाया|बनाया\s+गया|क्रिएट\s+किया)(?:\s+है)?$/.test(text);
+}
+
+async function verifyCreatedTaskReceipt(receipt, req, deps = {}) {
+  const userId = req?.user?._id || req?.user?.id;
+  const companyCode = String(req?.user?.companyCode || req?.user?.company?.companyCode || '').trim().toUpperCase();
+  const id = String(receipt?.id || '').trim();
+  if (!userId || !companyCode || !mongoose.Types.ObjectId.isValid(id)) return null;
+  const taskType = ['task', 'project_task', 'client_task'].includes(receipt?.taskType) ? receipt.taskType : null;
+  if (!taskType) return null;
+
+  try {
+    if (taskType === 'task') {
+      const TaskModel = deps.Task || mongoose.models.Task || require('../../HR-CDS/models/Task');
+      return await TaskModel.findOne({ _id: id, companyCode, createdBy: userId })
+        .select('title overallStatus status')
+        .lean();
+    }
+    if (taskType === 'project_task') {
+      const ProjectModel = deps.Project || mongoose.models.Project || DefaultProjectModel;
+      const userScope = { $or: [
+        { createdBy: userId }, { managers: userId }, { users: userId },
+        { 'tasks.createdBy': userId }, { 'tasks.assignedTo': userId }, { 'tasks.assignedUsers': userId },
+      ] };
+      const project = await ProjectModel.findOne({ companyCode, 'tasks._id': id, ...userScope })
+        .select('tasks')
+        .lean();
+      return project?.tasks?.find(task => String(task?._id) === id) || null;
+    }
+
+    const ClientTaskModel = deps.ClientTask || mongoose.models.ClientTask || ClientTask;
+    const task = await ClientTaskModel.findOne({
+      _id: id,
+      $or: [
+        { assigneeId: userId },
+        { activityLogs: { $elemMatch: { action: 'created', user: userId } } },
+      ],
+    }).select('name status clientId').lean();
+    if (!task?.clientId) return null;
+    const ClientModel = deps.Client || mongoose.models.Client || Client;
+    const client = await ClientModel.findOne({ _id: task.clientId, companyCode }).select('_id').lean();
+    return client ? task : null;
+  } catch (error) {
+    console.warn('[AI] Could not verify task receipt:', error?.message || error);
+    return null;
+  }
+}
+
+async function answerTaskCreationStatus(receipt, req, message, language, deps = {}) {
+  const task = receipt ? await verifyCreatedTaskReceipt(receipt, req, deps) : null;
+  const isEn = language === 'en' || (!language && /^(did|is|was)\b/i.test(String(message || '').trim()));
+  const title = String(task?.title || task?.name || receipt?.title || 'task').slice(0, 200);
+  const status = task?.overallStatus || task?.status || 'pending';
+  const reply = task
+    ? (isEn ? `Yes, “${title}” was created successfully. Current status: ${status}.` : `Haan, “${title}” task ban gaya hai. Abhi status: ${status}.`)
+    : (isEn ? 'I could not verify the last task for this chat, so I have not created anything new. Please check Task Management.' : 'Is chat ka pichhla task verify nahi ho paya, isliye maine koi naya task create nahi kiya. Task Management mein check karein.');
+  return {
+    success: true,
+    status: 'open',
+    field: 'task_creation_status',
+    reply,
+    speech: reply,
+    speakText: reply,
+    draft: null,
+    chips: [],
+    taskUpdated: false,
+    language: isEn ? 'en' : 'hinglish',
+    meta: { model: 'local', agentic: false, verifiedTask: Boolean(task) },
+  };
+}
+
 function getCachedTenantMeta(key) {
   const entry = tenantMetaCache.get(key);
   if (entry && (Date.now() - entry.ts < TENANT_CACHE_TTL_MS)) {
@@ -3849,6 +3927,7 @@ async function parseTaskRequest({
   draft = {},
   pick = null,
   action = null,
+  lastCreatedTask = null,
 }, deps = {}) {
   const reqUser = req?.user;
   const isPrivileged = reqUser && (
@@ -3868,6 +3947,10 @@ async function parseTaskRequest({
       draft: null,
       chips: [],
     };
+  }
+
+  if (!action && !pick && isTaskCreationStatusQuery(message)) {
+    return answerTaskCreationStatus(lastCreatedTask, req, message, language || draft?.language, deps);
   }
 
   const now = deps.now instanceof Date ? deps.now : new Date();
@@ -12772,6 +12855,8 @@ const lastAskedField = currentDraft.asked.length > 0
 
 module.exports = {
   parseTaskRequest,
+  isTaskCreationStatusQuery,
+  verifyCreatedTaskReceipt,
   parseProjectStatusChange,
   formatHumanIstDate,
   formatAssigneeLabel,

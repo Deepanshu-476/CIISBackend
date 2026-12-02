@@ -320,6 +320,11 @@ const parseRequestSchema = z.object({
   pick: pickInputSchema.nullish(),
   action: actionSchema.nullish(),
   allowedIntents: z.array(z.string()).nullish(),
+  lastCreatedTask: z.object({
+    id: z.string().trim().max(64),
+    taskType: z.enum(['task', 'project_task', 'client_task']),
+    title: z.string().trim().max(200).optional(),
+  }).strict().nullish(),
 }).refine(data => data.message || data.action || data.pick, {
   message: 'Either message, action or pick must be provided',
 });

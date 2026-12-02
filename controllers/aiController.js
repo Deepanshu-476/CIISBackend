@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const { parseRequestSchema } = require('../services/ai/aiSchemas');
-const { parseTaskRequest, parseProjectStatusChange } = require('../services/ai/taskAgentService');
+const { parseTaskRequest, parseProjectStatusChange, isTaskCreationStatusQuery } = require('../services/ai/taskAgentService');
 const { hasLLM } = require('../services/ai/llm');
 const { transcribeAudio } = require('../services/ai/transcribeService');
 const { recordTurn: recordAiAnalytics } = require('../services/ai/aiAssistantAnalytics');
@@ -69,10 +69,10 @@ exports.parseTask = async (req, res, deps = {}) => {
       });
     }
 
-    const { message, language, draft, pick, action } = validation.data;
+    const { message, language, draft, pick, action, lastCreatedTask } = validation.data;
 
     // Verify LLM provider is configured if free-text message extraction is needed
-    if (!action && message && !parseProjectStatusChange(message)) {
+    if (!action && message && !parseProjectStatusChange(message) && !isTaskCreationStatusQuery(message)) {
       hasLLM();
     }
 
@@ -84,6 +84,7 @@ exports.parseTask = async (req, res, deps = {}) => {
       draft,
       pick,
       action,
+      lastCreatedTask,
     }, activeDeps);
 
     const analyticsEntityNames = await getCompanySttEntityNames(companyCode);
