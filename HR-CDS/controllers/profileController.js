@@ -20,6 +20,15 @@ exports.getUserProfile = async (req, res) => {
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
+    // An admin may read profiles of their own company only.
+    if (requestedUserId !== loggedInUser._id.toString()) {
+      const companyOf = (value) => String(value?._id || value || '');
+      const targetCompany = companyOf(user.company);
+      const viewerCompany = companyOf(loggedInUser.company);
+      if (!targetCompany || !viewerCompany || targetCompany !== viewerCompany) {
+        return res.status(403).json({ success: false, message: 'Unauthorized access' });
+      }
+    }
 
     const userObj = user.toObject();
 
