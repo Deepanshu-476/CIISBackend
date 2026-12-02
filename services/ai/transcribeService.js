@@ -23,7 +23,7 @@ const ARABIC_URDU_SCRIPT_REGEX = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70
 // Context prompts conditioned on selected language to guide Whisper to transcribe in clean Roman Hinglish/English
 const MAX_WHISPER_PROMPT_CHARS = 880;
 const CRM_COMMON_NAMES = 'Kanika Rana, Vansh Gupta, Vanshika Kansal, Ashutosh Rai, Pawan, Himanshu, Test Admin, Aarav Sharma, Rohan Mehta, Deepanshu';
-const HINGLISH_CRM_PROMPT = `Transcribe the spoken words exactly. For Hindi/Hinglish, prefer Roman Hinglish; keep English words, names, and task titles unchanged. Do not translate, summarize, or omit assignment instructions. CIIS Portal Tasks & Projects: create personal task, client task, naya task banao, create new project, testing of portal, brand launch, change status to completed, kya chal raha hai, assign task to Vansh, members: ${CRM_COMMON_NAMES}, status in-progress, pending, completed, high priority, aaj se, kal se, deadline, description, checkpoints.`;
+const HINGLISH_CRM_PROMPT = `Transcribe the spoken words exactly. For Hindi/Hinglish, prefer Roman Hinglish; keep English words, names, and task titles unchanged. Do not translate, summarize, or omit assignment instructions. CIIS Portal Tasks & Projects: create personal task, client task, naya task banao, create new project, testing of portal, brand launch, change status to completed, kya chal raha hai, assign task to Vansh, members: ${CRM_COMMON_NAMES}, status in-progress, pending, completed, high priority, aaj shaam saat baje, aaj subah, kal shaam 6 baje, aaj se, kal se, deadline, description, checkpoints.`;
 const HINDI_PROMPT = HINGLISH_CRM_PROMPT;
 const ENGLISH_PROMPT = `CIIS CRM task and project management, create task, create new project, project name, project description, testing of portal, brand launch, web development, assign task to Vansh, members: ${CRM_COMMON_NAMES}, deadline, status in-progress, pending, completed, high priority, from today, from tomorrow, start date, end date, completion date, review, client meeting.`;
 const BILINGUAL_PROMPT = HINGLISH_CRM_PROMPT;
@@ -218,6 +218,9 @@ function sanitizeTranscript(rawText) {
     .replace(/\bblond\s+lush\b/gi, 'Brand Launch')
     .replace(/\bblond\s+launch\b/gi, 'Brand Launch')
     .replace(/\btesting\s+of\s+bottle\b/gi, 'Testing of portal')
+    .replace(/\baasham\s+satpriji\b/gi, 'aaj shaam 7 baje')
+    .replace(/\baasham\s+(?:saat|sat)\s*baje\b/gi, 'aaj shaam 7 baje')
+    .replace(/\baasham\b(?=\s*(?:\d|sat|saat|chheh|chhe|aath|nau|das|baje))/gi, 'aaj shaam')
     .replace(/^from\s+july[.!?]?$/gi, 'From today')
     .replace(/\bfrom\s+july\b(?!\s+\d{1,4})/gi, 'from today');
   if (text.toLowerCase() === HINDI_PROMPT.toLowerCase().trim() ||

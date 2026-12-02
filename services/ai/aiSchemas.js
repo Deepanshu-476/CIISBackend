@@ -320,6 +320,10 @@ const parseRequestSchema = z.object({
   pick: pickInputSchema.nullish(),
   action: actionSchema.nullish(),
   allowedIntents: z.array(z.string()).nullish(),
+  history: z.array(z.object({
+    role: z.string(),
+    content: z.string().max(1500),
+  })).max(20).nullish(),
   lastCreatedTask: z.object({
     id: z.string().trim().max(64),
     taskType: z.enum(['task', 'project_task', 'client_task']),
