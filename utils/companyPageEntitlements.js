@@ -54,6 +54,8 @@ const matchesPage = (keys, page) => {
   // Client Services is a dialog inside Client Management. Keep its existing
   // action grants while deriving subscription eligibility from its parent.
   if (path === 'client-services') return keys.has('emp-client');
+  // Client Plans belongs to Client Management, same as Client Services.
+  if (path === 'client-plans') return keys.has('client-plans') || keys.has('emp-client');
   if (path === 'company-all-task/tasks') {
     return keys.has('company-all-task') || keys.has('company-all-task/tasks') || keys.has('company-all-task-tasks');
   }

@@ -33,7 +33,8 @@ const {
   markClientReceiptPaymentDone,
   deleteClientReceipt,
   getClientDashboardOverview,
-  getClientDashboardStats
+  getClientDashboardStats,
+  internal: { collectProjectMembers }
 } = require('../controllers/clientController');
 
 const multer = require('multer');
@@ -109,12 +110,41 @@ router.get('/portal-companies', async (req, res, next) => {
     if (additionalClientIds.length) queryOr.push({ _id: { $in: additionalClientIds } });
     if (name) queryOr.push({ client: new RegExp('^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i'), companyCode });
 
+    const User = require('../../models/User');
     const companies = await Client.find({ $or: queryOr })
-      .select('_id client company companyCode companyLogo status services subscription email phone city branch userId updatedAt')
+      .select('_id client company companyCode companyLogo status services subscription plan subscriptionPrice subscriptionEndDate paymentReceipts dueInvoices email phone city state country pincode address industry gst pan website branch userId projectManager createdAt updatedAt')
       .sort({ status: 1, updatedAt: -1 })
       .lean();
 
-    return res.json({ success: true, data: companies });
+    const companyCodes = [...new Set(companies.map(c => String(c.companyCode || '').trim().toUpperCase()).filter(Boolean))];
+    const companyUsers = companyCodes.length
+      ? await User.find({
+          companyCode: { $in: companyCodes },
+          isActive: true,
+          companyRole: { $not: /^client$/i },
+        })
+          .select('_id name fullName employeeName email employeeEmail phone role companyRole jobRole jobRoleName designation companyCode')
+          .lean()
+      : [];
+
+    const usersByCompanyCode = companyUsers.reduce((acc, u) => {
+      const code = String(u.companyCode || '').trim().toUpperCase();
+      if (!code) return acc;
+      if (!acc.has(code)) acc.set(code, []);
+      acc.get(code).push(u);
+      return acc;
+    }, new Map());
+
+    const enrichedCompanies = companies.map(companyDoc => {
+      const code = String(companyDoc.companyCode || '').trim().toUpperCase();
+      const usersForCompany = usersByCompanyCode.get(code) || [];
+      return {
+        ...companyDoc,
+        projectManagers: collectProjectMembers(companyDoc, usersForCompany),
+      };
+    });
+
+    return res.json({ success: true, data: enrichedCompanies });
   } catch (error) {
     next(error);
   }
@@ -227,6 +257,66 @@ router.get('/client/:clientId/receipt/:receiptId', async (req, res) => {
 
 
 
+
+// Client notes (Clients audit bug 10): the Notes tab said "No notes added yet." with no way to add one.
+const noteCompanyCode = req => String(req.user?.companyCode || req.user?.company?.companyCode || '').trim().toUpperCase();
+const loadNoteClient = async (req, res) => {
+  const Client = require('../models/Client');
+  const mongoose = require('mongoose');
+  const { isClientLogin } = require('../../middleware/pageAccess');
+  if (isClientLogin(req.user)) {
+    res.status(403).json({ success: false, message: 'Client logins cannot manage internal notes.' });
+    return null;
+  }
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    res.status(400).json({ success: false, message: 'Invalid client id' });
+    return null;
+  }
+  const client = await Client.findById(req.params.id).select('companyCode noteEntries');
+  if (!client || (noteCompanyCode(req) && String(client.companyCode || '').trim().toUpperCase() !== noteCompanyCode(req))) {
+    res.status(404).json({ success: false, message: 'Client not found' });
+    return null;
+  }
+  return client;
+};
+
+router.get('/:id/notes', async (req, res, next) => {
+  try {
+    const client = await loadNoteClient(req, res);
+    if (!client) return undefined;
+    const notes = [...(client.noteEntries || [])].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return res.json({ success: true, data: notes });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+router.post('/:id/notes', async (req, res, next) => {
+  try {
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ success: false, message: 'Note text is required' });
+    if (text.length > 2000) return res.status(400).json({ success: false, message: 'Note cannot exceed 2000 characters' });
+    let followUpAt = null;
+    if (req.body?.followUpAt) {
+      followUpAt = new Date(req.body.followUpAt);
+      if (Number.isNaN(followUpAt.getTime())) return res.status(400).json({ success: false, message: 'Invalid follow-up date' });
+    }
+    const client = await loadNoteClient(req, res);
+    if (!client) return undefined;
+    client.noteEntries.push({
+      text,
+      authorId: req.user?._id || req.user?.id,
+      authorName: req.user?.name || '',
+      followUpAt,
+      createdAt: new Date(),
+    });
+    await client.save({ validateModifiedOnly: true });
+    const note = client.noteEntries[client.noteEntries.length - 1];
+    return res.status(201).json({ success: true, data: note });
+  } catch (error) {
+    return next(error);
+  }
+});
 
 router.get('/:id', getClientById);
 router.put('/:id', updateClient);

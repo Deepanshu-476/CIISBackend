@@ -12,6 +12,33 @@ const { sendNotification, notifyCompanyOwners } = require('../../HR-CDS/utils/no
 const {notifyPageUsers, notifyDirectUsers} = require('../utils/systemNotificationService');
 const { sendEmail } = require('../../utils/sendEmail');
 const { scopedUserIds } = require('../../utils/branchScope');
+const { invalidateCache } = require('../../utils/inMemoryCache');
+const { clearOverviewCache } = require('./dashboardOverviewController');
+
+const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const buildCompanyCodeFilter = (companyCode) => {
+  const code = String(companyCode || '').trim();
+  if (!code) return null;
+  return { $regex: new RegExp(`^${escapeRegex(code)}$`, 'i') };
+};
+
+const invalidateAssetCaches = () => {
+  try {
+    invalidateCache('badges|');
+  } catch (_) {}
+  try {
+    clearOverviewCache();
+  } catch (_) {}
+};
+
+const loadAssetRequest = (filter = {}) => AssetRequest.findOne(filter)
+  .populate('asset')
+  .populate('user', 'name email department')
+  .populate('approvedBy', 'name email')
+  .populate('rejectedBy', 'name email')
+  .populate('returnRequestedBy', 'name email')
+  .populate('verifiedBy', 'name email');
 
 const formatDate = (date) => {
   if (!date) return 'N/A';
@@ -42,13 +69,6 @@ const requestStatusLabel = (status) => {
       return titleCase(normalized);
   }
 };
-
-const loadAssetRequest = (filter = {}) => AssetRequest.findOne(filter)
-  .populate('asset')
-  .populate('user', 'name email department')
-  .populate('approvedBy', 'name email')
-  .populate('returnRequestedBy', 'name email')
-  .populate('verifiedBy', 'name email');
 
 const normalizeId = (value) => {
   if (!value) return '';
@@ -379,9 +399,12 @@ exports.requestAsset = async (req, res) => {
     }
 
     
+    const companyCode = String(req.user.companyCode || req.user.company?.companyCode || '').trim();
+    const companyCodeFilter = buildCompanyCodeFilter(companyCode);
+
     const asset = await CompanyAsset.findOne({
       _id: assetId,
-      companyCode: req.user.companyCode
+      ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
     });
 
     if (!asset) {
@@ -402,13 +425,20 @@ exports.requestAsset = async (req, res) => {
     const existingRequest = await AssetRequest.findOne({
       asset: assetId,
       user: req.user._id,
-      status: { $in: ['pending', 'approved'] }
+      status: { $regex: /^(pending|approved|assigned|return_requested|pending_verification)$/i }
     });
 
     if (existingRequest) {
+      const existingStatus = normalizeRequestStatus(existingRequest.status);
+      const message = existingStatus === 'pending'
+        ? 'You already have a pending request for this asset'
+        : 'You already have an approved request for this asset';
       return res.status(409).json({ 
         success: false, 
-        error: 'You already have a pending or approved request for this asset' 
+        message,
+        error: message,
+        existingRequestId: existingRequest._id,
+        existingStatus
       });
     }
 
@@ -420,7 +450,7 @@ exports.requestAsset = async (req, res) => {
       asset: assetId,
       assetName: asset.name,
       assetStatus: asset.status,
-      companyCode: req.user.companyCode,
+      companyCode: asset.companyCode || companyCode || req.user.companyCode,
       department: departmentName || 'General',
       reason: reason || 'No reason provided',
       expectedReturnDate: expectedReturnDate || null,
@@ -428,6 +458,7 @@ exports.requestAsset = async (req, res) => {
     });
 
     await newRequest.save();
+    invalidateAssetCaches();
 
     try {
       await sendAssetRequestSubmittedEmail({  
@@ -539,13 +570,15 @@ try {
 exports.getMyRequests = async (req, res) => {
   try {
     void 0;
+    const companyCodeFilter = buildCompanyCodeFilter(req.user.companyCode || req.user.company?.companyCode);
     
     const requests = await AssetRequest.find({ 
       user: req.user._id,
-      companyCode: req.user.companyCode 
+      ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {})
     })
       .populate('asset', 'name description status quantity branch')
       .populate('approvedBy', 'name email')
+      .populate('rejectedBy', 'name email')
       .populate('adminComments.addedBy', 'name email')
       .populate('approvalDetails.updatedBy', 'name email')
       .populate('approvalDetails.images.uploadedBy', 'name email')
@@ -555,7 +588,7 @@ exports.getMyRequests = async (req, res) => {
 
     // Also check for company assets assigned directly to this user
     const directAssigned = await CompanyAsset.find({
-      companyCode: req.user.companyCode,
+      ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {}),
       assignedTo: req.user._id
     }).lean();
 
@@ -603,11 +636,17 @@ exports.getMyRequests = async (req, res) => {
 exports.cancelRequest = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid request ID format'
+      });
+    }
     
     const request = await AssetRequest.findOne({
       _id: id,
       user: req.user._id,
-      status: 'pending'
+      status: /^pending$/i
     });
 
     if (!request) {
@@ -619,10 +658,12 @@ exports.cancelRequest = async (req, res) => {
 
     request.status = 'cancelled';
     await request.save();
+    invalidateAssetCaches();
 
     res.status(200).json({
       success: true,
-      message: '✅ Request cancelled successfully'
+      message: '✅ Request cancelled successfully',
+      request
     });
 
   } catch (err) {
@@ -639,12 +680,16 @@ exports.getAllRequests = async (req, res) => {
   try {
     const { status, department, assetId } = req.query;
     const branch = req.query.branch || req.query.branchId;
-    const { page, limit, skip } = getPaginationOptions(req.query, { limit: 25, maxLimit: 100 });
-    const filter = { companyCode: req.user.companyCode };
+    const { page, limit, skip } = getPaginationOptions(req.query, { limit: 50, maxLimit: 500 });
+    const companyCodeFilter = buildCompanyCodeFilter(req.user.companyCode || req.user.company?.companyCode);
+    const filter = companyCodeFilter ? { companyCode: companyCodeFilter } : {};
     const pageAccess = await getEmployeeAssetsPageAccess(req.user);
     const roleScope = getUserRoleScope(req.user);
 
-    if (status) filter.status = status;
+    if (status) {
+      const normalizedStatus = normalizeRequestStatus(status);
+      filter.status = { $regex: new RegExp(`^${escapeRegex(normalizedStatus)}$`, 'i') };
+    }
     if (!pageAccess.hasPageAccess && !roleScope.canManage) {
       const ownDepartment = normalizeId(req.user.department || req.user.departmentId);
       if (!ownDepartment) {
@@ -665,7 +710,7 @@ exports.getAllRequests = async (req, res) => {
     if (branchUserIds) filter.user = { $in: branchUserIds };
     if (branch && mongoose.Types.ObjectId.isValid(branch)) {
       const branchAssetIds = await CompanyAsset.find({
-        companyCode: req.user.companyCode,
+        ...(companyCodeFilter ? { companyCode: companyCodeFilter } : {}),
         branch
       }).distinct('_id');
       filter.asset = { $in: branchAssetIds };
@@ -681,6 +726,7 @@ exports.getAllRequests = async (req, res) => {
           populate: { path: 'branch', select: 'name branchCode' }
         })
         .populate('approvedBy', 'name email')
+        .populate('rejectedBy', 'name email')
         .populate('approvalDetails.updatedBy', 'name email')
         .populate('approvalDetails.images.uploadedBy', 'name email')
         .populate('updateHistory.updatedBy', 'name email')
@@ -748,7 +794,9 @@ exports.getAllRequests = async (req, res) => {
 exports.updateRequestStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, adminComment } = req.body;
+    const rawStatus = req.body.status || req.body.requestStatus;
+    const status = rawStatus ? normalizeRequestStatus(rawStatus) : '';
+    const { adminComment } = req.body;
     const approvalAbout = String(req.body.approvalAbout || req.body.about || '').trim();
     const uploadedFiles = [
       ...(req.files?.commentImage || []),
@@ -767,8 +815,6 @@ exports.updateRequestStatus = async (req, res) => {
       });
     }
     
-    const validStatuses = ['approved', 'rejected', 'completed'];
-          
       if (!status && !adminComment && !approvalAbout && !uploadedFiles.length) {
         return res.status(400).json({
           success: false,
@@ -776,7 +822,6 @@ exports.updateRequestStatus = async (req, res) => {
         });
       }
 
-      
       if (status) {
         const validStatuses = ['approved', 'rejected', 'completed'];
         if (!validStatuses.includes(status)) {
@@ -787,12 +832,32 @@ exports.updateRequestStatus = async (req, res) => {
         }
       } 
 
-    const request = await AssetRequest.findOne({
-      _id: id,
-      companyCode: req.user.companyCode
-    })
+    const companyCode = String(req.user.companyCode || req.user.company?.companyCode || '').trim();
+    const companyCodeFilter = buildCompanyCodeFilter(companyCode);
+    const requestQuery = { _id: id };
+    if (companyCodeFilter && !req.user.isSuperAdmin) {
+      requestQuery.companyCode = companyCodeFilter;
+    }
+
+    let request = await AssetRequest.findOne(requestQuery)
       .populate('asset')
       .populate('user', 'name email');
+
+    if (!request && !req.user.isSuperAdmin && companyCode) {
+      const fallbackRequest = await AssetRequest.findById(id)
+        .populate('asset')
+        .populate('user', 'name email');
+      if (fallbackRequest) {
+        const userCompanyId = await getUserCompanyId(req.user);
+        const reqUser = await User.findById(fallbackRequest.user?._id || fallbackRequest.user).select('company companyCode').lean();
+        if (
+          String(fallbackRequest.companyCode || '').trim().toLowerCase() === companyCode.toLowerCase() ||
+          (reqUser && (normalizeId(reqUser.company) === userCompanyId || String(reqUser.companyCode || '').trim().toLowerCase() === companyCode.toLowerCase()))
+        ) {
+          request = fallbackRequest;
+        }
+      }
+    }
 
     if (!request) {
       return res.status(404).json({ 
@@ -889,7 +954,13 @@ exports.updateRequestStatus = async (req, res) => {
       updatedAt: new Date()
     });
     request.decisionDate = new Date();
-    request.approvedBy = req.user._id;
+    if (status === 'rejected') {
+      request.rejectedBy = req.user._id;
+    } else if (status === 'approved') {
+      request.approvedBy = req.user._id;
+    } else if (!request.approvedBy && !request.rejectedBy) {
+      request.approvedBy = req.user._id;
+    }
 
     
     if (status === 'approved' && request.asset?._id) {
@@ -910,13 +981,17 @@ exports.updateRequestStatus = async (req, res) => {
     }
 
     await request.save();
+    invalidateAssetCaches();
+
+    const resolvedAssetName = request.asset?.name || request.assetName || 'Asset';
+    const resolvedAssetId = request.asset?._id || request.asset;
 
     if (['approved', 'rejected'].includes(status)) {
       try {
         await sendAssetRequestStatusEmail({
           to: request.user?.email,
           userName: request.user?.name,
-          assetName: request.asset?.name || request.assetName,
+          assetName: resolvedAssetName,
           status,
           adminComment,
           requestId: request._id.toString(),
@@ -935,12 +1010,12 @@ try {
     targetPath: '/ciisUser/my-assets',
     type: 'asset_request_status',
     title: `Asset Request ${titleCase(status || 'Updated')}`,
-    message: `${req.user.name || 'Admin'} ${status ? `marked your request for "${request.asset.name}" as ${status}` : `commented on your request for "${request.asset.name}"`}${adminComment ? ': ' + adminComment : ''}`,
+    message: `${req.user.name || 'Admin'} ${status ? `marked your request for "${resolvedAssetName}" as ${status}` : `commented on your request for "${resolvedAssetName}"`}${adminComment ? ': ' + adminComment : ''}`,
     actor: req.user._id,
     data: {
       requestId: request._id,
-      assetId: request.asset._id,
-      assetName: request.asset.name,
+      assetId: resolvedAssetId,
+      assetName: resolvedAssetName,
       status,
       adminComment,
       approvedBy: req.user._id
@@ -953,12 +1028,12 @@ try {
     type: 'asset_request_status',
     title: `Asset Request ${titleCase(status || 'Updated')}`,
     message: status
-      ? `Your request for "${request.asset.name}" has been ${status}${adminComment ? ': ' + adminComment : ''}`
-      : `${req.user.name || 'Admin'} commented on your request for "${request.asset.name}"${adminComment ? ': ' + adminComment : ''}`,
+      ? `Your request for "${resolvedAssetName}" has been ${status}${adminComment ? ': ' + adminComment : ''}`
+      : `${req.user.name || 'Admin'} commented on your request for "${resolvedAssetName}"${adminComment ? ': ' + adminComment : ''}`,
     data: {
       requestId: request._id,
-      assetId: request.asset._id,
-      assetName: request.asset.name,
+      assetId: resolvedAssetId,
+      assetName: resolvedAssetName,
       status,
       adminComment,
       approvedBy: req.user._id
@@ -1081,6 +1156,7 @@ exports.requestAssetReturn = async (req, res) => {
     request.returnRequestedBy = req.user._id;
     request.returnRequestedAt = new Date();
     await request.save();
+    invalidateAssetCaches();
 
     if (isAssetOwner) {
       await notifyPageUsers({
@@ -1168,6 +1244,7 @@ exports.depositAsset = async (req, res) => {
     request.status = 'pending_verification';
     request.depositSubmittedAt = new Date();
     await request.save();
+    invalidateAssetCaches();
 
     await notifyPageUsers({
       companyId: req.user.company || req.user.companyId,
@@ -1265,6 +1342,7 @@ exports.confirmAssetDeposit = async (req, res) => {
     request.verifiedAt = new Date();
     request.actualReturnDate = new Date();
     await request.save();
+    invalidateAssetCaches();
 
     if (request.asset?._id) {
       await CompanyAsset.findByIdAndUpdate(request.asset._id, {
@@ -1511,6 +1589,7 @@ exports.deleteRequest = async (req, res) => {
     }
 
     await request.deleteOne();
+    invalidateAssetCaches();
 
     return res.status(200).json({
       success: true,

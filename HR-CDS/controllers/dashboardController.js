@@ -78,13 +78,19 @@ const normalizeDashboardTaskStatus = (task, userId) => {
 };
 
 const buildDashboardTaskStats = (tasks, userId, todayStart, todayEnd) => {
-  const stats = {total: 0, completed: 0, inProgress: 0, pending: 0, overdue: 0, onHold: 0};
+  const stats = {total: 0, completed: 0, inProgress: 0, pending: 0, overdue: 0, onHold: 0, cancelled: 0};
   const today = {total: 0, completed: 0, inProgress: 0};
   const now = new Date();
 
   tasks.forEach(task => {
     const status = normalizeDashboardTaskStatus(task, userId);
-    if (excludedTaskStatuses.has(status)) return;
+    // Cancelled/rejected tasks are part of the Task Management total, so they are counted here too
+    // (in their own bucket) instead of being dropped; that gap made 14 vs 17 (QA B04).
+    if (excludedTaskStatuses.has(status)) {
+      stats.total += 1;
+      stats.cancelled += 1;
+      return;
+    }
 
     const rawDue = task.dueDateTime || task.dueDate;
     const dueDate = rawDue ? new Date(rawDue) : null;
@@ -124,7 +130,14 @@ const buildUpcomingMeetings = (meetings = []) => {
   return meetings
     .map(meeting => ({
       ...meeting,
-      scheduledAt: new Date(`${meeting.date}T${meeting.time || "00:00"}`),
+      // meeting.date is a Date (IST midnight); string-joining it with the time gave an Invalid Date.
+      scheduledAt: (() => {
+        const date = new Date(meeting.date);
+        if (Number.isNaN(date.getTime())) return date;
+        const {year, month, day} = toIndiaParts(date);
+        const [hours = 0, minutes = 0] = String(meeting.time || "00:00").split(":").map(value => Number(value) || 0);
+        return indiaDate(year, month, day, hours, minutes);
+      })(),
     }))
     .filter(meeting => !Number.isNaN(meeting.scheduledAt.getTime()) && meeting.scheduledAt >= now && String(meeting.status || "").toLowerCase() !== "cancelled")
     .sort((a, b) => a.scheduledAt - b.scheduledAt)
@@ -146,7 +159,9 @@ const getDashboardAttendanceStatus = status => {
 const isSameCalendarMonth = (value, reference) => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return false;
-  return date.getMonth() === reference.getMonth() && date.getFullYear() === reference.getFullYear();
+  const valueParts = toIndiaParts(date);
+  const referenceParts = toIndiaParts(reference);
+  return valueParts.month === referenceParts.month && valueParts.year === referenceParts.year;
 };
 
 const getLeaveDatesInMonth = (leaves, reference) => {
@@ -165,13 +180,33 @@ const getLeaveDatesInMonth = (leaves, reference) => {
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const startOfDay = value => { const date = new Date(value); date.setHours(0, 0, 0, 0); return date; };
-const endOfDay = value => { const date = new Date(value); date.setHours(23, 59, 59, 999); return date; };
+// Dashboard days are India calendar days. Attendance is stored at IST midnight, so bucketing by
+// the server's own clock (UTC in production) moved every chart point one day back (QA B01).
+const toIndiaParts = value => {
+  const shifted = new Date(new Date(value).getTime() + INDIA_OFFSET_MS);
+  return {year: shifted.getUTCFullYear(), month: shifted.getUTCMonth(), day: shifted.getUTCDate(), hour: shifted.getUTCHours()};
+};
+const indiaDate = (year, month, day, hour = 0, minute = 0, second = 0, ms = 0) =>
+  new Date(Date.UTC(year, month, day, hour, minute, second, ms) - INDIA_OFFSET_MS);
+const startOfDay = value => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return date;
+  const {year, month, day} = toIndiaParts(date);
+  return indiaDate(year, month, day);
+};
+const endOfDay = value => {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return date;
+  const {year, month, day} = toIndiaParts(date);
+  return indiaDate(year, month, day, 23, 59, 59, 999);
+};
 const dateKey = value => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const {year, month, day} = toIndiaParts(date);
+  return `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 };
+const indiaLabel = (value, options) => new Date(value).toLocaleDateString("en-US", {...options, timeZone: "Asia/Kolkata"});
 const normalizeProductivityStatus = value => String(value || "").trim().toLowerCase().replace(/[_ ]+/g, "-");
 const completedStatuses = new Set(["completed", "approved", "done"]);
 const excludedTaskStatuses = new Set(["cancelled", "rejected"]);
@@ -189,11 +224,14 @@ const getProductivityRange = query => {
     start = startOfDay(today);
     end = new Date();
   } else if (period === "monthly") {
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
+    const {year, month} = toIndiaParts(today);
+    start = indiaDate(year, month, 1);
   } else if (period === "sixMonths") {
-    start = new Date(today.getFullYear(), today.getMonth() - 5, 1);
+    const {year, month} = toIndiaParts(today);
+    start = indiaDate(year, month - 5, 1);
   } else if (period === "yearly") {
-    start = new Date(today.getFullYear(), today.getMonth() - 11, 1);
+    const {year, month} = toIndiaParts(today);
+    start = indiaDate(year, month - 11, 1);
   } else {
     start = new Date(today.getTime() - (6 * DAY_MS));
   }
@@ -261,15 +299,13 @@ const buildProductivityBuckets = (start, end, period) => {
   if (period === "today") {
     const dayStart = startOfDay(start);
     const workdayStartHour = 9;
-    const currentHour = end.getHours();
+    const currentHour = toIndiaParts(end).hour;
     if (currentHour < workdayStartHour) return {buckets, granularity: "hourly"};
 
-    const workdayStart = new Date(dayStart);
-    workdayStart.setHours(workdayStartHour, 0, 0, 0);
+    const workdayStart = new Date(dayStart.getTime() + workdayStartHour * 60 * 60 * 1000);
     const hourStep = Math.max(1, Math.ceil((currentHour - workdayStartHour + 1) / 7));
     for (let hour = workdayStartHour; hour <= currentHour; hour += hourStep) {
-      const pointEnd = new Date(dayStart);
-      pointEnd.setHours(hour, 59, 59, 999);
+      const pointEnd = new Date(dayStart.getTime() + ((hour + 1) * 60 * 60 * 1000) - 1);
       const displayHour = hour % 12 || 12;
       buckets.push({start: workdayStart, end: pointEnd > end ? end : pointEnd, label: `${displayHour} ${hour < 12 ? "AM" : "PM"}`});
     }
@@ -280,11 +316,12 @@ const buildProductivityBuckets = (start, end, period) => {
     return {buckets, granularity: "hourly"};
   }
   if (days <= 31) {
-    for (let cursor = startOfDay(start); cursor <= end; cursor = new Date(cursor.getTime() + DAY_MS)) buckets.push({start: cursor, end: endOfDay(cursor), label: cursor.toLocaleDateString("en-US", {day: "numeric", month: "short"})});
+    for (let cursor = startOfDay(start); cursor <= end; cursor = new Date(cursor.getTime() + DAY_MS)) buckets.push({start: cursor, end: endOfDay(cursor), label: indiaLabel(cursor, {day: "numeric", month: "short"})});
   } else if (days <= 120) {
-    for (let cursor = startOfDay(start); cursor <= end; cursor = new Date(cursor.getTime() + 7 * DAY_MS)) { const bucketEnd = endOfDay(new Date(Math.min(end.getTime(), cursor.getTime() + 6 * DAY_MS))); buckets.push({start: cursor, end: bucketEnd, label: cursor.toLocaleDateString("en-US", {day: "numeric", month: "short"})}); }
+    for (let cursor = startOfDay(start); cursor <= end; cursor = new Date(cursor.getTime() + 7 * DAY_MS)) { const bucketEnd = endOfDay(new Date(Math.min(end.getTime(), cursor.getTime() + 6 * DAY_MS))); buckets.push({start: cursor, end: bucketEnd, label: indiaLabel(cursor, {day: "numeric", month: "short"})}); }
   } else {
-    for (let cursor = new Date(start.getFullYear(), start.getMonth(), 1); cursor <= end; cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)) { const bucketStart = cursor < start ? start : cursor; const monthEnd = endOfDay(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0)); buckets.push({start: bucketStart, end: monthEnd > end ? end : monthEnd, label: cursor.toLocaleDateString("en-US", {month: "short", year: "2-digit"})}); }
+    const first = toIndiaParts(start);
+    for (let offset = 0, cursor = indiaDate(first.year, first.month, 1); cursor <= end; offset += 1, cursor = indiaDate(first.year, first.month + offset, 1)) { const bucketStart = cursor < start ? start : cursor; const parts = toIndiaParts(cursor); const monthEnd = indiaDate(parts.year, parts.month + 1, 0, 23, 59, 59, 999); buckets.push({start: bucketStart, end: monthEnd > end ? end : monthEnd, label: indiaLabel(cursor, {month: "short", year: "2-digit"})}); }
   }
   return {buckets, granularity: days <= 31 ? "daily" : days <= 120 ? "weekly" : "monthly"};
 };
@@ -526,7 +563,7 @@ const getEmployeeDashboardSummary = async (req, res) => {
         .limit(12)
         // The dashboard only counts each project's tasks and reads their status;
         // full tasks carry logs and remarks and made this response ~1 MB.
-        .select("projectName name title updatedAt createdAt users createdBy tasks._id tasks.title tasks.status tasks.userStatus tasks.overallStatus tasks.assignedTo tasks.assignedUsers tasks.dueDate tasks.dueDateTime tasks.createdAt tasks.updatedAt tasks.completionDate tasks.statusChangedAt")
+        .select("projectName name title status endDate updatedAt createdAt users createdBy tasks._id tasks.title tasks.status tasks.userStatus tasks.overallStatus tasks.assignedTo tasks.assignedUsers tasks.dueDate tasks.dueDateTime tasks.createdAt tasks.updatedAt tasks.completionDate tasks.statusChangedAt")
         .lean(),
       User.findById(userId)
         .select("_id name email employeeId jobRole department employeeType shiftId shiftName shiftType")
@@ -610,39 +647,34 @@ const getEmployeeDashboardSummary = async (req, res) => {
       attendance
         .filter(record => isSameCalendarMonth(record.date || record.inTime || record.createdAt, monthReference))
         .map(record => {
-          const d = new Date(record.date || record.inTime || record.createdAt);
-          return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+          return dateKey(record.date || record.inTime || record.createdAt);
         })
     );
     const holidayDateKeys = new Set(
       holidays
         .filter(h => isSameCalendarMonth(h.date, monthReference))
         .map(h => {
-          const d = new Date(h.date);
-          return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+          return dateKey(h.date);
         })
     );
     const leaveDateKeys = new Set();
     leaves.forEach(leave => {
       const status = String(leave.status || "").trim().toUpperCase();
       if (status !== "APPROVED") return;
-      const cur = new Date(leave.startDate);
-      const end = new Date(leave.endDate);
-      while (cur <= end) {
-        if (isSameCalendarMonth(cur, monthReference)) {
-          leaveDateKeys.add(`${cur.getFullYear()}-${cur.getMonth()}-${cur.getDate()}`);
-        }
-        cur.setDate(cur.getDate() + 1);
+      const end = endOfDay(leave.endDate);
+      for (let cur = startOfDay(leave.startDate); cur <= end; cur = new Date(cur.getTime() + DAY_MS)) {
+        if (isSameCalendarMonth(cur, monthReference)) leaveDateKeys.add(dateKey(cur));
       }
     });
 
     let calculatedAbsentDays = monthlyAttendanceCounts.absent || 0;
-    const currentMonthDays = new Date(monthReference.getFullYear(), monthReference.getMonth() + 1, 0).getDate();
+    const referenceParts = toIndiaParts(monthReference);
+    const currentMonthDays = new Date(Date.UTC(referenceParts.year, referenceParts.month + 1, 0)).getUTCDate();
     for (let day = 1; day <= currentMonthDays; day++) {
-      const dayDate = new Date(monthReference.getFullYear(), monthReference.getMonth(), day);
+      const dayDate = indiaDate(referenceParts.year, referenceParts.month, day);
       if (dayDate >= todayStart) break;
-      const key = `${dayDate.getFullYear()}-${dayDate.getMonth()}-${day}`;
-      const dayOfWeek = dayDate.getDay();
+      const key = dateKey(dayDate);
+      const dayOfWeek = new Date(Date.UTC(referenceParts.year, referenceParts.month, day)).getUTCDay();
       const mondayBasedDay = dayOfWeek === 0 ? 7 : dayOfWeek;
       const isWeekend = mondayBasedDay > departmentWorkingDays;
       if (!isWeekend && !attendedDateKeys.has(key) && !holidayDateKeys.has(key) && !leaveDateKeys.has(key)) {
@@ -776,8 +808,17 @@ const getEmployeeDashboardSummary = async (req, res) => {
         attendance,
         attendanceStatus,
         leaves,
-        recentTasks,
-        recentActivity: recentTasks.map(mapTaskActivity),
+        recentTasks: [...recentTasks, ...projectTasksForUser]
+          .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))
+          .slice(0, 8),
+        // Project tasks are most of the day-to-day work, so leaving them out made "Recent" weeks old (QA B10).
+        recentActivity: [
+          ...recentTasks.map(task => ({...mapTaskActivity(task), taskId: task._id, targetPath: "/ciisUser/task-management"})),
+          ...projectTasksForUser.map(task => ({...mapTaskActivity(task), type: "project-task", taskId: task._id, targetPath: "/ciisUser/project"})),
+        ]
+          .filter(item => item.date && !Number.isNaN(new Date(item.date).getTime()))
+          .sort((a, b) => new Date(b.date) - new Date(a.date))
+          .slice(0, 10),
         upcomingMeetings,
         projects: sortedProjects,
       },

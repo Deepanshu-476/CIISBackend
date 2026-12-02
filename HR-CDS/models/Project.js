@@ -150,6 +150,7 @@ const ProjectSchema = new Schema(
     startDate: { type: Date },
     endDate: { type: Date },
     priority: { type: String, enum: PRIORITY_LEVELS, default: "medium" },
+    milestones: [{ title: { type: String, required: true, trim: true, maxlength: 120 }, completed: { type: Boolean, default: false }, createdAt: { type: Date, default: Date.now } }],
     pdfFile: {
       filename: String,
       path: String,
