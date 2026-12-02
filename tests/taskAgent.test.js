@@ -1797,5 +1797,216 @@ describe('AI Task Agent Suite', () => {
     assert.match(turn.reply, /\bpriority\b/i);
     assert.match(turn.reply, /\bhigh\b/i);
   });
+
+  it('extracts "assign it to Gaurav Rajput" cleanly and completes assigned task across multi-turn follow-ups (never self_task)', async () => {
+    const companyUsers = [
+      { _id: 'user-vansh', name: 'Vansh', role: 'admin', companyCode: mockReq.user.companyCode },
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode, department: 'Tech' },
+    ];
+    const adminReq = {
+      user: { ...mockReq.user, name: 'Vansh', companyRole: 'admin', role: 'admin' },
+    };
+    const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'], users: companyUsers };
+
+    // Turn 1: user's exact screenshot prompt
+    const turn1 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      language: 'en',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    assert.equal(turn1.draft.intent, 'task_assigned_user');
+    assert.equal(turn1.draft.taskFor, 'others');
+    assert.equal(turn1.draft.title, 'Testing of portal');
+    assert.equal(turn1.draft.description, 'Testing');
+    assert.equal(turn1.draft.assigneeId, 'user-gaurav');
+
+    // Turn 2: follow-up slots + skip remaining
+    const turn2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Due date today at 7 pm, priority high, status in progress, and skip remaining.',
+      language: 'en',
+      draft: turn1.draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    // Ready directly OR asks reminder -> skip remaining finishes ready
+    let finalTurn = turn2;
+    if (turn2.status !== 'ready') {
+      finalTurn = await parseTaskRequest({
+        req: adminReq,
+        message: 'Skip remaining',
+        language: 'en',
+        draft: turn2.draft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => adminScope,
+        companyUsers,
+      });
+    }
+
+    assert.equal(finalTurn.status, 'ready');
+    assert.equal(finalTurn.preview.taskFor, 'others');
+    assert.equal(finalTurn.draft.assigneeId, 'user-gaurav');
+    assert.match(finalTurn.reply, /Gaurav Rajput/i);
+    assert.doesNotMatch(finalTurn.reply, /Personal task/i);
+  });
+
+  it('runPortalAgentTurn hydratePartialTaskDraft preserves "assign it to Gaurav Rajput" so Turn 2/3 never downgrades to Personal task', async () => {
+    const companyUsers = [
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode, department: 'Tech' },
+    ];
+    const adminReq = {
+      user: { ...mockReq.user, name: 'Vansh', companyRole: 'admin', role: 'admin' },
+    };
+    const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'], users: companyUsers };
+
+    const turn1 = await runPortalAgentTurn({
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      req: adminReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'Got it! I will set up the task "testing of portal" with description "testing" for Gaurav Rajput. What is the due date and time?',
+          toolCalls: [],
+          usage: { total_tokens: 55 },
+        }),
+      },
+    });
+
+    assert.ok(turn1?.draft);
+    assert.equal(turn1.draft.intent, 'task_assigned_user');
+    assert.equal(turn1.draft.taskFor, 'others');
+    assert.equal(turn1.draft.wantsOthers, true);
+    assert.equal(turn1.draft.assigneeName, 'Gaurav Rajput');
+
+    const turn2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Due date today at 7 pm, priority high, status in progress, and skip remaining.',
+      language: 'en',
+      draft: turn1.draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    let finalTurn = turn2;
+    if (turn2.status !== 'ready') {
+      finalTurn = await parseTaskRequest({
+        req: adminReq,
+        message: 'Skip remaining',
+        language: 'en',
+        draft: turn2.draft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => adminScope,
+        companyUsers,
+      });
+    }
+
+    assert.equal(finalTurn.status, 'ready');
+    assert.equal(finalTurn.preview.taskFor, 'others');
+    assert.equal(finalTurn.draft.assigneeId, 'user-gaurav');
+    assert.doesNotMatch(finalTurn.reply, /Personal task/i);
+  });
+
+  it('never downgrades an explicit "assign it to" command into a personal task when caller lacks assign permission', async () => {
+    const companyUsers = [
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode },
+    ];
+    const employeeReq = {
+      ...mockReq,
+      user: { ...mockReq.user, role: 'employee', companyRole: 'employee' },
+    };
+
+    const res = await parseTaskRequest({
+      req: employeeReq,
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      language: 'en',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ hasAccess: false, isOwner: false, branchIds: [], departmentIds: [] }),
+      companyUsers,
+      strictPermissions: true,
+    });
+
+    assert.notEqual(res.preview?.taskFor, 'self');
+    assert.equal(res.intent?.type, 'permission_denied');
+    assert.match(res.reply, /permission/i);
+  });
+
+  it('retains identical title & description across turns and captures "aaj shaam 7 baje" dueDateTime without re-asking description', async () => {
+    const turn1Msg = 'mere ek parasting task riyat karodas ke naam rakho testing, description rakho, testing';
+    const slots = parseHinglishSlots(turn1Msg, fixedNow, null, null);
+    assert.equal(slots.title, 'Testing');
+    assert.equal(slots.description, 'Testing');
+
+    // Orchestrator Turn 1 hydrates draft cleanly even with Whisper STT noise
+    const t1 = await runPortalAgentTurn({
+      message: turn1Msg,
+      req: mockReq,
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'Sure, I have the title "Testing" and the description "Testing". What is the due date & time?',
+          toolCalls: [],
+          usage: { total_tokens: 40 },
+        }),
+      },
+    });
+    assert.equal(t1.draft.title, 'Testing');
+    assert.equal(t1.draft.description, 'Testing');
+    assert.equal(t1.draft.intent, 'self_task');
+
+    // Orchestrator Turn 2 when LLM calls create_personal_task with title="testing" & description="testing" after "aaj shaam 7 baje":
+    // TASK_DESC_REQUIRED_TOOLS must check history/draft and MUST NOT wipe description or re-ask it!
+    const t2 = await runPortalAgentTurn({
+      message: 'aaj shaam 7 baje',
+      req: mockReq,
+      currentDraft: {}, // even if draft was empty and only chat history has Turn 1
+      history: [
+        { role: 'user', content: turn1Msg },
+        { role: 'assistant', content: t1.reply },
+      ],
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: '',
+          toolCalls: [{
+            id: 'call_due_1',
+            function: {
+              name: 'create_personal_task',
+              arguments: JSON.stringify({
+                title: 'Testing',
+                description: 'Testing',
+                dueDateTime: '2026-10-12T19:00:00+05:30',
+                confirmed: false,
+              }),
+            },
+          }],
+          usage: { total_tokens: 45 },
+        }),
+      },
+    });
+
+    assert.equal(t2.status, 'ready');
+    assert.equal(t2.preview.title, 'Testing');
+    assert.equal(t2.preview.description, 'Testing');
+    assert.match(t2.preview.dueDateTime || '', /7:00 pm/i);
+    assert.match(t2.payload.fields.dueDateTime || '', /19:00:00\+05:30/);
+  });
 });
 

@@ -349,7 +349,7 @@ function isGenericAffirmative(text) {
   // "default rakho/rehne do", sab default hai, rest default, rest skip, that's all, bas, "बाकी सब डिफ़ॉल्ट", "बाकि सब default है",
   // "और बाखी by default", "baaki by default", "baki sabbha"
   const isSkipAll =
-    /\b(?:baaki\s+sab\s+default|baaki\s+default|baaki\s+sab\s+skip|baaki\s+kuch\s+nahi|bas\s+itna\s+hi|bas\s+itna|aur\s+kuch\s+nahi|by\s+default|default\s+rakho|default\s+rehne\s+do|sab\s+default\s+hai|sab\s+default|rest\s+default|rest\s+skip|that'?s\s+all|baaki\s+by\s+default|aur\s+baaki\s+by\s+default|all\s+default|baaki\s+sab|baki\s+sab|baaki\s+sabhi|baki\s+sabhi|baaki\s+sabbha|baki\s+sabbha|baaki\s+sabh|baki\s+sabh|बाकी\s+सब\s+डिफ़ॉल्ट|बाकी\s+सब\s+डिफॉल्ट|बाकी\s+डिफ़ॉल्ट|बाकी\s+डिफॉल्ट|बाकी\s+सब\s+default|बाकी\s+default|बाकी\s+सब|बाकी\s+सभी)\b/i.test(clean) ||
+    /\b(?:baaki\s+sab\s+default|baaki\s+default|baaki\s+sab\s+skip|baaki\s+kuch\s+nahi|bas\s+itna\s+hi|bas\s+itna|aur\s+kuch\s+nahi|by\s+default|default\s+rakho|default\s+rehne\s+do|sab\s+default\s+hai|sab\s+default|rest\s+default|rest\s+skip|skip\s+(?:the\s+|all\s+)?remaining|skip\s+(?:the\s+)?rest|skip\s+all\s+optional|that'?s\s+all|baaki\s+by\s+default|aur\s+baaki\s+by\s+default|all\s+default|baaki\s+sab|baki\s+sab|baaki\s+sabhi|baki\s+sabhi|baaki\s+sabbha|baki\s+sabbha|baaki\s+sabh|baki\s+sabh|बाकी\s+सब\s+डिफ़ॉल्ट|बाकी\s+सब\s+डिफॉल्ट|बाकी\s+डिफ़ॉल्ट|बाकी\s+डिफॉल्ट|बाकी\s+सब\s+default|बाकी\s+default|बाकी\s+सब|बाकी\s+सभी)\b/i.test(clean) ||
     clean === 'bas' ||
     clean === 'बस';
 

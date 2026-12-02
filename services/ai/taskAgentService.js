@@ -108,7 +108,7 @@ const { findApprovedPhraseRule } = require('./aiAssistantAnalytics');
 const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
-const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
+const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { detectUserIntent, normalizeTranscript } = require('./sttNormalizer');
 const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 const User = require('../../models/User');
@@ -6575,7 +6575,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?(?:assign|असाइन|सौंप)(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|(?:assign|असाइन|सौंप)\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
+  const isExplicitAssignCommand = hasExplicitAssignPhrase(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     currentDraft.pendingToolCall ||
@@ -8728,7 +8728,7 @@ const lastAskedField = currentDraft.asked.length > 0
       }
     } else if (mentionedNames && mentionedNames.length > 0 && canAssignOthers && currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan') {
       const isAnsweringOtherSlot = lastAskedField && lastAskedField !== 'assignee' && lastAskedField !== 'welcome';
-      if (!isAnsweringOtherSlot) {
+      if (!isAnsweringOtherSlot || isExplicitAssignCommand) {
         currentDraft.assigneeLedger = mergeIntoLedger(currentDraft.assigneeLedger, mentionedNames);
         syncAssigneeLedgerDerivedFields(currentDraft);
         if (currentDraft.intent !== 'task_project') {
@@ -10694,10 +10694,15 @@ const lastAskedField = currentDraft.asked.length > 0
         };
       } else {
         if (!Array.isArray(currentDraft.assigneeLedger) || currentDraft.assigneeLedger.length === 0) {
+          const pendingNames = Array.isArray(currentDraft.pendingAssigneeNames)
+            ? currentDraft.pendingAssigneeNames.filter(Boolean)
+            : [];
           const rawName = currentDraft.assigneeName || currentDraft.assigneeLabel;
-          if (rawName) {
-            const multi = extractMultipleAssignees(rawName);
-            const names = multi.names && multi.names.length > 0 ? multi.names : [rawName];
+          if (pendingNames.length > 0 || rawName) {
+            const multi = rawName ? extractMultipleAssignees(rawName) : { names: [] };
+            const names = pendingNames.length > 0
+              ? Array.from(new Set([...pendingNames, ...(multi.names || [])]))
+              : (multi.names && multi.names.length > 0 ? multi.names : [rawName]);
             currentDraft.assigneeLedger = createLedger(names);
             if (currentDraft.assigneeId) {
               updateLedgerWithPick(currentDraft, {
@@ -12429,6 +12434,73 @@ const lastAskedField = currentDraft.asked.length > 0
     (currentDraft.assigneeId || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0)) &&
     currentDraft.taskFor === 'others'
   );
+  const requiresTeamAssignee = Boolean(
+    currentDraft.intent === 'task_assigned_user' ||
+    currentDraft.taskFor === 'others' ||
+    currentDraft.wantsOthers
+  ) && !['task_project', 'create_project', 'create_client', 'create_client_plan', 'create_client_task'].includes(currentDraft.intent);
+
+  // Guard: NEVER silently downgrade an assigned-task draft into a Personal/Self task if assignee was not resolved
+  if (requiresTeamAssignee && !isFinalOthers) {
+    if (!canAssignOthers) {
+      const denial = userLang === 'en'
+        ? 'You do not have permission to assign tasks to other people. I have not created or changed any task.'
+        : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya.';
+      return {
+        success: true,
+        status: 'needs_input',
+        field: 'intent',
+        reply: denial,
+        speech: denial,
+        speakText: denial,
+        speakTextHi: userLang === 'en' ? null : denial,
+        language: userLang,
+        draft: null,
+        chips: [],
+        candidates: [],
+        notices,
+        canAssignOthers,
+        meta: { model: modelName },
+      };
+    }
+
+    currentDraft.intent = 'task_assigned_user';
+    currentDraft.taskFor = 'others';
+    currentDraft.wantsOthers = true;
+    currentDraft.lastAskedField = 'assignee';
+    if (!currentDraft.asked.includes('assignee')) currentDraft.asked.push('assignee');
+
+    const askAssigneeReply = userLang === 'en'
+      ? 'Who should this task be assigned to? Please select a team member or enter their full name:'
+      : 'Task kisse assign karna hai? Kripya team member chunein ya poora naam batayein:';
+    const assigneeChips = buildChips('task_assigned_user', 'assignee', {
+      ...deps,
+      companyUsers,
+      draft: currentDraft,
+      memberPage: currentDraft.memberPage || 0,
+    });
+    return {
+      success: true,
+      status: 'needs_input',
+      field: 'assignee',
+      reply: askAssigneeReply,
+      speech: askAssigneeReply,
+      speakText: askAssigneeReply,
+      speakTextHi: userLang === 'en' ? null : 'Task किसे assign करना है? कृपया team member चुनें या पूरा नाम बताएं:',
+      language: userLang,
+      draft: currentDraft,
+      missing: ['assigneeId'],
+      chips: assigneeChips,
+      candidates: [],
+      notices,
+      canAssignOthers,
+      progress: { done: 5, total: 6 },
+      payload: null,
+      preview: null,
+      intent: detectedIntent ? { type: detectedIntent.type, field: detectedIntent.field } : null,
+      meta: { model: modelName },
+    };
+  }
   const taskFor = currentDraft.intent === 'task_project' ? 'project' : (isFinalOthers ? 'others' : 'self');
 
   let payload;
