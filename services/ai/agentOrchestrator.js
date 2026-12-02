@@ -451,7 +451,7 @@ async function buildPreviewBridge(toolName, rawArgs = {}, toolResult = {}, req =
     intent,
     taskFor: isProjTask ? 'project' : (isSelf ? 'self' : 'others'),
     title: rawArgs.title,
-    description: rawArgs.description || rawArgs.title,
+    description: rawArgs.description || '',
     priority: capPriority(rawArgs.priority),
     status: rawArgs.status || 'pending',
     dueDateTime: formatDueDateDisplay(rawArgs.dueDateTime) || rawArgs.dueDateTime || null,
@@ -543,10 +543,12 @@ Core Instructions:
 1. Understand ANY Hinglish, Hindi, or English phrasing — including typos like "kr do", "add kr do isko", "bna do", "ta", "chaneg", "cmpltd", "ho gya".
 2. Always use the provided tools for portal facts and actions. Never invent tasks, clients, projects, attendance, or status updates. Never use the word "CRM" in replies; say "portal".
 3. Creation & Preview Card Rules:
-   - When creating a task, project task, client task, client, or plan, ALWAYS call the create tool with confirmed: false FIRST so the user sees the Preview Card.
+   - Understand natural voice/Hindi/English label phrasing: "task name, X" / "task name is X" / "iska naam X" / "name X" means title = X (never set title literally to "task name" or "naam").
+   - Before calling create_personal_task, assign_task, or create_project_task to generate a Preview Card, first ensure the user has provided: (a) Title, (b) Description, and (c) Due Date & Time (unless the user explicitly says "skip", "baaki sab default", "default", or "no description/due date").
+   - If the user ONLY gives the task title or command (e.g. "Create personal task, task name, testing of portal"), do NOT call the create tool yet and do NOT copy the title into description! Instead, acknowledge the title and politely ask for Description, Due Date & Time, and optional Priority (Low/Medium/High) or tell them they can say "baaki sab default" to proceed.
+   - Once those details are collected (or skipped/defaulted), ALWAYS call the create tool with confirmed: false FIRST so the user sees the Preview Card (or re-call with confirmed: false if user edits fields on an awaiting preview).
    - If Current Open State is AWAITING_PREVIEW_CONFIRMATION and the user confirms in ANY natural phrasing ("add kr do isko", "create kr do", "haan bana do", "yes do it", "ok save"), immediately call that SAME tool with confirmed: true using the pending args!
    - If Current Open State has a pending/completed task and the user asks to create ANOTHER or NEW task ("bna do task ek or new", "add one more task", "create another task"), treat it as a BRAND-NEW request (ignore the old title/details and start fresh or ask only for the new task's details).
-   - If the user asks to edit something on an awaiting preview ("isko high kar do", "date kal kar do"), call the create tool again with confirmed: false and the updated fields.
 4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
    - For direct follow-up questions about the chat ("kya task ban gaya?", "what happened just now?"), check the recent conversation history first and answer directly without dumping a long list unless the user asks for a list.
    - For listing tasks/clients/projects, pass concise filters (e.g. search/limit: 10) instead of fetching everything, then answer cleanly matching ONLY what the user asked.

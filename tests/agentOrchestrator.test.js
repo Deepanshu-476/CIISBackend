@@ -356,4 +356,41 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.equal(res.status, 'ready');
     assert.equal(res.preview.assigneeLabel, 'Vansh Test');
   });
+
+  it('instructs orchestrator to collect missing description/dueDateTime before preview and never copies title into preview description', async () => {
+    let seenSystemPrompt = '';
+    const res = await runPortalAgentTurn({
+      req: adminReq,
+      message: 'Create personal task, task name, testing of portal',
+      deps: {
+        getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+        callGroqChatFn: async ({ messages }) => {
+          seenSystemPrompt = messages[0].content;
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_preview_only_title',
+              function: {
+                name: 'create_personal_task',
+                arguments: JSON.stringify({
+                  title: 'testing of portal',
+                  confirmed: false,
+                }),
+              },
+            }],
+          };
+        },
+        executeToolFn: async (_name, args) => ({
+          requiresConfirmation: true,
+          previewCard: 'Preview',
+          taskData: { ...args, confirmed: true },
+        }),
+      },
+    });
+
+    assert.match(seenSystemPrompt, /do NOT call the create tool yet/i);
+    assert.match(seenSystemPrompt, /"task name, X"/i);
+    assert.equal(res.preview.title, 'testing of portal');
+    assert.equal(res.preview.description, '');
+  });
 });
