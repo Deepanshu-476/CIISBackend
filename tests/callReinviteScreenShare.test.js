@@ -180,6 +180,41 @@ test("call re-invite, rejoin and screen share", async t => {
         }
     });
 
+    await t.test("declining a direct call closes the room and neither device can join it", async () => {
+        const directCallId = `${callId}-direct`;
+        const directConversationId = String(new mongoose.Types.ObjectId());
+        startedCallIds.push(directCallId);
+        const incoming = waitFor(bob, "call:incoming");
+        alice.emit("call:invite", {
+            callId: directCallId,
+            conversationId: directConversationId,
+            toUserId: String(ids.bob),
+            callType: "audio",
+        });
+        assert.equal((await incoming).callId, directCallId);
+        const checkOngoing = () => alice.timeout(3000).emitWithAck("call:get-ongoing", {
+            conversationId: directConversationId,
+        });
+        assert.deepStrictEqual(await checkOngoing(), { active: false });
+        const joinWhileRinging = await alice.timeout(3000).emitWithAck("call:rejoin", { callId: directCallId });
+        assert.equal(joinWhileRinging.success, false);
+
+        const declined = waitFor(alice, "call:rejected");
+        const closed = waitFor(alice, "call:rejoin-closed");
+        const callerHistoryUpdated = waitFor(alice, "call:history-updated", {predicate: data => data.callId === directCallId});
+        const calleeHistoryUpdated = waitFor(bob, "call:history-updated", {predicate: data => data.callId === directCallId});
+        bob.emit("call:reject", { callId: directCallId, toUserId: String(ids.alice) });
+        assert.equal((await declined).callId, directCallId);
+        assert.equal((await closed).callId, directCallId);
+        await Promise.all([callerHistoryUpdated, calleeHistoryUpdated]);
+        assert.equal(await callStore.get(directCallId), null);
+        assert.deepStrictEqual(await checkOngoing(), { active: false });
+        for (const client of [alice, bob]) {
+            const result = await client.timeout(3000).emitWithAck("call:rejoin", { callId: directCallId });
+            assert.deepStrictEqual(result, { success: false, message: "Call has ended" });
+        }
+    });
+
     // ---- Alice starts a group call with Bob and Carol --------------------------------------
     const bobIncoming = waitFor(bob, "call:incoming", { label: "Bob's first ring" });
     const carolIncoming = waitFor(carol, "call:incoming", { label: "Carol's first ring" });

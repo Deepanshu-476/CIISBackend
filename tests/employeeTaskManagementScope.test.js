@@ -92,6 +92,13 @@ test('Employee Tasks shares Task Management membership and status counts', async
   assert.equal(paginated.body.pagination.total, 5);
   assert.equal(paginated.body.statusCounts.total, 5);
 
+  const multiStatus = await call(employeeTasks.getUserAllTasksPaginated, employee,
+    { ...params, scope: 'task-management', status: 'completed,overdue' });
+  assert.deepEqual(multiStatus.body.tasks.map(task => task.title).sort(),
+    ['Client assignment', 'Direct assignment', 'Group assignment']);
+  assert.equal(multiStatus.body.pagination.total, 3);
+  assert.equal(multiStatus.body.statusCounts.total, 5);
+
   const todayParams = { ...params, period: 'today' };
   const mainToday = await call(taskManagement.getAllMyTaskViews, employee, todayParams);
   const employeeToday = await call(employeeTasks.getUserAllTasksPaginated, employee,
