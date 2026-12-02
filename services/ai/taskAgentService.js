@@ -103,6 +103,8 @@ const { getScopeInfo, isAssigneeInScope } = require('./taskScope');
 const { resolveAssignee, escapeRegex } = require('./assigneeResolver');
 const { getModelName } = require('./llm');
 const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
+const { runPortalAgentTurn, buildPortalAgentContext } = require('./agentOrchestrator');
+const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
 const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
@@ -2874,6 +2876,7 @@ async function handleCrmUpdate(message, req, deps = {}, lang = 'hinglish', conte
         taskTitles,
         projectNames,
         callLlmFn: deps.llmUpdateFn || null,
+        req,
       });
     } catch (err) {
       console.warn('[taskAgentService] LLM task update fallback error:', err?.message || err);
@@ -3866,6 +3869,15 @@ async function parseTaskRequest({
   }
 
   const now = deps.now instanceof Date ? deps.now : new Date();
+  // Capture caller-injected offline test mocks before internal tenant/client hydration populates deps.clientTasks.
+  const hasCallerInjectedOfflineMocks = Boolean(
+    deps.extractFn ||
+    deps.tasks ||
+    deps.clientTasks ||
+    deps.Project ||
+    deps.ClientTask ||
+    deps.Task
+  );
   const extractFn = deps.extractFn || extractTaskDraft;
   const scopeInfoFn = deps.getScopeInfo || getScopeInfo;
   const isAssigneeInScopeFn = deps.isAssigneeInScope || isAssigneeInScope;
@@ -4067,7 +4079,7 @@ async function parseTaskRequest({
 
   const userId = String(req?.user?._id || req?.user?.id || '');
   const userCacheKey = `${cleanCompanyCode}:${userId}`;
-  const cachedMeta = (!deps._noCache && !deps.scope && !deps.accessibleProjects) ? getCachedTenantMeta(userCacheKey) : null;
+  const cachedMeta = (!deps._noCache && !deps.scope && !deps.getScopeInfo && !deps.companyUsers && !deps.accessibleProjects) ? getCachedTenantMeta(userCacheKey) : null;
 
   // Retrieve user scope & accessible projects in parallel (or from short-lived RAM cache)
   let scope = deps.scope || cachedMeta?.scope;
@@ -6330,6 +6342,45 @@ const lastAskedField = currentDraft.asked.length > 0
         }
         break;
       case 'confirm': {
+        if (currentDraft.pendingToolCall?.name) {
+          try {
+            const agentCtx = buildPortalAgentContext(req, deps);
+            const execFn = deps.executeToolFn || executeTool;
+            const toolRes = await execFn(
+              currentDraft.pendingToolCall.name,
+              { ...(currentDraft.pendingToolCall.args || {}), confirmed: true },
+              agentCtx
+            );
+            const doneReply = toolRes?.message || 'Safaltapoorvak save ho gaya! ✅';
+            const confirmedTaskId = toolRes?.task?.id || toolRes?.task?._id;
+            const confirmedProjId = toolRes?.project?.id || toolRes?.project?._id;
+            return {
+              success: true,
+              status: 'created',
+              field: 'welcome',
+              reply: doneReply,
+              speech: doneReply,
+              speakText: doneReply,
+              draft: null,
+              taskUpdated: Boolean(confirmedTaskId),
+              updatedTaskId: confirmedTaskId ? String(confirmedTaskId) : undefined,
+              updatedTask: toolRes?.task || undefined,
+              projectUpdated: Boolean(confirmedProjId),
+              updatedProjectId: confirmedProjId ? String(confirmedProjId) : undefined,
+              chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+              canAssignOthers,
+            };
+          } catch (confirmErr) {
+            return {
+              success: false,
+              status: 'open',
+              field: 'welcome',
+              reply: confirmErr?.message || 'Save karne mein error aaya, kripya dobara koshish karein.',
+              draft: null,
+              chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+            };
+          }
+        }
         if (currentDraft.intent === 'create_client_task') {
           let savedTask = null;
           try {
@@ -6437,9 +6488,10 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(trimmedMessage);
+  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?assign(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|assign\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
+    currentDraft.pendingToolCall ||
     (currentDraft.title && String(currentDraft.title).trim()) ||
     (currentDraft.name && String(currentDraft.name).trim()) ||
     (currentDraft.client && String(currentDraft.client).trim()) ||
@@ -6575,6 +6627,45 @@ const lastAskedField = currentDraft.asked.length > 0
       language: userLang,
       meta: { model: modelName },
     };
+  }
+
+  // --------------------------------------------------------------------------
+  // AGENTIC LLM TOOL-CALLING BRAIN (ChatGPT-equivalent portal assistant)
+  // Handles natural Hindi/Hinglish/English phrasing & typos via role-gated MCP tools.
+  // --------------------------------------------------------------------------
+  const isLiveDbConnected = Boolean(mongoose?.connection?.readyState === 1);
+  const canUsePortalAgentBrain =
+    !actionHandled &&
+    !action &&
+    !pick &&
+    Boolean(trimmedMessage) &&
+    deps.useAgenticOrchestrator !== false &&
+    lastAskedField !== 'attachments' &&
+    !isLanguageSwitchCommand &&
+    (typeof deps.callGroqChatFn === 'function' || (isLiveDbConnected && !hasCallerInjectedOfflineMocks));
+
+  if (canUsePortalAgentBrain) {
+    try {
+      const agentResult = await runPortalAgentTurn({
+        message: trimmedMessage,
+        req,
+        currentDraft,
+        history: Array.isArray(req?.body?.history) ? req.body.history : currentDraft?.history,
+        userLang,
+        now,
+        deps: {
+          ...deps,
+          companyUsers: companyUsers.length > 0 ? companyUsers : deps.companyUsers,
+          accessibleProjects: accessibleProjects.length > 0 ? accessibleProjects : deps.accessibleProjects,
+          accessibleClients: accessibleClients.length > 0 ? accessibleClients : deps.accessibleClients,
+        },
+      });
+      if (agentResult) {
+        return agentResult;
+      }
+    } catch (agentErr) {
+      console.warn('[taskAgentService] Agent orchestrator fallback to deterministic routers:', agentErr?.message || agentErr);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -6829,7 +6920,8 @@ const lastAskedField = currentDraft.asked.length > 0
         clientPlans: deps.clientPlans,
         services: deps.services,
         clientTasks: deps.clientTasks,
-        language: userLang
+        language: userLang,
+        req,
       });
 
       if (groqAnswer) {
@@ -9536,16 +9628,6 @@ const lastAskedField = currentDraft.asked.length > 0
           }
 
           if (matchedPriority) {
-            currentDraft.priority = matchedPriority;
-            actionHandled = true;
-            if (!currentDraft.asked.includes('priority')) currentDraft.asked.push('priority');
-            currentDraft.skipped = currentDraft.skipped.filter((f) => f !== 'priority');
-          } else {
-            // Unrecognized answer to priority question: STAY ON PRIORITY!
-            // Do NOT let slot filler jump back to title or corrupt draft
-            actionHandled = true;
-            const isEnTurn = (userLang === 'en');
-            const priorAskCount = currentDraft.askCounts['priority'] || 0;
             currentDraft.askCounts['priority'] = priorAskCount + 1;
 
             const fieldConfig = TASK_FIELDS.priority || {};
@@ -9837,11 +9919,11 @@ const lastAskedField = currentDraft.asked.length > 0
         if (!isNonPersonalTaskIntent) {
           const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
           const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
-          if (currentDraft.assigneeName && canAssignOthers && currentDraft.intent === 'self_task' && isExplicitAssignCommand) {
+          if ((currentDraft.assigneeName || isExplicitAssignCommand) && canAssignOthers && currentDraft.intent === 'self_task') {
             currentDraft.intent = 'task_assigned_user';
             currentDraft.taskFor = 'others';
             currentDraft.wantsOthers = true;
-          } else if (!hasExistingAssignee && ((isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || (!canAssignOthers))) {
+          } else if (!hasExistingAssignee && !isExplicitAssignCommand && ((isRepeatInstruction) || currentDraft.intent === 'self_task' || (!canAssignOthers))) {
             currentDraft.intent = 'self_task';
             currentDraft.taskFor = 'self';
             currentDraft.wantsOthers = false;
@@ -10437,7 +10519,7 @@ const lastAskedField = currentDraft.asked.length > 0
     // 3c. Regular Assignee disambiguation & scope validation (self_task & task_assigned_user, or create_project members / create_client team)
     const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(trimmedMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(trimmedMessage) || Boolean(currentDraft?.repeatDays?.length > 0);
     const hasExistingAssignee = Boolean(currentDraft.assigneeId || currentDraft.assigneeName || (Array.isArray(currentDraft.assignees) && currentDraft.assignees.length > 0) || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0) || currentDraft.wantsOthers || currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user');
-    const isSelfTask = (!hasExistingAssignee && isRepeatInstruction && !isExplicitAssignCommand) || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self';
+    const isSelfTask = (!isExplicitAssignCommand && !hasExistingAssignee) && (isRepeatInstruction || currentDraft.intent === 'self_task' || currentDraft.taskFor === 'self');
 
     if (isSelfTask && !isExplicitAssignCommand && !hasExistingAssignee) {
       currentDraft.assigneeName = null;

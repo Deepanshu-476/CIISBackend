@@ -516,6 +516,8 @@ function isValidAssigneeCandidate(cand) {
 
   for (const w of words) {
     if (INVALID_ASSIGNEE_WORDS.has(w)) return false;
+    // Allow "test" only when part of a compound user name (e.g. "Vansh test", "Test Admin"), not standalone
+    if (w === 'test' && words.length < 2) return false;
     if (!/^[a-zA-Z\u0900-\u097F]+$/.test(w)) return false;
   }
 
@@ -551,9 +553,6 @@ function extractAssigneeMention(text) {
   const clean = text.trim();
   if (isSelfPhrase(clean)) return null;
 
-  // If text contains multiple names/separators, single assignee extractor must not match
-  if (MULTI_NAME_SEP_REGEX.test(clean)) return null;
-
   // 1. "assign to <Name>" or "task to <Name>"
   const assignToMatch = clean.match(/\b(?:assign(?:ed)?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F]+(?:\s+[a-zA-Z\u0900-\u097F]+)?)/i);
   if (assignToMatch && assignToMatch[1]) {
@@ -561,8 +560,8 @@ function extractAssigneeMention(text) {
     if (cleaned) return cleaned;
   }
 
-  // 2. "<Name> (ko|core|co|koh|kor) task assign(ed) karo" or "<Name> (ko|core|co|koh|kor) assign" or "<Name> ko"
-  const koMatch = clean.match(/([a-zA-Z\u0900-\u097F]{2,}(?:\s+[a-zA-Z\u0900-\u097F]{2,})?)\s+(?:ko|co|koh|kor|के|को)\b(?:\s+(?:ek\s+)?task)?(?:\s+(?:assign(?:ed)?|dena|de\s*do|bhejo|karo|banao))?/i);
+  // 2. "<Name> (ko|co|koh|kor|के|को) task assign(ed) karo" or "<Name> को assign ..." (Devanagari safe boundary)
+  const koMatch = clean.match(/([a-zA-Z\u0900-\u097F]{2,}(?:\s+[a-zA-Z\u0900-\u097F]{2,})?)\s+(?:ko|co|koh|kor|के|को)(?=$|[\s,.;!?])(?:\s+(?:ek\s+|एक\s+)?(?:task|टास्क))?(?:\s+(?:assign(?:ed)?|dena|de\s*do|bhejo|karo|करो|कर\s*दो|banao))?/iu);
   if (koMatch && koMatch[1]) {
     const cleaned = cleanAssigneeName(koMatch[1]);
     if (cleaned) return cleaned;
@@ -576,14 +575,14 @@ function extractAssigneeMention(text) {
   }
 
   // 4. "task assign(ed) karo <Name> ko" or "task assign(ed) karo <Name>"
-  const assignKaroMatch = clean.match(/\b(?:task\s+)?assign(?:ed)?\s+(?:karo|kar\s*do|kardo|karna)\s+([a-zA-Z\u0900-\u097F]{2,})(?:\s+(?:ko|co|koh|ke\s+liye))?/i);
+  const assignKaroMatch = clean.match(/\b(?:task\s+)?assign(?:ed)?\s+(?:karo|kar\s*do|kardo|karna|करो|कर\s*दो)\s+([a-zA-Z\u0900-\u097F]{2,})(?:\s+(?:ko|co|koh|को|ke\s+liye|के\s+लिए))?/iu);
   if (assignKaroMatch && assignKaroMatch[1]) {
     const cleaned = cleanAssigneeName(assignKaroMatch[1]);
     if (cleaned) return cleaned;
   }
 
-  // 5. "<Name> ke liye"
-  const keLiyeMatch = clean.match(/([a-zA-Z\u0900-\u097F]{2,}(?:\s+[a-zA-Z\u0900-\u097F]{2,})?)\s+ke\s+liye\b/i);
+  // 5. "<Name> ke liye" (Devanagari/Hinglish)
+  const keLiyeMatch = clean.match(/([a-zA-Z\u0900-\u097F]{2,}(?:\s+[a-zA-Z\u0900-\u097F]{2,})?)\s+(?:ke\s+liye|के\s+लिए)(?=$|[\s,.;!?])/iu);
   if (keLiyeMatch && keLiyeMatch[1]) {
     const cleaned = cleanAssigneeName(keLiyeMatch[1]);
     if (cleaned) return cleaned;
@@ -1481,9 +1480,34 @@ const SELF_INTRO_REGEX = /^(?:hello|hi|namaste|hey)?[\s,;]*(?:my\s+name\s+is|i\s
 
 const INITIATION_PHRASE_REGEX = /^(?:hello|hi|namaste|hey)?[\s,;]*(?:mera\s+)?(?:ek\s+)?(?:naya\s+|new\s+)?(?:personal\s+|self\s+)?(?:task|kaam|काम|टास्क)\s*(?:banao|bana\s*do|banayein|create\s*karo|create\s*kar\s*do|karna\s*hai|likho|daalo|add\s*karo|बनाओ|बनाएं|बना\s*दो|करना\s*है)?$/i;
 
+const COMMAND_TYPO_MAP = {
+  personsal: 'personal',
+  persnal: 'personal',
+  prsonal: 'personal',
+  perosnal: 'personal',
+  peronal: 'personal',
+  parsonal: 'personal',
+  presonal: 'personal',
+  personl: 'personal',
+  personel: 'personal',
+  crete: 'create',
+  craete: 'create',
+  creat: 'create',
+  cretae: 'create',
+  taks: 'task',
+  tsak: 'task',
+  taask: 'task',
+  ugrent: 'urgent',
+  urjent: 'urgent',
+};
+
+function normalizeCommandTyposForMatch(text) {
+  return String(text || '').replace(/\b[a-z]+\b/gi, (word) => COMMAND_TYPO_MAP[word.toLowerCase()] || word);
+}
+
 function isInitiationPhrase(text) {
   if (!text) return false;
-  const clean = text.trim().toLowerCase().replace(/[\s,.;:!?]+/g, ' ');
+  const clean = normalizeCommandTyposForMatch(text.trim().toLowerCase().replace(/[\s,.;:!?]+/g, ' '));
   if (INITIATION_PHRASE_REGEX.test(clean)) return true;
   return /^(?:hello|hi|hey|namaste|please|plz)?[\s,;]*(?:create|make|add|start|banao|bana\s*do|banayein)\s*(?:a\s+|an\s+|the\s+|my\s+|one\s+|mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:ek\s+)?(?:new\s+|naya\s+|naye\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan|काम|टास्क)$/i.test(clean) ||
     /^(?:mera\s+|meri\s+|mere\s+|apna\s+|apne\s+)?(?:ek\s+)?(?:naya\s+|nayi\s+|naye\s+|new\s+)?(?:personal\s+|self\s+)?(?:task|project|client|plan|काम|टास्क)\s*(?:banao|bana\s*do|banayein|create\s*karo|create|karo)$/i.test(clean) ||
@@ -1564,8 +1588,8 @@ function isInvalidOrCommandTitle(title, message = '', assigneeName = '') {
   const t = title.trim();
   if (t.length === 0) return true;
 
-  const normTitle = t.toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim();
-  const normMsg = String(message || '').toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim();
+  const normTitle = normalizeCommandTyposForMatch(t.toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim());
+  const normMsg = normalizeCommandTyposForMatch(String(message || '').toLowerCase().replace(/[\s.,!?;:।]+/gu, ' ').trim());
 
   // Strip punctuation and check bare fillers ("hlo", "hello", "hi", "hey", "ya", "yes", "ok", "ko", "haan", "nahi", etc.)
   const cleanBare = normTitle.replace(/^[#@$%&*+=~`<>{}()[\]\\/|'"]+|[#@$%&*+=~`<>{}()[\]\\/|'"]+$/g, '').trim();

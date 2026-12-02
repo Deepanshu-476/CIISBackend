@@ -410,4 +410,37 @@ describe('Groq Whisper Transcription Suite', () => {
       }
     );
   });
+
+  it('13. Whisper prompt sent to Groq always stays within 896-character API cap', async (t) => {
+    setCachedKeysForTesting(['offline-transcription-placeholder']);
+    t.after(() => setCachedKeysForTesting([]));
+
+    let capturedPrompt = '';
+    const checkPromptFetch = async (_url, { body }) => {
+      capturedPrompt = body.get('prompt') || '';
+      return Response.json({ text: 'task create karo', language: 'hi' });
+    };
+
+    await transcribeAudio(sampleWav, { language: 'auto' }, { fetchFn: checkPromptFetch });
+    assert.ok(capturedPrompt.length > 0 && capturedPrompt.length <= 896, `Prompt length ${capturedPrompt.length} exceeds 896`);
+
+    const oversized = 'A'.repeat(1200);
+    await transcribeAudio(sampleWav, { language: 'hi' }, { fetchFn: checkPromptFetch, prompt: oversized });
+    assert.ok(capturedPrompt.length <= 896, `Overridden prompt length ${capturedPrompt.length} exceeds 896`);
+  });
+
+  it('14. Dynamic Whisper prompt includes company entities <= 880 chars and repairs phonetic mishears', () => {
+    const { buildDynamicWhisperPrompt, repairTranscriptEntities } = require('../services/ai/transcribeService');
+    const prompt = buildDynamicWhisperPrompt(null, ['Vansh Test', 'Bloom and Blush', 'Portal Rebuild']);
+    assert.ok(prompt.length <= 880);
+    assert.match(prompt, /Vansh Test/);
+    assert.match(prompt, /Bloom and Blush/);
+
+    const repaired = repairTranscriptEntities('ek task Wansh text ko assign karo for Bloom n Blush', ['Vansh Test', 'Bloom and Blush']);
+    assert.equal(repaired, 'ek task Vansh Test ko assign karo for Bloom and Blush');
+
+    // Should never corrupt normal CRM words
+    const safeNormal = repairTranscriptEntities('task pending hai status completed kardo', ['Vansh Test']);
+    assert.equal(safeNormal, 'task pending hai status completed kardo');
+  });
 });

@@ -6,6 +6,20 @@ const FALLBACK_MODEL = 'openai/gpt-oss-20b';
 
 const path = require('path');
 const { executeWithGroqFallback, getGroqApiKeys } = require('./groqKeyManager');
+const { consumeTaskBudget, getEmployeeTokenUsageSummary } = require('../../middleware/aiTaskBudget');
+
+async function trackGroqTokenUsage(req, tokensUsed, deps = {}) {
+  if (!req?.user?._id || !(Number(tokensUsed) > 0)) return null;
+  try {
+    const consumeFn = deps.consumeTaskBudget || req?._deps?.consumeTaskBudget || consumeTaskBudget;
+    await consumeFn(req, tokensUsed);
+    const summaryFn = deps.getEmployeeTokenUsageSummary || getEmployeeTokenUsageSummary;
+    if (typeof summaryFn === 'function') {
+      return await summaryFn(req.user);
+    }
+  } catch {}
+  return null;
+}
 
 function getGroqApiKey() {
   const keys = getGroqApiKeys();
@@ -13,40 +27,71 @@ function getGroqApiKey() {
 }
 
 /**
- * Call Groq chat completions with key rotation (primary -> secondary) and fallback models.
+ * Call Groq chat completions (plain or tool-calling) with key rotation, BYOK support, and fallback models.
  */
-async function callGroq({ systemPrompt, userMessage, maxTokens = 250, temperature = 0.2 }) {
-  const keys = getGroqApiKeys();
-  if (keys.length === 0) return null;
+async function callGroqChat({
+  messages = [],
+  tools = null,
+  toolChoice = 'auto',
+  maxTokens = 450,
+  temperature = 0.2,
+  timeoutMs = 12000,
+  company = null,
+} = {}) {
+  const isClientApiKey = company?.aiApiKeySource === 'client';
+  const customGroqKey = company?.customGroqApiKey;
+  const keyOptions = isClientApiKey
+    ? { customApiKey: customGroqKey, strictCustomOnly: true }
+    : {};
 
-  const modelsToTry = [PRIMARY_MODEL, 'openai/gpt-oss-120b', FALLBACK_MODEL];
+  if (!isClientApiKey && getGroqApiKeys().length === 0) return null;
+  if (isClientApiKey && (!customGroqKey || !String(customGroqKey).trim())) return null;
+
+  const hasTools = Array.isArray(tools) && tools.length > 0;
+  // Prioritize higher-ITPM tool-capable models first to avoid qwen's strict 7k ITPM 429 cooldowns
+  const modelsToTry = hasTools
+    ? ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', PRIMARY_MODEL, FALLBACK_MODEL]
+    : [PRIMARY_MODEL, 'openai/gpt-oss-120b', FALLBACK_MODEL];
 
   try {
     return await executeWithGroqFallback(async (apiKey) => {
       for (const model of modelsToTry) {
         try {
+          const body = {
+            model,
+            messages,
+            max_tokens: maxTokens,
+            temperature,
+          };
+          if (hasTools) {
+            body.tools = tools;
+            body.tool_choice = toolChoice || 'auto';
+          }
+
           const res = await axios.post(
             GROQ_CHAT_URL,
-            {
-              model,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userMessage }
-              ],
-              max_tokens: maxTokens,
-              temperature
-            },
+            body,
             {
               headers: {
-                Authorization: `Bearer ${apiKey}`,
+                Authorization: `Bearer ${String(apiKey).trim()}`,
                 'Content-Type': 'application/json'
               },
-              timeout: 7000
+              timeout: timeoutMs
             }
           );
 
-          const content = res.data?.choices?.[0]?.message?.content?.trim();
-          if (content) return content;
+          const choiceMsg = res.data?.choices?.[0]?.message;
+          const content = typeof choiceMsg?.content === 'string' ? choiceMsg.content.trim() : '';
+          const toolCalls = Array.isArray(choiceMsg?.tool_calls) ? choiceMsg.tool_calls : [];
+          if (content || toolCalls.length > 0) {
+            return {
+              message: choiceMsg,
+              content,
+              toolCalls,
+              usage: res.data?.usage || null,
+              model,
+            };
+          }
         } catch (err) {
           const status = err.response?.status;
           // If 429 or auth error, throw so executeWithGroqFallback rotates to secondary key
@@ -57,11 +102,28 @@ async function callGroq({ systemPrompt, userMessage, maxTokens = 250, temperatur
         }
       }
       return null;
-    });
+    }, keyOptions);
   } catch (err) {
     console.warn('[groqCrmHelper] All keys/models failed:', err.response?.data?.error?.message || err.message);
     return null;
   }
+}
+
+/**
+ * Simple text completion helper built on top of callGroqChat.
+ */
+async function callGroq({ systemPrompt, userMessage, maxTokens = 250, temperature = 0.2, company = null }) {
+  const result = await callGroqChat({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage }
+    ],
+    maxTokens,
+    temperature,
+    timeoutMs: 7000,
+    company,
+  });
+  return result?.content || null;
 }
 
 /**
@@ -78,9 +140,11 @@ async function answerWithGroqCRM({
   clientPlans = [],
   services = [],
   clientTasks = [],
-  language = 'hinglish'
+  language = 'hinglish',
+  req = null,
 }) {
-  const apiKey = getGroqApiKey();
+  const companyObj = req?.user?.company || user?.company || null;
+  const apiKey = companyObj?.aiApiKeySource === 'client' ? companyObj?.customGroqApiKey : getGroqApiKey();
   if (!apiKey || !message || typeof message !== 'string') return null;
 
   const rawName = String(user?.name || user?.userName || '').trim();
@@ -185,7 +249,20 @@ ${taskSummary}
 
 User Query: ${message}`;
 
-  return await callGroq({ systemPrompt, userMessage, maxTokens: 250, temperature: 0.2 });
+  const chatRes = await callGroqChat({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage }
+    ],
+    maxTokens: 250,
+    temperature: 0.2,
+    timeoutMs: 7000,
+    company: req?.user?.company || user?.company || null,
+  });
+  if (chatRes?.usage?.total_tokens && req) {
+    await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
+  }
+  return chatRes?.content || null;
 }
 
 const VALID_UPDATE_STATUSES = new Set(['pending', 'in progress', 'on hold', 'completed', 'planning', 'active', 'cancelled']);
@@ -200,6 +277,7 @@ async function parseCrmUpdateWithGroq({
   taskTitles = [],
   projectNames = [],
   callLlmFn = null,
+  req = null,
 }) {
   if (!message || typeof message !== 'string') return null;
   if (!callLlmFn && getGroqApiKeys().length === 0) return null;
@@ -219,9 +297,25 @@ Rules:
 Accessible Projects: ${projectList.length ? projectList.map(p => `"${p}"`).join(', ') : 'None'}
 User Message: "${message}"`;
 
-  const raw = callLlmFn
-    ? await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList })
-    : await callGroq({ systemPrompt, userMessage, maxTokens: 120, temperature: 0 });
+  let raw = null;
+  if (callLlmFn) {
+    raw = await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList });
+  } else {
+    const chatRes = await callGroqChat({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userMessage }
+      ],
+      maxTokens: 120,
+      temperature: 0,
+      timeoutMs: 7000,
+      company: req?.user?.company || null,
+    });
+    raw = chatRes?.content || null;
+    if (chatRes?.usage?.total_tokens && req) {
+      await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
+    }
+  }
   if (!raw) return null;
 
   let parsed = raw;
@@ -249,6 +343,8 @@ User Message: "${message}"`;
 
 module.exports = {
   callGroq,
+  callGroqChat,
+  trackGroqTokenUsage,
   answerWithGroqCRM,
   parseCrmUpdateWithGroq,
 };
