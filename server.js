@@ -1175,6 +1175,23 @@ const blockSensitiveStaticAccess = (req, res, next) => {
 app.use("/api/uploads", blockSensitiveStaticAccess);
 app.use("/uploads", blockSensitiveStaticAccess);
 
+// Uploaded files must never run as a web page on the API domain (stored XSS through an uploaded
+// .html / .svg / .js). Such files are sent as downloads inside a sandbox; images, videos and PDFs
+// still open normally.
+const ACTIVE_UPLOAD_EXT = /\.(html?|xhtml|svgz?|xml|js|mjs|htm|shtml|php|swf)$/i;
+const neutraliseActiveUploads = (req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  let filePath = "";
+  try { filePath = decodeURIComponent(req.path || ""); } catch (_err) { filePath = req.path || ""; }
+  if (ACTIVE_UPLOAD_EXT.test(filePath)) {
+    res.setHeader("Content-Disposition", "attachment");
+    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+  }
+  next();
+};
+app.use("/api/uploads", neutraliseActiveUploads);
+app.use("/uploads", neutraliseActiveUploads);
+
 const staticCacheOptions = {
   maxAge: '7d',
   etag: true,

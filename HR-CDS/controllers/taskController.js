@@ -44,7 +44,14 @@ const {
   getUserStatusChangedAt,
   getClientLegacyStatusChangedAt,
   getTaskSourceAwareDate,
-  trimStatusHistoryForList
+  trimStatusHistoryForList,
+  getTaskManagementCompanyFilter,
+  getPersonalTaskCriteria,
+  getAssignedTaskCriteria,
+  getClientTaskAssigneeCriteria,
+  getCleanTaskDateRange: getTaskManagementDateRange,
+  getCleanTaskStatus,
+  calculateUnifiedTaskStats: calculateTaskManagementStats
 } = require('./taskHelper');
 
 const TASK_USER_POPULATE_FIELDS = 'name email role jobRole companyRole profileImage avatar department branch assignedBranches';
@@ -3049,9 +3056,11 @@ exports.getUserDetailedAnalytics = async (req, res) => {
 const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   const companyCode = getRequestCompanyCode(req);
   const requestCompanyId = getRequestCompanyId(req);
+  const taskManagementScope = queryOptions.scope === 'task-management';
+  const ownTaskManagementScope = taskManagementScope && String(req.user._id || req.user.id) === String(userId);
   const groupScopeClauses = [];
-  if (requestCompanyId) groupScopeClauses.push({ $or: [{ company: requestCompanyId }, { company: { $exists: false } }] });
-  if (companyCode) groupScopeClauses.push({ $or: [{ companyCode: buildExactCompanyCodeFilter(companyCode) }, { companyCode: { $exists: false } }] });
+  if (!ownTaskManagementScope && requestCompanyId) groupScopeClauses.push({ $or: [{ company: requestCompanyId }, { company: { $exists: false } }] });
+  if (!ownTaskManagementScope && companyCode) groupScopeClauses.push({ $or: [{ companyCode: buildExactCompanyCodeFilter(companyCode) }, { companyCode: { $exists: false } }] });
   const [targetUser, groups] = await Promise.all([
     loadTargetUserInRequestCompany(userId, req, 'name email company companyCode'),
     Group.find({
@@ -3063,12 +3072,16 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   if (!targetUser) return [];
   const groupIds = groups.map(g => g._id);
 
-  const companyFilter = buildExactCompanyCodeFilter(companyCode);
+  const companyFilter = ownTaskManagementScope
+    ? getTaskManagementCompanyFilter(companyCode)
+    : buildExactCompanyCodeFilter(companyCode);
   const companyClients = companyCode
     ? await Client.find({ companyCode: companyFilter }).select('_id').lean()
     : [];
   const companyClientIds = companyClients.map(client => client._id);
-  const range = getCleanTaskDateRange({
+  // Task Management filters the merged list by report date, including active
+  // tasks with no due date. Its results cannot be prefiltered by stored dates.
+  const range = taskManagementScope ? null : getCleanTaskDateRange({
     period: queryOptions.fromDate || queryOptions.toDate ? 'all' : queryOptions.period,
     fromDate: queryOptions.fromDate,
     toDate: queryOptions.toDate
@@ -3093,12 +3106,14 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   ] : null;
 
   const assignedOnly = String(queryOptions.scope || '').trim().toLowerCase() === 'assigned';
+  const assignmentCriteria = [{ assignedUsers: userId }, { assignedGroups: { $in: groupIds } }];
+  if (!assignedOnly) assignmentCriteria.push({ createdBy: userId });
   const personalQuery = {
     isActive: true,
     companyCode: companyFilter,
-    $or: assignedOnly
-      ? [{ assignedUsers: userId }, { assignedGroups: { $in: groupIds } }]
-      : [{ assignedUsers: userId }, { assignedGroups: { $in: groupIds } }, { createdBy: userId }]
+    $or: taskManagementScope
+      ? [getPersonalTaskCriteria(userId), getAssignedTaskCriteria(userId, groupIds)]
+      : assignmentCriteria
   };
   if (dateOr) personalQuery.$and = [{ $or: dateOr }];
   if (priority) personalQuery.priority = new RegExp(`^${priority}$`, 'i');
@@ -3109,7 +3124,10 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
     ];
   }
 
-  const clientQuery = {
+  const clientQuery = taskManagementScope ? {
+    clientId: { $in: companyClientIds },
+    $or: getClientTaskAssigneeCriteria(ownTaskManagementScope ? req.user : targetUser)
+  } : {
     ...(companyCode ? {
       $and: [{
         $or: [
@@ -3151,9 +3169,9 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   }
 
   const projectTaskElemMatch = {
-    $and: [{
-      $or: [{ assignedTo: userId }, { assignedUsers: userId }]
-    }]
+    $and: [taskManagementScope
+      ? { assignedTo: userId }
+      : { $or: [{ assignedTo: userId }, { assignedUsers: userId }] }]
   };
   if (range) {
     projectTaskElemMatch.$and.push({
@@ -3178,7 +3196,7 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
 
   const projectQuery = {
     tasks: { $elemMatch: projectTaskElemMatch },
-    ...((requestCompanyId || companyCode) ? {
+    ...(!ownTaskManagementScope && (requestCompanyId || companyCode) ? {
       $or: [
         ...(requestCompanyId ? [{ company: requestCompanyId }] : []),
         ...(companyCode ? [{ companyCode: companyFilter }] : []),
@@ -3218,11 +3236,16 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   ]);
 
   const personalFormatted = personalTasks.map(t => {
-    const userStatus = normalizeTaskStatus(
-      t.statusByUser?.find(item => item.user?.toString() === userId.toString())?.status || t.overallStatus || 'pending'
-    );
     const createdById = (t.createdBy?._id || t.createdBy)?.toString();
     const taskSource = createdById === userId.toString() ? 'self' : 'assigned';
+    const userStatuses = t.statusByUser || [];
+    const matchesUser = item => String(item.user?._id || item.user) === String(userId);
+    const userEntry = taskManagementScope
+      ? (taskSource === 'self' ? null : userStatuses.findLast(matchesUser))
+      : userStatuses.find(matchesUser);
+    const userStatus = normalizeTaskStatus(
+      userEntry?.status || t.overallStatus || 'pending'
+    );
     const displayStatus = userStatus;
 
     return {
@@ -3290,7 +3313,7 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
       const assignedTo = task.assignedTo?._id || task.assignedTo;
       const targetUserId = userId.toString();
       const isAssignedToUser = assignedTo?.toString() === targetUserId
-        || (task.assignedUsers || []).some(user => String(user?._id || user) === targetUserId);
+        || (!taskManagementScope && (task.assignedUsers || []).some(user => String(user?._id || user) === targetUserId));
       if (!isAssignedToUser) return;
 
       const projectStatus = normalizeProjectTaskStatus(task.status);
@@ -3379,7 +3402,12 @@ const filterUserTasks = (tasks, query) => {
   const { period, search, status, priority, taskType, project, client } = query;
   const fromDate = query.fromDate || query.startDate;
   const toDate = query.toDate || query.endDate;
-  const range = getCleanTaskDateRange({ period: fromDate || toDate ? 'all' : period, fromDate, toDate });
+  const taskManagementScope = query.scope === 'task-management';
+  const resolveRange = taskManagementScope ? getTaskManagementDateRange : getCleanTaskDateRange;
+  const range = resolveRange({ period: fromDate || toDate ? 'all' : period, fromDate, toDate });
+  const scopedStatuses = taskManagementScope && status && status !== 'all'
+    ? new Set(String(status).split(',').map(normalizeTaskStatus))
+    : null;
 
   return tasks.filter(t => {
 
@@ -3399,7 +3427,9 @@ const filterUserTasks = (tasks, query) => {
 
     if (status && status !== 'all') {
       const queryStatus = normalizeTaskStatus(status);
-      if (queryStatus === 'overdue') {
+      if (scopedStatuses) {
+        if (!scopedStatuses.has(getCleanTaskStatus(t))) return false;
+      } else if (queryStatus === 'overdue') {
         const isOverdue = isTaskOverdueForStatus(t.dueDateTime || t.dueDate, t.userStatus, t);
         if (!isOverdue && t.status !== 'overdue') return false;
       } else {
@@ -3839,17 +3869,19 @@ exports.getUserAllTasksPaginated = async (req, res) => {
       cancelled: 0
     };
 
-    statsBaseTasks.forEach(task => {
-      const status = normalizeTaskStatus(task.userStatus || task.status);
-      const overdue = isTaskOverdueForStatus(task.dueDateTime || task.dueDate, status, task);
-      if (overdue) {
-        counts.overdue += 1;
-      } else if (status !== 'overdue' && counts[status] !== undefined) {
-        counts[status] += 1;
-      } else {
-        counts.pending += 1;
-      }
-    });
+    if (req.query.scope !== 'task-management') {
+      statsBaseTasks.forEach(task => {
+        const status = normalizeTaskStatus(task.userStatus || task.status);
+        const overdue = isTaskOverdueForStatus(task.dueDateTime || task.dueDate, status, task);
+        if (overdue) {
+          counts.overdue += 1;
+        } else if (status !== 'overdue' && counts[status] !== undefined) {
+          counts[status] += 1;
+        } else {
+          counts.pending += 1;
+        }
+      });
+    }
 
     let personalCount = 0;
     let projectCount = 0;
@@ -3875,17 +3907,22 @@ exports.getUserAllTasksPaginated = async (req, res) => {
       percentage: counts.total > 0 ? Math.round((count / counts.total) * 100) : 0
     });
 
+    const statusCounts = req.query.scope === 'task-management'
+      ? calculateTaskManagementStats(statsBaseTasks)
+      : {
+        total: counts.total,
+        pending: toStat(counts.pending),
+        inProgress: toStat(counts['in-progress']),
+        completed: toStat(counts.completed),
+        overdue: toStat(counts.overdue),
+        onHold: toStat(counts.onhold),
+        reopen: toStat(counts.reopen),
+        rejected: toStat(counts.rejected),
+        cancelled: toStat(counts.cancelled)
+      };
     const calculatedStats = {
-      total: counts.total,
-      pending: toStat(counts.pending),
-      inProgress: toStat(counts['in-progress']),
-      completed: toStat(counts.completed),
-      overdue: toStat(counts.overdue),
-      onhold: toStat(counts.onhold),
-      onHold: toStat(counts.onhold),
-      reopen: toStat(counts.reopen),
-      rejected: toStat(counts.rejected),
-      cancelled: toStat(counts.cancelled),
+      ...statusCounts,
+      onhold: statusCounts.onHold,
       personal: toStat(personalCount),
       project: toStat(projectCount),
       client: toStat(clientCount),

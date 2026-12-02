@@ -446,6 +446,7 @@ const isPlatformOwner = (user) => (
   user?.superAdmin === true
 );
 exports.isPlatformOwner = isPlatformOwner;
+exports.PLATFORM_OWNER_EMAIL = PLATFORM_OWNER_EMAIL;
 exports.requirePlatformOwner = (req, res, next) => {
   if (isPlatformOwner(req.user)) return next();
   return res.status(403).json({ success: false, message: 'Only the platform owner can perform this action.' });

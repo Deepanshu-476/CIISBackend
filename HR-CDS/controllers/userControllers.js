@@ -1877,6 +1877,18 @@ exports.getUser = async (req, res) => {
       createdBy: user.createdBy
     };
 
+    // Salary, bank, ID and family details: only the person, HR/admin/owner roles, or someone
+    // given Employee Details in Page Management. Other colleagues get the basic profile.
+    const isSelf = String(req.user?._id || req.user?.id || '') === String(user._id);
+    const canSeeSensitive = isSelf || isPrivilegedPiiViewer(req.user) ||
+      await hasPageAccess(req.user, { paths: EMPLOYEE_DETAILS_PAGE, action: 'view' }).catch(() => false);
+    if (!canSeeSensitive) {
+      SENSITIVE_USER_LIST_KEYS.forEach(key => { delete formattedUser[key]; });
+      delete formattedUser.additionalDetails;
+      delete formattedUser.properties;
+      delete formattedUser.propertyOwned;
+    }
+
     return successResponse(res, 200, {
       user: formattedUser
     });
@@ -2224,8 +2236,18 @@ exports.updateSelfUser = async (req, res) => {
       'companyRole', 'role', 'jobRole', 'employeeType', 'salary', 'isActive',
       'branch', 'assignedBranches', 'company', 'companyCode', 'workFromHome',
       'isWorkFromHome', 'isRemote', 'workMode', 'attendanceType', 'isVerified',
-      'registrationSource', 'reportingManager', 'dateOfJoining'
+      'registrationSource', 'reportingManager', 'dateOfJoining',
+      // Privilege, login-lock and client-portal link fields are never self-editable.
+      'isSuperAdmin', 'superAdmin', 'isCompanyOwner', 'isOwner', 'isPlatformOwner', 'userType',
+      'loginAttempts', 'failedLoginAttempts', 'lockUntil', 'additionalDetails',
+      'registrationStatus', 'registrationVerification', 'verificationToken', 'createdBy',
+      'employeeId', 'lastLogin', 'lastPasswordChange'
     ]);
+    if (req.body.email !== undefined &&
+        String(req.body.email || '').trim().toLowerCase() === require('../../middleware/authMiddleware').PLATFORM_OWNER_EMAIL &&
+        String(user.email || '').trim().toLowerCase() !== require('../../middleware/authMiddleware').PLATFORM_OWNER_EMAIL) {
+      return errorResponse(res, 400, "This email address is reserved and cannot be used.");
+    }
 
     Object.keys(req.body).forEach(key => {
       if (!blockedUpdateFields.has(key)) {
