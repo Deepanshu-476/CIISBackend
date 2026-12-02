@@ -238,7 +238,8 @@ const isOpenSummaryTask = (task = {}) => OPEN_TASK_STATUSES.includes(normalizeTa
 const isLateSummaryTask = (task = {}, now = new Date()) => {
   const status = normalizeTaskStatus(task.status || "pending");
   if (status === "overdue") return true;
-  return status === "pending" && Boolean(task.dueDate) && new Date(task.dueDate) < now;
+  const due = task.dueDateTime || task.dueDate;
+  return status === "pending" && Boolean(due) && new Date(due) < now;
 };
 
 const syncTaskStatusWithDueDate = (task) => {
@@ -1225,7 +1226,8 @@ exports.getProjectById = async (req, res) => {
                   assignedTo: "$$t.assignedTo",
                   assignedUsers: "$$t.assignedUsers",
                   status: "$$t.status",
-                  dueDate: "$$t.dueDate"
+                  dueDate: "$$t.dueDate",
+                  dueDateTime: "$$t.dueDateTime"
                 }
               }
             },
@@ -2205,6 +2207,7 @@ exports.updateTask = async (req, res) => {
           throw new Error("Invalid task due date");
         }
         task.dueDate = nextDueDate;
+        task.dueDateTime = nextDueDate;
         return;
       }
 
@@ -2235,7 +2238,7 @@ exports.updateTask = async (req, res) => {
 
       task[key] = updateData[key];
     });
-    if (!wasOverdue || companyWrite) syncTaskStatusWithDueDate(task);
+    if (!wasOverdue || lateTaskWrite) syncTaskStatusWithDueDate(task);
     task.updatedAt = new Date();
     project.markModified("tasks");
 

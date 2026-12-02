@@ -16,6 +16,9 @@ const sharp = require('sharp');
 const { notifyDirectUsers, notifyPageUsers } = require('../utils/systemNotificationService');
 const {
   normalizeTaskRecurrenceFields,
+  getNextRecurringDate,
+  getIndiaDayRange,
+  toValidDate,
 } = require('../utils/taskRecurrence');
 
 const TASK_USER_POPULATE_FIELDS = 'name email role jobRole companyRole profileImage avatar department branch assignedBranches';
@@ -32,16 +35,20 @@ const getCleanTaskDateRange = ({ period = 'all', fromDate, toDate }) => {
   if (fromDate || toDate) {
     const range = {};
     if (fromDate) {
-      const start = new Date(fromDate);
+      const start = /^\d{4}-\d{2}-\d{2}$/.test(String(fromDate))
+        ? new Date(`${fromDate}T00:00:00.000+05:30`)
+        : new Date(fromDate);
       if (!isNaN(start.getTime())) {
-        start.setHours(0, 0, 0, 0);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate))) start.setHours(0, 0, 0, 0);
         range.$gte = start;
       }
     }
     if (toDate) {
-      const end = new Date(toDate);
+      const end = /^\d{4}-\d{2}-\d{2}$/.test(String(toDate))
+        ? new Date(`${toDate}T23:59:59.999+05:30`)
+        : new Date(toDate);
       if (!isNaN(end.getTime())) {
-        end.setHours(23, 59, 59, 999);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(toDate))) end.setHours(23, 59, 59, 999);
         range.$lte = end;
       }
     }
@@ -596,14 +603,144 @@ const matchesAssignedUser = (task, assignedTo) => {
     || String(task.userId?._id || task.userId?.id || task.userId || '') === target;
 };
 
+const toIstDayKey = (value) => {
+  const date = toValidDate(value);
+  if (!date) return '';
+  return moment(date).utcOffset(330).format('YYYY-MM-DD');
+};
+
+// When filtering for tomorrow or a future date range, scheduled repeat tasks haven't been
+// written by the daily cron / clock-in job yet. Project read-only preview entries for those
+// upcoming dates so users can verify tomorrow's recurring tasks right away.
+const expandRecurringTaskPreviews = (tasks, req) => {
+  if (!Array.isArray(tasks) || tasks.length === 0) return tasks;
+
+  const { period, dateField, overdue } = req.query || {};
+  const fromDate = req.query?.fromDate || req.query?.startDate;
+  const toDate = req.query?.toDate || req.query?.endDate;
+  const range = getCleanTaskDateRange({ period: fromDate || toDate ? 'all' : period, fromDate, toDate });
+  if (!range || !range.$lte) return tasks;
+
+  const normalizedField = String(dateField || '').trim().toLowerCase();
+  if (['createdat', 'createddate', 'completedat', 'completiondate'].includes(normalizedField)) return tasks;
+  if (overdue === 'true' || overdue === 'overdue') return tasks;
+
+  const todayBounds = getIndiaDayRange(new Date());
+  if (!todayBounds || range.$lte <= todayBounds.end) return tasks;
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const tomorrowStart = new Date(todayBounds.end.getTime() + 1);
+  const previewStart = range.$gte && range.$gte > tomorrowStart ? range.$gte : tomorrowStart;
+  const maxHorizonEnd = new Date(todayBounds.end.getTime() + (366 * DAY_MS));
+  const rangeEnd = range.$lte < maxHorizonEnd ? range.$lte : maxHorizonEnd;
+  if (previewStart > rangeEnd) return tasks;
+
+  const existingDayKeysBySeries = new Map();
+  const seriesTemplateMap = new Map();
+
+  tasks.forEach(task => {
+    if (!task || !['self', 'assigned'].includes(task.__taskSource || task.taskSource)) return;
+    const seriesId = String(task.recurrenceSourceId || task._id || '');
+    if (!seriesId) return;
+
+    const taskDateKey = toIstDayKey(task.dueDateTime || task.dueDate);
+    if (taskDateKey) {
+      if (!existingDayKeysBySeries.has(seriesId)) existingDayKeysBySeries.set(seriesId, new Set());
+      existingDayKeysBySeries.get(seriesId).add(taskDateKey);
+    }
+
+    const recurring = normalizeTaskRecurrenceFields(task);
+    if (!recurring.isRecurring || recurring.repeatPattern === 'none' || task.recurrenceStoppedAt) return;
+
+    const currentBest = seriesTemplateMap.get(seriesId);
+    if (!currentBest || (!task.recurrenceSourceId && currentBest.recurrenceSourceId)) {
+      seriesTemplateMap.set(seriesId, task);
+    } else if (Boolean(task.recurrenceSourceId) === Boolean(currentBest.recurrenceSourceId)) {
+      const currentDue = toValidDate(currentBest.dueDateTime || currentBest.dueDate)?.getTime() || 0;
+      const nextDue = toValidDate(task.dueDateTime || task.dueDate)?.getTime() || 0;
+      if (nextDue > currentDue) seriesTemplateMap.set(seriesId, task);
+    }
+  });
+
+  if (seriesTemplateMap.size === 0) return tasks;
+
+  const previews = [];
+  const MAX_PREVIEWS_PER_SERIES = 120;
+
+  seriesTemplateMap.forEach((template, seriesId) => {
+    const { repeatPattern, repeatDays, isRecurring, recurrenceEndDate } = normalizeTaskRecurrenceFields(template);
+    const baseDue = toValidDate(template.dueDateTime || template.dueDate);
+    if (!isRecurring || repeatPattern === 'none' || !baseDue) return;
+
+    const seriesEnd = recurrenceEndDate && recurrenceEndDate < rangeEnd ? recurrenceEndDate : rangeEnd;
+    if (previewStart > seriesEnd) return;
+
+    const baseDay = getIndiaDayRange(baseDue);
+    const previewStartDay = getIndiaDayRange(previewStart);
+    let anchor = baseDue;
+    if (repeatPattern === 'daily' && repeatDays.length === 0 && baseDay && previewStartDay) {
+      const daysDiff = Math.floor((previewStartDay.start - baseDay.start) / DAY_MS);
+      if (daysDiff > 1) {
+        anchor = new Date(baseDue.getTime() + ((daysDiff - 1) * DAY_MS));
+      }
+    }
+
+    let occurrence = getNextRecurringDate(anchor, repeatPattern, repeatDays);
+    let guard = 0;
+    while (occurrence && occurrence < previewStart && guard < 400) {
+      occurrence = getNextRecurringDate(occurrence, repeatPattern, repeatDays);
+      guard += 1;
+    }
+
+    const existingDays = existingDayKeysBySeries.get(seriesId) || new Set();
+    let count = 0;
+    while (occurrence && occurrence <= seriesEnd && count < MAX_PREVIEWS_PER_SERIES) {
+      if (occurrence >= previewStart) {
+        const occKey = toIstDayKey(occurrence);
+        if (occKey && !existingDays.has(occKey)) {
+          existingDays.add(occKey);
+          previews.push({
+            ...template,
+            _id: `${seriesId}_preview_${occKey}`,
+            _sourceTaskId: template._id,
+            recurrenceSourceId: seriesId,
+            dueDateTime: occurrence,
+            dueDate: occurrence,
+            reportDate: occurrence,
+            createdAt: occurrence,
+            status: 'pending',
+            userStatus: 'pending',
+            overallStatus: 'pending',
+            creatorStatus: template.creatorStatus ? { ...template.creatorStatus, status: 'pending' } : template.creatorStatus,
+            statusByUser: Array.isArray(template.statusByUser)
+              ? template.statusByUser.map(s => ({ ...s, status: 'pending', statusChangedAt: null }))
+              : [],
+            statusHistory: [],
+            completionDate: null,
+            completedAt: null,
+            statusChangedAt: null,
+            isOverdue: false,
+            isRecurringPreview: true,
+          });
+          count += 1;
+        }
+      }
+      occurrence = getNextRecurringDate(occurrence, repeatPattern, repeatDays);
+    }
+  });
+
+  return previews.length ? [...tasks, ...previews] : tasks;
+};
+
 const applyCleanListFilters = (tasks, req) => {
+  const candidateTasks = expandRecurringTaskPreviews(tasks, req);
   const { status, search, period, priority, overdue, assignedTo, dateField } = req.query;
   const fromDate = req.query.fromDate || req.query.startDate;
   const toDate = req.query.toDate || req.query.endDate;
   const range = getCleanTaskDateRange({ period: fromDate || toDate ? 'all' : period, fromDate, toDate });
   const query = search ? String(search).trim().toLowerCase() : '';
 
-  return tasks.filter(t => {
+  return candidateTasks.filter(t => {
     if (status && status !== 'all') {
       const requestedStatus = normalizeTaskStatus(status);
       const requestedPriority = String(status).toLowerCase().replace('-priority', '');
@@ -1030,6 +1167,7 @@ module.exports = {
   createActivityLog,
   enrichStatusInfo,
   sendTaskCreationEmail,
+  expandRecurringTaskPreviews,
   applyCleanListFilters,
   getCleanTaskStatus,
   sendCleanTaskList,

@@ -1092,7 +1092,7 @@ exports.getCompanyAllTaskOverview = async (req, res) => {
     const query = await buildCompanyAllTaskUserQuery(currentUser, req);
 
     const users = await User.find(query)
-      .select('name email role companyRole jobRole employeeType employeeId company department companyCode branch assignedBranches isActive createdAt')
+      .select('name email phone role companyRole jobRole employeeType employeeId company department companyCode branch assignedBranches isActive dateOfJoining createdAt')
       .sort({ name: 1 })
       .lean();
     const { start: todayStart, end: todayEnd } = getIndiaDayRange();

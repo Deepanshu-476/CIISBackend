@@ -32,6 +32,7 @@ const {
   validateRecurrenceSettings,
   getIndiaDayRange,
   stopTaskRecurrenceSeries,
+  toValidDate,
 } = require('../utils/taskRecurrence');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
 const {
@@ -51,6 +52,7 @@ const {
   getClientTaskAssigneeCriteria,
   getCleanTaskDateRange: getTaskManagementDateRange,
   getCleanTaskStatus,
+  expandRecurringTaskPreviews,
   calculateUnifiedTaskStats: calculateTaskManagementStats
 } = require('./taskHelper');
 
@@ -1289,7 +1291,7 @@ const fetchPersonalTaskStatsList = async (req) => {
     taskFor: 'self',
     isActive: true
   })
-    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate')
+    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
     .lean();
 
   return tasks.map(t => ({
@@ -1319,7 +1321,7 @@ const fetchAssignedToMeTaskStatsList = async (req) => {
       { assignedGroups: { $in: groupIds } }
     ]
   })
-    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate')
+    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
     .lean();
 
   return tasks.map(t => {
@@ -1433,10 +1435,13 @@ const fetchAssignedProjectTaskStatsList = async (req) => {
 const hydratePagedTaskItems = async (req, pagedTasks = []) => {
   if (!Array.isArray(pagedTasks) || pagedTasks.length === 0) return [];
 
-  const taskIds = pagedTasks
-    .filter(task => ['self', 'assigned'].includes(task.__taskSource || task.taskSource))
-    .map(task => task._id)
-    .filter(Boolean);
+  const taskIds = [...new Set(
+    pagedTasks
+      .filter(task => ['self', 'assigned'].includes(task.__taskSource || task.taskSource))
+      .map(task => task._sourceTaskId || task._id)
+      .filter(Boolean)
+      .map(id => String(id))
+  )];
   const clientTaskIds = pagedTasks
     .filter(task => (task.__taskSource || task.taskSource) === 'client')
     .map(task => task._id)
@@ -1467,8 +1472,30 @@ const hydratePagedTaskItems = async (req, pagedTasks = []) => {
   return pagedTasks.map(item => {
     const source = item.__taskSource || item.taskSource;
     if (source === 'self' || source === 'assigned') {
-      const doc = taskMap.get(String(item._id));
+      const lookupId = item._sourceTaskId || item._id;
+      const doc = taskMap.get(String(lookupId));
       if (!doc) return item;
+      if (item.isRecurringPreview) {
+        return {
+          ...doc,
+          _id: item._id,
+          _sourceTaskId: doc._id,
+          recurrenceSourceId: item.recurrenceSourceId || doc.recurrenceSourceId || doc._id,
+          dueDateTime: item.dueDateTime,
+          dueDate: item.dueDate,
+          reportDate: item.reportDate,
+          createdAt: item.createdAt,
+          status: 'pending',
+          overallStatus: 'pending',
+          completionDate: null,
+          completedAt: null,
+          statusChangedAt: null,
+          isOverdue: false,
+          isRecurringPreview: true,
+          taskSource: source,
+          __taskSource: source,
+        };
+      }
       const userEntry = doc.statusByUser?.find(s => (s.user?._id || s.user)?.toString() === currentUserId.toString());
       const status = source === 'assigned'
         ? normalizeTaskStatus(userEntry?.status || doc.overallStatus || 'pending')
@@ -1620,7 +1647,7 @@ const sendCleanTaskList = (res, tasks, view, dateField = 'createdAt', req = null
 
 exports.getPersonalTasks = async (req, res) => {
   try {
-    const list = await fetchPersonalTaskList(req);
+    const list = expandRecurringTaskPreviews(await fetchPersonalTaskList(req), req);
     return sendCleanTaskList(res, applyCleanListFilters(list, req), 'personal', 'createdAt', (req.query?.page || req.query?.limit ? req : null));
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1629,7 +1656,7 @@ exports.getPersonalTasks = async (req, res) => {
 
 exports.getAssignedToMeTasks = async (req, res) => {
   try {
-    const list = await fetchAssignedToMeTaskList(req);
+    const list = expandRecurringTaskPreviews(await fetchAssignedToMeTaskList(req), req);
     return sendCleanTaskList(res, applyCleanListFilters(list, req), 'assigned', 'createdAt', (req.query?.page || req.query?.limit ? req : null));
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1672,7 +1699,8 @@ exports.getAllMyTaskViews = async (req, res) => {
         ])).flat()
       : await viewLoaders[view](req);
 
-    const filteredList = sortTasksNewestFirst(applyCleanListFilters(list, req));
+    const listWithPreviews = expandRecurringTaskPreviews(list, req);
+    const filteredList = sortTasksNewestFirst(applyCleanListFilters(listWithPreviews, req));
     const pagination = paginateTasks(filteredList, req);
     const responseTasks = await hydratePagedTaskItems(req, pagination.tasks);
 
@@ -1700,7 +1728,7 @@ exports.getAllMyTaskViews = async (req, res) => {
 
 exports.getPersonalTaskStats = async (req, res) => {
   try {
-    const list = applyCleanListFilters(await fetchPersonalTaskList(req), req);
+    const list = applyCleanListFilters(expandRecurringTaskPreviews(await fetchPersonalTaskList(req), req), req);
     return res.json({ success: true, view: 'personal', stats: calculateUnifiedTaskStats(list) });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1709,7 +1737,7 @@ exports.getPersonalTaskStats = async (req, res) => {
 
 exports.getAssignedToMeTaskStats = async (req, res) => {
   try {
-    const list = applyCleanListFilters(await fetchAssignedToMeTaskList(req), req);
+    const list = applyCleanListFilters(expandRecurringTaskPreviews(await fetchAssignedToMeTaskList(req), req), req);
     return res.json({ success: true, view: 'assigned', stats: calculateUnifiedTaskStats(list) });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1743,7 +1771,7 @@ exports.getAllMyTaskStats = async (req, res) => {
         ])).flat()
       : await viewLoaders[view](req);
 
-    const filteredList = applyCleanListFilters(list, req);
+    const filteredList = applyCleanListFilters(expandRecurringTaskPreviews(list, req), req);
     return res.json({ success: true, view, stats: calculateUnifiedTaskStats(filteredList) });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1756,7 +1784,7 @@ exports.getTasks = async (req, res) => {
       fetchPersonalTaskList(req),
       fetchAssignedToMeTaskList(req)
     ]);
-    const list = applyCleanListFilters([...personal, ...assigned], req);
+    const list = applyCleanListFilters(expandRecurringTaskPreviews([...personal, ...assigned], req), req);
     return sendCleanTaskList(res, list, 'tasks', 'createdAt', req);
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -1765,7 +1793,7 @@ exports.getTasks = async (req, res) => {
 
 exports.getMyTasks = async (req, res) => {
   try {
-    const list = await fetchAssignedToMeTaskList(req);
+    const list = expandRecurringTaskPreviews(await fetchAssignedToMeTaskList(req), req);
     const filtered = applyCleanListFilters(list, req);
     return sendCleanTaskList(res, filtered, 'my', 'createdAt', req);
   } catch (err) {
@@ -3063,23 +3091,21 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
   const groupScopeClauses = [];
   if (!ownTaskManagementScope && requestCompanyId) groupScopeClauses.push({ $or: [{ company: requestCompanyId }, { company: { $exists: false } }] });
   if (!ownTaskManagementScope && companyCode) groupScopeClauses.push({ $or: [{ companyCode: buildExactCompanyCodeFilter(companyCode) }, { companyCode: { $exists: false } }] });
-  const [targetUser, groups] = await Promise.all([
+  const companyFilter = ownTaskManagementScope
+    ? getTaskManagementCompanyFilter(companyCode)
+    : buildExactCompanyCodeFilter(companyCode);
+  const [targetUser, groups, companyClients] = await Promise.all([
     loadTargetUserInRequestCompany(userId, req, 'name email company companyCode'),
     Group.find({
       members: userId,
       isActive: true,
       ...(groupScopeClauses.length ? { $and: groupScopeClauses } : {})
-    }).select('_id').lean()
+    }).select('_id').lean(),
+    companyCode ? Client.find({ companyCode: companyFilter }).select('_id').lean() : []
   ]);
   if (!targetUser) return [];
   const groupIds = groups.map(g => g._id);
 
-  const companyFilter = ownTaskManagementScope
-    ? getTaskManagementCompanyFilter(companyCode)
-    : buildExactCompanyCodeFilter(companyCode);
-  const companyClients = companyCode
-    ? await Client.find({ companyCode: companyFilter }).select('_id').lean()
-    : [];
   const companyClientIds = companyClients.map(client => client._id);
   // Task Management filters the merged list by report date, including active
   // tasks with no due date. Its results cannot be prefiltered by stored dates.
@@ -3207,34 +3233,24 @@ const queryAllUserTasks = async (userId, req, queryOptions = {}) => {
     } : {})
   };
 
-  const [personalTasks, clientTasks, projectTasks] = await Promise.all([
-    Task.find(personalQuery)
+  const performanceOnly = queryOptions.performanceOnly === 'true';
+  const personalTasksQuery = Task.find(personalQuery)
       .select('title description dueDate dueDateTime priority priorityDays checkpoints reminderSettings overallStatus statusByUser statusHistory completionDate assignedUsers assignedGroups createdBy companyCode taskFor onHoldReleasedAt createdAt updatedAt remarks lastEditedBy lastEditedByName lastEditedAt lastEditChanges')
-      .populate('assignedUsers', TASK_USER_POPULATE_FIELDS)
-      .populate('assignedGroups', TASK_GROUP_POPULATE_FIELDS)
-      .populate('createdBy', TASK_CREATOR_POPULATE_FIELDS)
-      .populate('statusHistory.changedBy', TASK_USER_POPULATE_FIELDS)
-      .populate('remarks.user', TASK_USER_POPULATE_FIELDS)
-      .sort({ createdAt: -1 })
-      .lean(),
-
-    ClientTask.find(clientQuery)
+      .sort({ createdAt: -1 });
+  const clientTasksQuery = ClientTask.find(clientQuery)
       .select('name description dueDate priority status completed completedAt checkpoints reminderSettings service timeSpent inProgressSince activityLogs clientId createdAt updatedAt assignee assigneeId remarks lastEditedBy lastEditedByName lastEditedAt lastEditChanges')
       .populate('clientId', 'client name email company phone companyCode')
-      .populate('assigneeId', TASK_USER_POPULATE_FIELDS)
-      .populate('activityLogs.user', TASK_USER_POPULATE_FIELDS)
-      .populate('remarks.user', TASK_USER_POPULATE_FIELDS)
-      .sort({ createdAt: -1 })
-      .lean(),
-
-    Project.find(projectQuery)
-      .select('projectName description createdBy tasks company companyCode createdAt updatedAt')
-      .populate('createdBy', TASK_CREATOR_POPULATE_FIELDS)
-      .populate('tasks.assignedTo', TASK_USER_POPULATE_FIELDS)
-      .populate('tasks.assignedUsers', TASK_USER_POPULATE_FIELDS)
-      .populate('tasks.createdBy', TASK_CREATOR_POPULATE_FIELDS)
-      .populate('tasks.activityLogs.performedBy', TASK_USER_POPULATE_FIELDS)
-      .lean()
+      .sort({ createdAt: -1 });
+  const projectTasksQuery = Project.find(projectQuery)
+      .select('projectName description createdBy tasks company companyCode createdAt updatedAt');
+  if (!performanceOnly) {
+    personalTasksQuery.populate('assignedUsers', TASK_USER_POPULATE_FIELDS).populate('assignedGroups', TASK_GROUP_POPULATE_FIELDS).populate('createdBy', TASK_CREATOR_POPULATE_FIELDS);
+    personalTasksQuery.populate('statusHistory.changedBy', TASK_USER_POPULATE_FIELDS).populate('remarks.user', TASK_USER_POPULATE_FIELDS);
+    clientTasksQuery.populate('assigneeId', TASK_USER_POPULATE_FIELDS).populate('activityLogs.user', TASK_USER_POPULATE_FIELDS).populate('remarks.user', TASK_USER_POPULATE_FIELDS);
+    projectTasksQuery.populate('createdBy', TASK_CREATOR_POPULATE_FIELDS).populate('tasks.assignedTo', TASK_USER_POPULATE_FIELDS).populate('tasks.assignedUsers', TASK_USER_POPULATE_FIELDS).populate('tasks.createdBy', TASK_CREATOR_POPULATE_FIELDS).populate('tasks.activityLogs.performedBy', TASK_USER_POPULATE_FIELDS);
+  }
+  const [personalTasks, clientTasks, projectTasks] = await Promise.all([
+    personalTasksQuery.lean(), clientTasksQuery.lean(), projectTasksQuery.lean()
   ]);
 
   const personalFormatted = personalTasks.map(t => {
@@ -3893,7 +3909,7 @@ exports.getUserAllTasksPaginated = async (req, res) => {
       : parsePositiveInt(req.query.limit, 10, 50);
 
     const [targetUserRecord, allTasks] = await Promise.all([
-      User.findById(userId).select('name email role jobRole companyRole department company companyCode employeeId').lean(),
+      User.findById(userId).select('name email phone role jobRole companyRole department company companyCode employeeId dateOfJoining createdAt').lean(),
       queryAllUserTasks(userId, req, req.query)
     ]);
     if (!isUserInRequestCompany(targetUserRecord, req)) {
@@ -3902,23 +3918,22 @@ exports.getUserAllTasksPaginated = async (req, res) => {
 
     // User.jobRole and User.department are legacy string fields; some records hold
     // ObjectId strings. Resolve those values before returning them to the UI.
-    const [jobRoleRecord, departmentRecord] = await Promise.all([
+    const taskRange = getTaskReportDateRange(req.query);
+    const range = getAttendanceReportDateRange(req.query, taskRange);
+    const [jobRoleRecord, departmentRecord, workWindow] = await Promise.all([
       mongoose.isValidObjectId(targetUserRecord?.jobRole)
         ? JobRole.findById(targetUserRecord.jobRole).select('name').lean()
         : null,
       mongoose.isValidObjectId(targetUserRecord?.department)
         ? Department.findById(targetUserRecord.department).select('name').lean()
         : null,
+      getUserWorkWindow(userId, req.query, getRequestCompanyCode(req)),
     ]);
     const targetUser = targetUserRecord && {
       ...targetUserRecord,
       jobRole: jobRoleRecord?.name || targetUserRecord.jobRole,
       department: departmentRecord ? { _id: departmentRecord._id, name: departmentRecord.name } : targetUserRecord.department,
     };
-
-    const taskRange = getTaskReportDateRange(req.query);
-    const range = getAttendanceReportDateRange(req.query, taskRange);
-    const workWindow = await getUserWorkWindow(userId, req.query, getRequestCompanyCode(req));
 
     const allTasksWithWorkTime = allTasks.map(task => {
       const work = calculateTaskWork(task, workWindow, range, userId);
@@ -4053,6 +4068,18 @@ exports.getUserAllTasksPaginated = async (req, res) => {
       clients: uniqueSortedValues(allTasks.map(getTaskClientName))
     };
 
+    // Calculate the whole week from the same task set and report-date rules as
+    // the task list, independently of the currently selected day or page.
+    const weekStart = moment().utcOffset(330).startOf('isoWeek');
+    const todayKey = moment().utcOffset(330).format('YYYY-MM-DD');
+    const weeklyProductivity = Array.from({ length: 6 }, (_, index) => {
+      const date = weekStart.clone().add(index, 'days').format('YYYY-MM-DD');
+      if (date > todayKey) return { date, future: true, total: 0, completed: 0, percentage: null };
+      const dayTasks = filterUserTasks(allTasks, { scope: 'task-management', fromDate: date, toDate: date });
+      const completed = dayTasks.filter(task => getCleanTaskStatus(task) === 'completed').length;
+      return { date, future: false, total: dayTasks.length, completed, percentage: dayTasks.length ? Math.round(completed * 100 / dayTasks.length) : null };
+    });
+
     res.json({
       success: true,
       userId,
@@ -4060,14 +4087,18 @@ exports.getUserAllTasksPaginated = async (req, res) => {
         _id: targetUser._id,
         name: targetUser.name,
         email: targetUser.email,
+        phone: targetUser.phone || '',
         role: targetUser.jobRole || targetUser.companyRole || targetUser.role,
         jobRole: targetUser.jobRole,
         department: typeof targetUser.department === 'object' && targetUser.department !== null
           ? (targetUser.department.name || targetUser.department._id || '')
           : (targetUser.department || ''),
-        employeeId: targetUser.employeeId
+        employeeId: targetUser.employeeId,
+        dateOfJoining: targetUser.dateOfJoining || null,
+        createdAt: targetUser.createdAt || null
       } : null,
       tasks: enrichedTasks,
+      weeklyProductivity,
       filterOptions,
       workSummary: {
         ...workWindow.summary,
