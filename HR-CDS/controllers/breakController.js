@@ -12,6 +12,7 @@ const {
   fixedWindowsFor,
   classifyBreak,
   shouldNotifyAdmin,
+  closeOpenBreaks,
   breakTotalsFor,
   overstayFor,
   canStartBreak,
@@ -178,7 +179,9 @@ const buildState = (record, policy, now = new Date()) => {
     outTime: record?.outTime || null,
     now,
   });
-  const running = breaks.find(entry => !entry.end) || null;
+  const running = record?.isClockedIn && !record?.outTime
+    ? (breaks.find(entry => !entry.end) || null)
+    : null;
   const grossMs = record?.inTime
     ? Math.max(0, (record.outTime ? new Date(record.outTime).getTime() : now.getTime()) - new Date(record.inTime).getTime())
     : 0;
@@ -292,14 +295,68 @@ const notifyBreak = async ({ req, record, policy, entry, phase }) => {
   }
 };
 
+/**
+ * Auto-heal any attendance record that is already clocked out (`outTime` set or `isClockedIn === false`)
+ * yet still carries an unclosed break entry or `onBreak: true`.
+ */
+const healClosedRecordOpenBreaks = async (record, policy, user = null) => {
+  if (!record || (record.isClockedIn && !record.outTime)) return record;
+  const hasOpenEntry = (record.breaks || []).some(entry => entry?.start && !entry?.end);
+  if (!hasOpenEntry && !record.onBreak) return record;
+
+  const endedAt = record.outTime || record.updatedAt || new Date();
+  const { breaks: healedBreaks, closedCount } = closeOpenBreaks(record.breaks || [], endedAt);
+  const totals = breakTotalsFor({
+    policy,
+    breaks: healedBreaks,
+    inTime: record.inTime,
+    outTime: record.outTime || endedAt,
+    now: endedAt,
+  });
+
+  const updateSet = {
+    breaks: healedBreaks,
+    onBreak: false,
+    breakMinutes: totals.totalMinutes,
+  };
+  if (record.inTime) {
+    const until = record.outTime ? new Date(record.outTime).getTime() : new Date(endedAt).getTime();
+    const grossMs = Math.max(0, until - new Date(record.inTime).getTime());
+    updateSet.grossTime = formatDuration(grossMs);
+    if (record.outTime) {
+      updateSet.totalTime = formatDuration(Math.max(0, grossMs - totals.totalMs));
+    }
+  }
+
+  await Attendance.updateOne({ _id: record._id }, { $set: updateSet }).catch(() => {});
+
+  if (closedCount > 0 && user) {
+    broadcastBreakPresence({
+      user,
+      companyId: companyOf(user) || record.company || null,
+      onBreak: false,
+      entry: null,
+    });
+  }
+
+  return {
+    ...(typeof record.toObject === 'function' ? record.toObject() : record),
+    ...updateSet,
+  };
+};
+
 /** GET /breaks/today */
 exports.getToday = async (req, res) => {
   try {
     const userId = req.user._id || req.user.id;
     const userDoc = await User.findById(userId).select('name company companyCode branch department jobRole').lean();
-    const { policy } = await policyForUser({ ...userDoc, company: companyOf(req.user) || userDoc?.company });
+    const effectiveUser = { ...userDoc, company: companyOf(req.user) || userDoc?.company };
+    const { policy } = await policyForUser(effectiveUser);
     const now = new Date();
-    const record = policy.mode === 'OFF' ? null : await todayRecordFor(userId, now);
+    let record = policy.mode === 'OFF' ? null : await todayRecordFor(userId, now);
+    if (record) {
+      record = await healClosedRecordOpenBreaks(record, policy, effectiveUser);
+    }
     return res.json({ success: true, ...buildState(record, policy, now) });
   } catch (error) {
     console.error('getToday (breaks) error:', error.message);
@@ -511,10 +568,11 @@ exports.getLive = async (req, res) => {
 
     const items = [];
     for (const user of users) {
-      const record = byUser.get(String(user._id));
+      let record = byUser.get(String(user._id));
       if (!record) continue;
       const policy = resolver.policyFor(user);
       if (policy.mode === 'OFF') continue;
+      record = await healClosedRecordOpenBreaks(record, policy, user);
       const totals = breakTotalsFor({
         policy,
         breaks: record.breaks || [],
@@ -522,8 +580,11 @@ exports.getLive = async (req, res) => {
         outTime: record.outTime,
         now,
       });
-      const running = (record.breaks || []).find(entry => entry.start && !entry.end) || null;
-      const overstay = overstayFor({ policy, breaks: record.breaks || [], now });
+      const isActiveShift = Boolean(record.isClockedIn && !record.outTime);
+      const running = isActiveShift
+        ? (record.breaks || []).find(entry => entry.start && !entry.end) || null
+        : null;
+      const overstay = isActiveShift ? overstayFor({ policy, breaks: record.breaks || [], now }) : null;
       items.push({
         userId: String(user._id),
         name: user.name || '',
@@ -699,6 +760,8 @@ const sendOverstayAlerts = async () => {
   const { start, end } = indiaDayRange(now);
   const openRecords = await Attendance.find({
     date: { $gte: start, $lte: end },
+    isClockedIn: true,
+    outTime: null,
     onBreak: true,
     'breaks.end': null,
   })
@@ -783,3 +846,4 @@ module.exports.policyForUser = policyForUser;
 module.exports.policyLevelsFor = policyLevelsFor;
 module.exports.applyBreakTotals = applyBreakTotals;
 module.exports.buildState = buildState;
+module.exports.broadcastBreakPresence = broadcastBreakPresence;
