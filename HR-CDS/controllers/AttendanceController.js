@@ -13,8 +13,8 @@ const mongoose = require("mongoose");
 const {notifyPageUsers, getCompanyId} = require("../utils/systemNotificationService");
 const {isOffDayFor, weekStartKeyOf, effectiveWorkingDays: getEffectiveWorkingDays} = require("../utils/weekOff");
 const {weeklyOffUserIdsForDate} = require("../utils/attendanceWeekOffSummary");
-const {breakTotalsFor, resolveBreakPolicy, netWorkedMs} = require("../utils/breaks");
-const {policyForUser: breakPolicyForUser, buildCompanyPolicyResolver} = require("./breakController");
+const {breakTotalsFor, closeOpenBreaks, resolveBreakPolicy, netWorkedMs} = require("../utils/breaks");
+const {policyForUser: breakPolicyForUser, buildCompanyPolicyResolver, broadcastBreakPresence} = require("./breakController");
 const { getPaginationOptions, buildPaginationMeta } = require("../../utils/pagination");
 const { runAutoClockOutSweepIfStale } = require("../cron/forceClockOut");
 const { cleanRecurringTasksForAbsentUser, generateRecurringTasksOnClockIn } = require("../cron/recurringTasks");
@@ -1272,12 +1272,8 @@ const clockOut = async (req, res) => {
 
     // Clocking out while still on a break ends that break at the same moment.
     const {policy: breakPolicy} = await breakPolicyForUser(userObj || req.user);
-    (record.breaks || []).forEach(entry => {
-      if (entry?.start && !entry.end) {
-        entry.end = now;
-        entry.minutes = Math.max(0, Math.round((now - new Date(entry.start)) / 60000));
-      }
-    });
+    const { breaks: closedBreaks, closedCount: closedBreakCount } = closeOpenBreaks(record.breaks || [], now);
+    record.breaks = closedBreaks;
     const breakTotals = breakTotalsFor({
       policy: breakPolicy,
       breaks: record.breaks || [],
@@ -1362,6 +1358,15 @@ const clockOut = async (req, res) => {
     }
 
     await record.save();
+
+    if (closedBreakCount > 0) {
+      broadcastBreakPresence({
+        user: userObj || req.user,
+        companyId: getCompanyId(userObj || req.user),
+        onBreak: false,
+        entry: null,
+      });
+    }
 
     const populatedRecord = await Attendance.findById(record._id)
       .populate({
@@ -1535,7 +1540,9 @@ const getTodayStatus = async (req, res) => {
     const liveGrossMs = today.inTime
       ? Math.max(0, (isClockedInNow ? now.getTime() : new Date(today.outTime || now).getTime()) - new Date(today.inTime).getTime())
       : 0;
-    const runningBreak = (today.breaks || []).find(entry => entry?.start && !entry.end) || null;
+    const runningBreak = isClockedInNow
+      ? (today.breaks || []).find(entry => entry?.start && !entry.end) || null
+      : null;
 
     res.status(200).json({
       ...today.toObject(),
@@ -2214,7 +2221,13 @@ const updateAttendanceRecord = async (req, res) => {
     const explicitStatus = rawStatus ? normalizeAttendanceStatusForSave(rawStatus) : null;
     const isAbsentType = explicitStatus && ['ABSENT', 'UNINFORMED LEAVE', 'HOLIDAY', 'WEEKEND'].includes(explicitStatus);
 
+    let adminClosedBreakCount = 0;
     if (isAbsentType) {
+      const { breaks: closedBreaks, closedCount } = closeOpenBreaks(record.breaks || [], new Date());
+      adminClosedBreakCount = closedCount;
+      record.breaks = closedBreaks;
+      record.onBreak = false;
+      record.breakMinutes = 0;
       record.status = explicitStatus;
       record.inTime = null;
       record.outTime = null;
@@ -2224,6 +2237,22 @@ const updateAttendanceRecord = async (req, res) => {
       record.overTime = "00:00:00";
       record.totalTime = "00:00:00";
     } else {
+      if (record.outTime && (record.onBreak || (record.breaks || []).some(entry => entry?.start && !entry?.end))) {
+        const { breaks: closedBreaks, closedCount } = closeOpenBreaks(record.breaks || [], record.outTime);
+        adminClosedBreakCount = closedCount;
+        record.breaks = closedBreaks;
+        record.onBreak = false;
+        const { policy: editBreakPolicy } = await breakPolicyForUser(attendanceUser || { _id: record.user, company: record.company });
+        const editBreakTotals = breakTotalsFor({
+          policy: editBreakPolicy,
+          breaks: record.breaks,
+          inTime: record.inTime,
+          outTime: record.outTime,
+          now: record.outTime,
+        });
+        record.breakMinutes = editBreakTotals.totalMinutes;
+      }
+
       const recalculated = calculateAttendanceByShift({
         inTime: record.inTime,
         outTime: record.outTime,
@@ -2260,6 +2289,14 @@ const updateAttendanceRecord = async (req, res) => {
     
     try {
       await record.save();
+      if (adminClosedBreakCount > 0) {
+        broadcastBreakPresence({
+          user: attendanceUser || { _id: record.user },
+          companyId: getCompanyId(attendanceUser || req.user),
+          onBreak: false,
+          entry: null,
+        });
+      }
     } catch (err) {
       if (err.code === 11000) {
         if (dateChanged) {

@@ -680,6 +680,7 @@ exports.getAllRequests = async (req, res) => {
   try {
     const { status, department, assetId } = req.query;
     const branch = req.query.branch || req.query.branchId;
+    const requesterBranch = req.query.requesterBranchId;
     const { page, limit, skip } = getPaginationOptions(req.query, { limit: 50, maxLimit: 500 });
     const companyCodeFilter = buildCompanyCodeFilter(req.user.companyCode || req.user.company?.companyCode);
     const filter = companyCodeFilter ? { companyCode: companyCodeFilter } : {};
@@ -706,7 +707,10 @@ exports.getAllRequests = async (req, res) => {
       filter.asset = assetId;
     }
     // Branch-limited viewers (not owner/admin) see only requests of people in their branches.
-    const branchUserIds = await scopedUserIds(req.user);
+    if (requesterBranch && !mongoose.Types.ObjectId.isValid(requesterBranch)) {
+      return res.status(400).json({ success: false, error: 'Invalid branch.' });
+    }
+    const branchUserIds = await scopedUserIds(req.user, requesterBranch || '');
     if (branchUserIds) filter.user = { $in: branchUserIds };
     if (branch && mongoose.Types.ObjectId.isValid(branch)) {
       const branchAssetIds = await CompanyAsset.find({
