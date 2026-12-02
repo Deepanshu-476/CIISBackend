@@ -271,9 +271,12 @@ function detectUserIntent(text) {
   const clean = normalized.toLowerCase().replace(/[,.!?;:।]/g, ' ').replace(/\s+/g, ' ').trim();
 
   // 1. cancel
+  const isDefaultRehneDo = /\b(?:default|baaki|baki|sab)\s+rehne\s*do\b/i.test(clean);
   if (
-    /\b(?:cancel|rehne\s+do\s+task|chhod\s+do\s+task|band\s+karo|रद्द\s+करो|टास्क\s+कैंसिल|cancel\s+task)\b/iu.test(clean) ||
-    /^(?:cancel|rehne\s+do|chhod\s+do|रद्द\s+करो)$/iu.test(clean)
+    /\b(?:cancel|cancel\s+task|band\s+karo|abort|drop\s+(?:it|this|the\s+task)|bhool\s+jao)\b/iu.test(clean) ||
+    (!isDefaultRehneDo && /\b(?:rehne\s*do|chhod\s*do|chhodo)\b(?:\s+(?:yaar|abhi|ye|yeh|isko|task|kaam|project|client|sab))?/iu.test(clean)) ||
+    /\b(?:task|kaam|project|client|plan|ye|yeh|isko|mujhe(?:\s+task)?)\b.*\b(?:nahi|nhi|na|mat)\s+(?:banana|bnana|banao|bnau|karna|chahiye)\b/iu.test(clean) ||
+    /(?:रद्द\s+करो|टास्क\s+कैंसिल|नहीं\s+बनाना|मत\s+बनाओ|छोड़ो|छोड़\s+दो|रहने\s+दो)/iu.test(clean)
   ) {
     return { type: 'cancel' };
   }

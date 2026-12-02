@@ -1127,6 +1127,7 @@ function isCrmQuery(text) {
   );
   if (hasCreationCommand) return false;
   if (isCrmTaskUpdate(clean)) return false;
+  if (detectUserIntent(clean)?.type === 'cancel') return false;
 
   const isMemberOrDetailQuery = /(?:team\s*members?|members?|details?|info|tasks?|टास्क|लोग|मेंबर्स).*(?:kitne|kitna|kon|kaun|kaunsi|konsi|which|what|list|dikhao|batao|tell|show|hai|hain|check|\?)/iu.test(clean) ||
     /(?:kitne|kitna|how\s+many|kon|kaun|konsi|kaunsi|which|what|list|dikhao|batao|tell|show|check).*(?:team\s*members?|members?|details?|info|tasks?|टास्क|लोग|मेंबर्स)/iu.test(clean) ||

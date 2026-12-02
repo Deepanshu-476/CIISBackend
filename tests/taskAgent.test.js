@@ -1688,5 +1688,33 @@ describe('AI Task Agent Suite', () => {
     assert.equal(result.draft.title, 'Report testing');
     assert.equal(result.draft.taskFor, 'self');
   });
+
+  it('understands natural Hinglish mid-draft cancellation without falling into task listing', async () => {
+    const openDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Testing of portal',
+      asked: ['title', 'dueDateTime'],
+      lastAskedField: 'dueDateTime',
+    };
+
+    for (const msg of [
+      'cancel task mujhe task nhi banna abhi',
+      'chhodo yaar abhi ye task nahi banana hai',
+      'rehne do mujhe abhi nahi banana',
+    ]) {
+      const res = await parseTaskRequest({
+        req: mockReq,
+        message: msg,
+        language: 'hinglish',
+        draft: openDraft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => mockScope,
+      });
+      assert.equal(res.status, 'cancelled', `Expected "${msg}" to cancel draft cleanly`);
+      assert.equal(res.intent?.type, 'cancel');
+    }
+  });
 });
 
