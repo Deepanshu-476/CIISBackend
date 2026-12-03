@@ -772,6 +772,32 @@ const callSocket = (io, socket) => {
     };
     socket.on("call:mic-state", (data = {}) => updateParticipantSocket(data));
     socket.on("call:rebind", (data = {}) => updateParticipantSocket(data, true));
+    socket.on("call:mute-participant", async (data = {}, callback) => {
+        const reply = result => { if (typeof callback === "function") callback(result); };
+        const callId = data.callId?.toString();
+        const targetUserId = getUserId(data.userId);
+        if (!callId || !targetUserId || targetUserId === String(socket.userId)) {
+            return reply({ success: false, reason: "Invalid participant" });
+        }
+        try {
+            await callStore.withCallLock(callId, async () => {
+                const room = await callStore.get(callId);
+                const requester = room?.participants?.[socket.userId];
+                const target = room?.participants?.[targetUserId];
+                if (requester?.status !== "joined" || requester.socketId !== socket.id ||
+                    target?.status !== "joined" || !target.socketId) {
+                    return reply({ success: false, reason: "Participant is no longer in this call" });
+                }
+                emitToParticipant(io, room, targetUserId, "call:mute-requested", {
+                    callId, byUserId: String(socket.userId), byName: getPublicUser(socket.user)?.name || "Someone",
+                });
+                reply({ success: true });
+            });
+        } catch (error) {
+            console.error("Unable to mute call participant", error);
+            reply({ success: false, reason: "Unable to mute participant" });
+        }
+    });
     socket.on("call:offer", async (data = {}) => {
         const room = await callStore.get(data.callId?.toString());
         emitToParticipant(io, room, data.toUserId?.toString(), "call:offer", {

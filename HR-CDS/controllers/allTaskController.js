@@ -1199,3 +1199,7 @@ exports.getCompanyAllTaskOverview = async (req, res) => {
     res.status(500).json({ success: false, error: err.message });
   }
 };
+
+exports.queryAllUserTasks = queryAllUserTasks;
+exports.filterUserTasks = filterUserTasks;
+exports.calculateUserStatusCounts = calculateUserStatusCounts;

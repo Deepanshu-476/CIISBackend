@@ -3447,14 +3447,7 @@ const filterUserTasks = (tasks, query) => {
       const queryStatus = normalizeTaskStatus(status);
       if (scopedStatuses) {
         if (!scopedStatuses.has(getCleanTaskStatus(t))) return false;
-      } else if (queryStatus === 'overdue') {
-        const isOverdue = isTaskOverdueForStatus(t.dueDateTime || t.dueDate, t.userStatus, t);
-        if (!isOverdue && t.status !== 'overdue') return false;
-      } else {
-        if (normalizeTaskStatus(t.status) !== queryStatus && normalizeTaskStatus(t.userStatus) !== queryStatus) {
-          return false;
-        }
-      }
+      } else if (getCleanTaskStatus(t) !== queryStatus) return false;
     }
 
 
@@ -4328,9 +4321,73 @@ exports.updateTaskReminder = async (req, res) => {
   }
 };
 
+// Shared with dashboardController so Dashboard Productivity matches Company All Task Performance 1:1.
+const computeUserPerformanceSnapshot = async ({ userId, req, fromDate, toDate, period }) => {
+  const queryOpts = {
+    scope: 'task-management',
+    all: 'true',
+    performanceOnly: 'true',
+    period: period === 'today' ? 'today' : (fromDate || toDate ? 'custom' : 'all'),
+    fromDate,
+    toDate,
+    startDate: fromDate,
+    endDate: toDate,
+  };
+
+  const allTasks = await queryAllUserTasks(userId, req, queryOpts);
+  const taskRange = getTaskReportDateRange(queryOpts);
+  const range = getAttendanceReportDateRange(queryOpts, taskRange);
+  const workWindow = await getUserWorkWindow(userId, queryOpts, getRequestCompanyCode(req));
+
+  const allTasksWithWorkTime = allTasks.map(task => {
+    const work = calculateTaskWork(task, workWindow, range, userId);
+    return {
+      ...task,
+      __workIntervals: work.intervals,
+    };
+  });
+
+  const statsBaseTasks = filterUserTasks(allTasksWithWorkTime, { ...queryOpts, status: 'all' });
+  const dayTrackedTaskSeconds = getMergedIntervalSeconds(statsBaseTasks.flatMap(t => t.__workIntervals || []));
+  const totalClockedSeconds = workWindow.summary.totalClockedSeconds || 0;
+  const statusCounts = calculateTaskManagementStats(statsBaseTasks);
+
+  const completedWithDeadline = allTasksWithWorkTime.filter(task => {
+    const st = normalizeTaskStatus(task.userStatus || task.status);
+    return st === 'completed' && task.completedAt && (task.dueDateTime || task.dueDate);
+  });
+  const deliveredOnTime = completedWithDeadline.filter(task => {
+    const completedAt = new Date(task.completedAt);
+    const rawDueDate = task.dueDateTime || task.dueDate;
+    const dueDate = new Date(rawDueDate);
+    if (Number.isNaN(completedAt.getTime()) || Number.isNaN(dueDate.getTime())) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(rawDueDate))) dueDate.setHours(23, 59, 59, 999);
+    return completedAt <= dueDate;
+  });
+
+  return {
+    allTasks: allTasksWithWorkTime,
+    statsTasks: statsBaseTasks,
+    statusCounts,
+    onTimeRate: completedWithDeadline.length
+      ? Math.round((deliveredOnTime.length / completedWithDeadline.length) * 100)
+      : null,
+    workSummary: {
+      ...workWindow.summary,
+      totalClockedSeconds,
+      trackedTaskSeconds: dayTrackedTaskSeconds,
+      untrackedSeconds: Math.max(0, totalClockedSeconds - dayTrackedTaskSeconds),
+    },
+  };
+};
+
 exports.getAdminTaskPageScope = getAdminTaskPageScope;
 // Shared with assignedTaskController so both status APIs follow the same rules.
 exports.canManageTaskFromCompanyAll = canManageTaskFromCompanyAll;
+exports.computeUserPerformanceSnapshot = computeUserPerformanceSnapshot;
+exports.filterUserTasksForPerformance = filterUserTasks;
+exports.calculateTaskManagementStatsForPerformance = calculateTaskManagementStats;
+exports.normalizeTaskStatusForPerformance = normalizeTaskStatus;
 
 module.exports = exports;
 void 0;

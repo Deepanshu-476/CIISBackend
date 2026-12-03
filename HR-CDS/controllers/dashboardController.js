@@ -11,6 +11,15 @@ const User = require("../../models/User");
 const Company = require("../../models/Company");
 const Branch = require("../../models/Branch");
 const JobRole = require("../../models/JobRole");
+const {
+  computeUserPerformanceSnapshot,
+  filterUserTasksForPerformance,
+  calculateTaskManagementStatsForPerformance,
+  normalizeTaskStatusForPerformance,
+} = require("./taskController");
+const {
+  getTaskCompletionDate: getUnifiedTaskCompletionDate,
+} = require("./taskHelper");
 
 const formatIndiaTime = value => {
   const date = value ? new Date(value) : null;
@@ -213,7 +222,8 @@ const excludedTaskStatuses = new Set(["cancelled", "rejected"]);
 
 const getProductivityRange = query => {
   const today = startOfDay(new Date());
-  const period = String(query.period || "weekly");
+  const rawPeriod = String(query.period || "today");
+  const period = rawPeriod === "weekly" ? "week" : rawPeriod === "monthly" ? "month" : rawPeriod;
   let start;
   let end = endOfDay(today);
   if (period === "custom") {
@@ -223,17 +233,22 @@ const getProductivityRange = query => {
   } else if (period === "today") {
     start = startOfDay(today);
     end = new Date();
-  } else if (period === "monthly") {
+  } else if (period === "week") {
+    const dow = new Date(today.getTime() + INDIA_OFFSET_MS).getUTCDay();
+    const diff = dow === 0 ? 6 : dow - 1;
+    start = new Date(today.getTime() - (diff * DAY_MS));
+  } else if (period === "month") {
     const {year, month} = toIndiaParts(today);
     start = indiaDate(year, month, 1);
   } else if (period === "sixMonths") {
-    const {year, month} = toIndiaParts(today);
-    start = indiaDate(year, month - 5, 1);
+    const {year, month, day} = toIndiaParts(today);
+    start = indiaDate(year, month - 6, day);
   } else if (period === "yearly") {
     const {year, month} = toIndiaParts(today);
     start = indiaDate(year, month - 11, 1);
   } else {
-    start = new Date(today.getTime() - (6 * DAY_MS));
+    start = startOfDay(today);
+    end = new Date();
   }
   if (start > end) throw new Error("From date cannot be after to date");
   if (end > endOfDay(today)) end = endOfDay(today);
@@ -241,56 +256,289 @@ const getProductivityRange = query => {
   return {start, end, period};
 };
 
-const getTaskCompletionDate = (task, userId) => {
-  const userStatus = (task.statusByUser || []).find(item => String(item.user) === String(userId));
-  const status = normalizeProductivityStatus(userStatus?.status || task.overallStatus);
-  if (!completedStatuses.has(status)) return null;
-  const history = [...(task.statusHistory || [])].reverse().find(item => completedStatuses.has(normalizeProductivityStatus(item.status)));
-  const value = userStatus?.updatedAt || task.completionDate || history?.changedAt || task.updatedAt;
-  const date = value ? new Date(value) : null;
-  return date && !Number.isNaN(date.getTime()) ? date : null;
+// Exact mirror of CompanyAllTaskTasks.jsx detailedPerformance + attendanceController deduplication.
+const computeDetailedPerformanceScore = ({
+  tasks = [],
+  statusCounts = {},
+  onTimeRate = null,
+  workSummary = null,
+  attendanceRecords = [],
+}) => {
+  const totalTasks = Number(statusCounts?.total?.count ?? statusCounts?.total ?? tasks.length ?? 0);
+  const completedTasks = Number(statusCounts?.completed?.count ?? statusCounts?.completed ?? 0);
+  const inProgressTasks = Number(statusCounts?.inProgress?.count ?? statusCounts?.inProgress ?? statusCounts?.["in-progress"]?.count ?? 0);
+  const overdueTasks = Number(statusCounts?.overdue?.count ?? statusCounts?.overdue ?? 0);
+  const pendingTasks = Number(statusCounts?.pending?.count ?? statusCounts?.pending ?? Math.max(0, totalTasks - completedTasks - inProgressTasks - overdueTasks));
+
+  // 1. Task Completion Rate (0-100) * 0.40
+  const taskCompRate = totalTasks > 0 ? Math.min(100, Math.round((completedTasks / totalTasks) * 100)) : 0;
+  const taskCompPts = Number((taskCompRate * 0.40).toFixed(1));
+
+  // 2. On-Time Delivery Rate (0-100) * 0.25
+  let onTimeVal = 0;
+  if (totalTasks === 0) {
+    onTimeVal = 0;
+  } else if (Number.isFinite(onTimeRate)) {
+    onTimeVal = onTimeRate;
+  } else if (overdueTasks > 0) {
+    onTimeVal = Math.max(0, 100 - Math.round((overdueTasks / totalTasks) * 100));
+  } else {
+    const completedWithDueDate = tasks.filter(
+      t => normalizeTaskStatusForPerformance(t.userStatus || t.status) === "completed" && (t.dueDate || t.dueDateTime)
+    );
+    if (completedWithDueDate.length > 0) {
+      const completedOnTime = completedWithDueDate.filter(t => {
+        const due = new Date(t.dueDate || t.dueDateTime);
+        const comp = new Date(t.completionDate || t.completedAt || t.updatedAt || t.createdAt);
+        return !Number.isNaN(due.getTime()) && !Number.isNaN(comp.getTime()) && comp <= due;
+      });
+      onTimeVal = Math.round((completedOnTime.length / completedWithDueDate.length) * 100);
+    } else {
+      onTimeVal = 0;
+    }
+  }
+  const onTimePts = Number((onTimeVal * 0.25).toFixed(1));
+
+  // 3. Attendance Discipline (0-100) * 0.20 (1 record per India calendar day)
+  const recordRank = record => {
+    if (record?.inTime || record?.outTime) return 3;
+    const st = String(record?.status || "").trim().toUpperCase();
+    return st === "ABSENT" ? 1 : 2;
+  };
+  const dedupedByDay = new Map();
+  (Array.isArray(attendanceRecords) ? attendanceRecords : []).forEach(record => {
+    const key = dateKey(record?.date || record?.inTime || record?.createdAt);
+    if (!key) return;
+    const existing = dedupedByDay.get(key);
+    if (!existing || recordRank(record) > recordRank(existing)) {
+      dedupedByDay.set(key, record);
+    }
+  });
+
+  let presentCount = 0;
+  let lateCount = 0;
+  let halfdayCount = 0;
+  let absentCount = 0;
+  dedupedByDay.forEach(record => {
+    const st = String(record?.status || "").trim().toUpperCase();
+    const lateBy = String(record?.lateBy || "").trim();
+    const hasLatePunch = lateBy && lateBy !== "00:00:00" && lateBy !== "0:00:00";
+    if (st === "PRESENT") {
+      if (hasLatePunch) lateCount += 1;
+      else presentCount += 1;
+    } else if (st === "LATE" || st === "SHORT LEAVE") {
+      lateCount += 1;
+    } else if (st === "HALF DAY" || st === "HALFDAY") {
+      halfdayCount += 1;
+    } else if (st === "ABSENT" || st === "UNINFORMED LEAVE" || st === "UNINFORMEDLEAVE") {
+      absentCount += 1;
+    }
+  });
+  const totalWorkingDays = presentCount + lateCount + halfdayCount + absentCount;
+  const disciplineRate = totalWorkingDays > 0
+    ? Math.round(((presentCount * 1.0 + lateCount * 0.70 + halfdayCount * 0.50) / totalWorkingDays) * 100)
+    : 0;
+  const attPts = Number((disciplineRate * 0.20).toFixed(1));
+
+  // 4. Time Utilization Rate (0-100) * 0.15
+  let timeUtilRate = 0;
+  if (workSummary?.productivity) {
+    const p = parseInt(String(workSummary.productivity).replace("%", ""), 10);
+    if (!Number.isNaN(p)) timeUtilRate = Math.min(100, Math.max(0, p));
+  } else if (workSummary?.trackedTaskSeconds && workSummary?.totalClockedSeconds && workSummary.totalClockedSeconds > 0) {
+    timeUtilRate = Math.min(100, Math.round((workSummary.trackedTaskSeconds / workSummary.totalClockedSeconds) * 100));
+  } else if (totalTasks > 0) {
+    timeUtilRate = taskCompRate;
+  } else {
+    timeUtilRate = 0;
+  }
+  const timeUtilPts = Number((timeUtilRate * 0.15).toFixed(1));
+
+  // 5. Overdue Penalty
+  const overdueRatio = totalTasks > 0 ? (overdueTasks / totalTasks) : 0;
+  const overduePenalty = overdueRatio > 0 ? Math.min(10, Math.round(overdueRatio * 20)) : 0;
+
+  // Final Aggregate Score (0 to 100)
+  const rawTotal = taskCompPts + onTimePts + attPts + timeUtilPts - overduePenalty;
+  const finalScore = Math.min(100, Math.max(0, Math.round(rawTotal)));
+
+  let tier = "Needs Improvement";
+  let grade = "C";
+  let tone = finalScore >= 40 ? "warning" : "danger";
+  if (finalScore >= 90) {
+    tier = "Top Performer";
+    grade = "A+";
+    tone = "high";
+  } else if (finalScore >= 75) {
+    tier = "Strong Performer";
+    grade = "A";
+    tone = "high";
+  } else if (finalScore >= 60) {
+    tier = "Satisfactory";
+    grade = "B";
+    tone = "good";
+  }
+
+  return {
+    finalScore,
+    tier,
+    grade,
+    tone,
+    totalTasks,
+    completedTasks,
+    inProgressTasks,
+    overdueTasks,
+    pendingTasks,
+    taskCompRate,
+    onTimeVal,
+    disciplineRate,
+    timeUtilRate,
+    overduePenalty,
+    totalWorkingDays,
+    hasData: totalTasks > 0 || totalWorkingDays > 0,
+  };
 };
 
-const productivityBand = score => score >= 90 ? ["Excellent", "high"] : score >= 75 ? ["Very Good", "high"] : score >= 60 ? ["Good", "good"] : score >= 40 ? ["Needs Improvement", "warning"] : ["Poor", "danger"];
-
-const calculateProductivityMetrics = ({start, end, attendance, tasks, excludedDates, userId}) => {
-  const attendanceRows = attendance.filter(row => {
-    const date = new Date(row.date || row.inTime || row.createdAt);
-    return date >= start && date <= end && !excludedDates.has(dateKey(date));
+// Computes Dashboard Productivity using the exact same Performance dataset & formula as Company All Task.
+const buildSyncedTaskProductivity = async ({
+  userId,
+  req,
+  start,
+  end,
+  period,
+  attendance,
+}) => {
+  const fromDate = dateKey(start);
+  const toDate = dateKey(end);
+  const snapshot = await computeUserPerformanceSnapshot({
+    userId,
+    req,
+    fromDate,
+    toDate,
+    period,
   });
-  const attendancePoints = attendanceRows.map(row => {
-    const status = String(row.status || "").trim().toUpperCase().replace("HALFDAY", "HALF DAY");
-    return status === "PRESENT" ? 100 : status === "LATE" || status === "SHORT LEAVE" ? 75 : status === "HALF DAY" ? 50 : status === "ABSENT" ? 0 : null;
-  }).filter(Number.isFinite);
-  const relevantTasks = tasks.filter(task => {
-    const statusRow = (task.statusByUser || []).find(item => String(item.user) === String(userId));
-    const status = normalizeProductivityStatus(statusRow?.status || task.overallStatus);
-    if (excludedTaskStatuses.has(status)) return false;
-    const created = new Date(task.createdAt);
-    const due = task.dueDateTime ? new Date(task.dueDateTime) : null;
-    const completed = getTaskCompletionDate(task, userId);
-    const createdInRange = created >= start && created <= end;
-    const completedInRange = completed && completed >= start && completed <= end;
-    const dueByPeriodEnd = due && due <= end;
-    const openDuringRange = !completed || completed >= start;
 
-    // Upcoming work must not reduce the current period's productivity before
-    // its due date. Keep completed, due/overdue, and undated current work.
-    return completedInRange || (dueByPeriodEnd && openDuringRange) || (!due && createdInRange);
+  const periodAttendance = (Array.isArray(attendance) ? attendance : []).filter(record => {
+    const recKey = dateKey(record?.date || record?.inTime || record?.createdAt);
+    return recKey && recKey >= fromDate && recKey <= toDate;
   });
-  const completed = relevantTasks.filter(task => { const date = getTaskCompletionDate(task, userId); return date && date <= end; });
-  const deliveryEligible = relevantTasks.filter(task => task.dueDateTime && (new Date(task.dueDateTime) <= end || getTaskCompletionDate(task, userId)));
-  const onTime = deliveryEligible.filter(task => { const done = getTaskCompletionDate(task, userId); return done && done <= new Date(task.dueDateTime); });
-  const components = [
-    {key: "taskCompletion", score: relevantTasks.length ? completed.length / relevantTasks.length * 100 : null, weight: 50},
-    {key: "onTimeDelivery", score: deliveryEligible.length ? onTime.length / deliveryEligible.length * 100 : null, weight: 25},
-    {key: "attendance", score: attendancePoints.length ? attendancePoints.reduce((sum, value) => sum + value, 0) / attendancePoints.length : null, weight: 25},
-  ];
-  const available = components.filter(item => Number.isFinite(item.score));
-  const weight = available.reduce((sum, item) => sum + item.weight, 0);
-  const score = weight ? Math.round(available.reduce((sum, item) => sum + item.score * item.weight, 0) / weight) : 0;
-  const breakdown = Object.fromEntries(components.map(item => [item.key, Number.isFinite(item.score) ? Math.round(item.score) : null]));
-  return {score, hasData: available.length > 0, breakdown, counts: {attendanceDays: attendancePoints.length, tasks: relevantTasks.length, completed: completed.length, onTime: onTime.length, deliveryEligible: deliveryEligible.length}};
+
+  const overallPerf = computeDetailedPerformanceScore({
+    tasks: snapshot.statsTasks,
+    statusCounts: snapshot.statusCounts,
+    onTimeRate: snapshot.onTimeRate,
+    workSummary: snapshot.workSummary,
+    attendanceRecords: periodAttendance,
+  });
+
+  const { buckets, granularity } = buildProductivityBuckets(start, end, period);
+  const series = buckets.map(bucket => {
+    const bucketFrom = dateKey(bucket.start);
+    const bucketTo = dateKey(bucket.end);
+    const bucketAttendance = (Array.isArray(attendance) ? attendance : []).filter(record => {
+      const recKey = dateKey(record?.date || record?.inTime || record?.createdAt);
+      return recKey && recKey >= bucketFrom && recKey <= bucketTo;
+    });
+
+    if (period === "today") {
+      const tasksCompletedByBucket = snapshot.statsTasks.filter(task => {
+        const rawStatus = task.userStatus || task.status || task.overallStatus || "pending";
+        if (normalizeTaskStatusForPerformance(rawStatus) !== "completed") return false;
+        const doneAt = getUnifiedTaskCompletionDate(task) || task.updatedAt;
+        if (!doneAt) return true;
+        const doneTime = new Date(doneAt);
+        return Number.isNaN(doneTime.getTime()) || doneTime <= bucket.end;
+      });
+      const bucketCounts = {
+        total: overallPerf.totalTasks,
+        completed: tasksCompletedByBucket.length,
+        overdue: overallPerf.overdueTasks,
+      };
+      const bucketPerf = computeDetailedPerformanceScore({
+        tasks: snapshot.statsTasks,
+        statusCounts: bucketCounts,
+        onTimeRate: tasksCompletedByBucket.length === overallPerf.completedTasks ? snapshot.onTimeRate : undefined,
+        workSummary: snapshot.workSummary,
+        attendanceRecords: bucketAttendance,
+      });
+      return {
+        date: granularity === "hourly" ? bucket.end : bucket.start,
+        label: bucket.label,
+        score: bucketPerf.finalScore,
+        hasData: overallPerf.hasData,
+        breakdown: {
+          taskCompletion: bucketPerf.totalTasks > 0 ? bucketPerf.taskCompRate : null,
+          onTimeDelivery: bucketPerf.totalTasks > 0 ? bucketPerf.onTimeVal : null,
+          attendance: bucketPerf.totalWorkingDays > 0 ? bucketPerf.disciplineRate : null,
+          timeUtilization: bucketPerf.timeUtilRate,
+        },
+        counts: {
+          tasks: overallPerf.totalTasks,
+          completed: tasksCompletedByBucket.length,
+          attendanceDays: bucketPerf.totalWorkingDays,
+        },
+      };
+    }
+
+    const bucketTasks = filterUserTasksForPerformance(snapshot.allTasks, {
+      scope: "task-management",
+      fromDate: bucketFrom,
+      toDate: bucketTo,
+    });
+    const bucketCounts = calculateTaskManagementStatsForPerformance(bucketTasks);
+    const bucketPerf = computeDetailedPerformanceScore({
+      tasks: bucketTasks,
+      statusCounts: bucketCounts,
+      workSummary: null,
+      attendanceRecords: bucketAttendance,
+    });
+    return {
+      date: granularity === "hourly" ? bucket.end : bucket.start,
+      label: bucket.label,
+      score: bucketPerf.finalScore,
+      hasData: bucketPerf.hasData,
+      breakdown: {
+        taskCompletion: bucketPerf.totalTasks > 0 ? bucketPerf.taskCompRate : null,
+        onTimeDelivery: bucketPerf.totalTasks > 0 ? bucketPerf.onTimeVal : null,
+        attendance: bucketPerf.totalWorkingDays > 0 ? bucketPerf.disciplineRate : null,
+        timeUtilization: bucketPerf.timeUtilRate,
+      },
+      counts: {
+        tasks: bucketPerf.totalTasks,
+        completed: bucketPerf.completedTasks,
+        attendanceDays: bucketPerf.totalWorkingDays,
+      },
+    };
+  });
+
+  return {
+    period,
+    from: fromDate,
+    to: toDate,
+    granularity,
+    score: overallPerf.finalScore,
+    label: overallPerf.hasData ? overallPerf.tier : "No data",
+    grade: overallPerf.grade,
+    tone: overallPerf.hasData ? overallPerf.tone : "muted",
+    hasData: overallPerf.hasData,
+    limitedData: !overallPerf.hasData,
+    breakdown: {
+      taskCompletion: overallPerf.totalTasks > 0 ? overallPerf.taskCompRate : null,
+      onTimeDelivery: overallPerf.totalTasks > 0 ? overallPerf.onTimeVal : null,
+      attendance: overallPerf.totalWorkingDays > 0 ? overallPerf.disciplineRate : null,
+      timeUtilization: overallPerf.timeUtilRate,
+      overduePenalty: overallPerf.overduePenalty,
+    },
+    counts: {
+      tasks: overallPerf.totalTasks,
+      completed: overallPerf.completedTasks,
+      pending: overallPerf.pendingTasks,
+      inProgress: overallPerf.inProgressTasks,
+      overdue: overallPerf.overdueTasks,
+      attendanceDays: overallPerf.totalWorkingDays,
+    },
+    series,
+  };
 };
 
 const buildProductivityBuckets = (start, end, period) => {
@@ -300,7 +548,9 @@ const buildProductivityBuckets = (start, end, period) => {
     const dayStart = startOfDay(start);
     const workdayStartHour = 9;
     const currentHour = toIndiaParts(end).hour;
-    if (currentHour < workdayStartHour) return {buckets, granularity: "hourly"};
+    if (currentHour < workdayStartHour) {
+      return { buckets: [{ start: dayStart, end, label: "Now" }], granularity: "hourly" };
+    }
 
     const workdayStart = new Date(dayStart.getTime() + workdayStartHour * 60 * 60 * 1000);
     const hourStep = Math.max(1, Math.ceil((currentHour - workdayStartHour + 1) / 7));
@@ -332,64 +582,27 @@ const getEmployeeProductivity = async (req, res) => {
     const companyId = getScopedCompanyId(req.user);
     const companyCode = String(req.user.companyCode || req.user.company?.companyCode || "").trim();
     const {start, end, period} = getProductivityRange(req.query);
-    const userObjectId = (userId && mongoose.Types.ObjectId.isValid(userId)) ? new mongoose.Types.ObjectId(userId) : null;
     const companyMatches = [
       ...(companyCode ? [{companyCode}, {companyCode: companyCode.toUpperCase()}] : []),
       ...(companyId ? [{company: companyId}] : []),
     ];
     const companyScope = companyMatches.length ? {$or: companyMatches} : {};
 
-    const [attendance, employeeTasks, projects, leaves, holidays] = await Promise.all([
-      Attendance.find({user: userId, ...companyScope, date: {$gte: start, $lte: end}}).lean(),
-      EmployeeTask.find({
-        ...companyScope,
-        isActive: {$ne: false},
-        createdAt: {$lte: end},
-        $or: [
-          {assignedUsers: userId},
-          {"statusByUser.user": userId},
-          ...(userObjectId ? [{assignedUsers: userObjectId}, {"statusByUser.user": userObjectId}] : [])
-        ]
-      }).select("createdAt updatedAt dueDateTime completionDate overallStatus statusByUser statusHistory").lean(),
-      userObjectId ? Project.aggregate([
-        {$match: {
-          ...companyScope,
-          tasks: {$elemMatch: {assignedTo: userObjectId, createdAt: {$lte: end}}}
-        }},
-        {$project: {
-          tasks: {$filter: {
-            input: "$tasks",
-            as: "task",
-            cond: {$and: [
-              {$eq: ["$$task.assignedTo", userObjectId]},
-              {$lte: ["$$task.createdAt", end]},
-            ]},
-          }},
-        }},
-      ]) : Promise.resolve([]),
-      Leave.find({user: userId, status: /^approved$/i, startDate: {$lte: end}, endDate: {$gte: start}}).select("startDate endDate").lean(),
-      Holiday.find({...companyScope, isActive: true, date: {$gte: start, $lte: end}}).select("date").lean(),
-    ]);
-    const projectTasks = (Array.isArray(projects) ? projects : []).flatMap(project => (project.tasks || [])
-      .filter(task => String(task.assignedTo) === String(userId) && new Date(task.createdAt) <= end)
-      .map(task => ({
-        _id: task._id,
-        createdAt: task.createdAt,
-        updatedAt: task.updatedAt,
-        dueDateTime: task.dueDate,
-        overallStatus: task.status,
-        completionDate: completedStatuses.has(normalizeProductivityStatus(task.status)) ? task.updatedAt : null,
-        statusByUser: [],
-        statusHistory: [],
-      })));
-    const tasks = [...employeeTasks, ...projectTasks];
-    const excludedDates = new Set(holidays.map(item => dateKey(item.date)));
-    leaves.forEach(leave => { for (let cursor = startOfDay(leave.startDate); cursor <= endOfDay(leave.endDate); cursor = new Date(cursor.getTime() + DAY_MS)) excludedDates.add(dateKey(cursor)); });
-    const overall = calculateProductivityMetrics({start, end, attendance, tasks, excludedDates, userId});
-    const {buckets, granularity} = buildProductivityBuckets(start, end, period);
-    const series = buckets.map(bucket => ({...bucket, ...calculateProductivityMetrics({...bucket, attendance, tasks, excludedDates, userId})})).map(item => ({date: granularity === "hourly" ? item.end : item.start, label: item.label, score: item.score, hasData: item.hasData, breakdown: item.breakdown, counts: item.counts}));
-    const [label, tone] = productivityBand(overall.score);
-    return res.json({success: true, data: {period, from: dateKey(start), to: dateKey(end), granularity, score: overall.score, label, tone, hasData: overall.hasData, limitedData: [overall.breakdown.taskCompletion, overall.breakdown.onTimeDelivery, overall.breakdown.attendance].filter(Number.isFinite).length < 3, breakdown: overall.breakdown, counts: overall.counts, series}});
+    const attendance = await Attendance.find({
+      user: userId,
+      ...companyScope,
+      date: { $gte: startOfDay(start), $lte: endOfDay(end) },
+    }).select("date status inTime outTime lateBy createdAt updatedAt").lean();
+
+    const data = await buildSyncedTaskProductivity({
+      userId,
+      req,
+      start,
+      end,
+      period,
+      attendance,
+    });
+    return res.json({success: true, data});
   } catch (error) {
     const clientError = /date|range/i.test(error.message);
     return res.status(clientError ? 400 : 500).json({success: false, message: error.message || "Unable to calculate productivity"});
@@ -458,7 +671,7 @@ const getEmployeeDashboardSummary = async (req, res) => {
         ],
         date: {$gte: summaryStart, $lte: todayEnd}
       })
-        .select("user date status inTime outTime isClockedIn totalTime duration hoursWorked shiftName shiftStart shiftEnd shiftWindow createdAt updatedAt")
+        .select("user date status inTime outTime lateBy isClockedIn totalTime duration hoursWorked shiftName shiftStart shiftEnd shiftWindow createdAt updatedAt")
         .sort({date: -1})
         .lean(),
       Attendance.findOne({
@@ -470,7 +683,7 @@ const getEmployeeDashboardSummary = async (req, res) => {
         ],
         date: {$gte: todayStart, $lte: todayEnd},
       })
-        .select("user date status inTime outTime isClockedIn totalTime duration hoursWorked shiftName shiftStart shiftEnd shiftWindow createdAt updatedAt")
+        .select("user date status inTime outTime lateBy isClockedIn totalTime duration hoursWorked shiftName shiftStart shiftEnd shiftWindow createdAt updatedAt")
         .lean(),
       Leave.find({
         user: userId,
@@ -715,66 +928,33 @@ const getEmployeeDashboardSummary = async (req, res) => {
     const allUserDashboardTasks = [...dashboardTasks, ...projectTasksForUser];
     const {taskStats, focusStats} = buildDashboardTaskStats(allUserDashboardTasks, userId, todayStart, todayEnd);
     const upcomingMeetings = buildUpcomingMeetings(meetings);
-    const productivityStart = new Date(todayStart.getTime() - (6 * DAY_MS));
-    const excludedDates = new Set(holidays.map(item => dateKey(item.date)));
-    leaves.forEach(leave => {
-      if (String(leave.status || "").trim().toUpperCase() !== "APPROVED") return;
-      for (let cursor = startOfDay(leave.startDate); cursor <= endOfDay(leave.endDate); cursor = new Date(cursor.getTime() + DAY_MS)) {
-        excludedDates.add(dateKey(cursor));
-      }
-    });
+    const productivityNow = new Date();
+    const productivityStart = todayStart;
 
     let productivityResult = {
-      period: "weekly",
+      period: "today",
       from: dateKey(productivityStart),
-      to: dateKey(todayEnd),
-      granularity: "daily",
+      to: dateKey(productivityNow),
+      granularity: "hourly",
       score: 0,
-      label: "Poor",
-      tone: "danger",
+      label: "No tasks",
+      tone: "muted",
       hasData: false,
       limitedData: true,
       breakdown: { taskCompletion: null, onTimeDelivery: null, attendance: null },
-      counts: { attendanceDays: 0, tasks: 0, completed: 0, onTime: 0, deliveryEligible: 0 },
+      counts: { attendanceDays: 0, tasks: 0, completed: 0, pending: 0, inProgress: 0, overdue: 0 },
       series: [],
     };
 
     try {
-      const productivityOverall = calculateProductivityMetrics({
-        start: productivityStart,
-        end: todayEnd,
-        attendance,
-        tasks: allUserDashboardTasks,
-        excludedDates,
+      productivityResult = await buildSyncedTaskProductivity({
         userId,
+        req,
+        start: productivityStart,
+        end: productivityNow,
+        period: "today",
+        attendance,
       });
-      const productivityBuckets = buildProductivityBuckets(productivityStart, todayEnd, "weekly");
-      const productivitySeries = productivityBuckets.buckets.map(bucket => ({
-        ...bucket,
-        ...calculateProductivityMetrics({...bucket, attendance, tasks: allUserDashboardTasks, excludedDates, userId}),
-      })).map(item => ({
-        date: item.start,
-        label: item.label,
-        score: item.score,
-        hasData: item.hasData,
-        breakdown: item.breakdown,
-        counts: item.counts,
-      }));
-      const [productivityLabel, productivityTone] = productivityBand(productivityOverall.score);
-      productivityResult = {
-        period: "weekly",
-        from: dateKey(productivityStart),
-        to: dateKey(todayEnd),
-        granularity: productivityBuckets.granularity,
-        score: productivityOverall.score,
-        label: productivityLabel,
-        tone: productivityTone,
-        hasData: productivityOverall.hasData,
-        limitedData: [productivityOverall.breakdown.taskCompletion, productivityOverall.breakdown.onTimeDelivery, productivityOverall.breakdown.attendance].filter(Number.isFinite).length < 3,
-        breakdown: productivityOverall.breakdown,
-        counts: productivityOverall.counts,
-        series: productivitySeries,
-      };
     } catch (prodCalcErr) {
       console.warn("Productivity calculation skipped due to error:", prodCalcErr.message);
     }
