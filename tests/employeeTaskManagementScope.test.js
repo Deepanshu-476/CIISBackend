@@ -46,7 +46,7 @@ test('Employee Tasks shares Task Management membership and status counts', async
         assignedUsers: [employee._id], overallStatus: 'pending',
         statusByUser: [{ user: employee._id, status: 'pending' }, { user: employee._id, status: 'completed' }] },
       { companyCode, isActive: true, title: 'Group assignment', createdBy: coworker._id, taskFor: 'others',
-        assignedGroups: [groupId], overallStatus: 'pending', dueDateTime: new Date('2020-01-01') },
+        assignedGroups: [groupId], overallStatus: 'pending', dueDateTime: new Date(Date.now() - 60_000) },
       { companyCode, isActive: true, title: 'Created for coworker', createdBy: employee._id, taskFor: 'others',
         assignedUsers: [coworker._id], overallStatus: 'completed' },
       { companyCode, isActive: true, title: 'Legacy assignment', createdBy: coworker._id,
@@ -98,6 +98,15 @@ test('Employee Tasks shares Task Management membership and status counts', async
     ['Client assignment', 'Direct assignment', 'Group assignment']);
   assert.equal(multiStatus.body.pagination.total, 3);
   assert.equal(multiStatus.body.statusCounts.total, 5);
+
+  const overdueView = await call(employeeTasks.getUserAllTasksPaginated, employee,
+    { ...params, scope: 'task-management', status: 'overdue' });
+  const pendingView = await call(employeeTasks.getUserAllTasksPaginated, employee,
+    { ...params, scope: 'task-management', status: 'pending' });
+  assert.deepEqual(overdueView.body.tasks.map(task => task.title), ['Group assignment']);
+  assert.equal(overdueView.body.pagination.total, overdueView.body.statusCounts.overdue.count);
+  assert.ok(!pendingView.body.tasks.some(task => task.title === 'Group assignment'));
+  assert.equal(pendingView.body.pagination.total, pendingView.body.statusCounts.pending.count);
 
   const todayParams = { ...params, period: 'today' };
   const mainToday = await call(taskManagement.getAllMyTaskViews, employee, todayParams);
