@@ -11,6 +11,11 @@ const { protect, isSuperAdminUser } = require('../middleware/authMiddleware');
 const { hasPageAccess } = require('../middleware/pageAccess');
 
 router.use(protect);
+// Sidebar changes alter what /page-permissions/pages returns, so clear its cached answers.
+router.use((req, res, next) => {
+  if (req.method !== 'GET') require('../utils/inMemoryCache').invalidateCache('page-access|');
+  next();
+});
 
 const SIDEBAR_MANAGEMENT_PATHS = [
   '/ciisUser/SidebarManagement',
