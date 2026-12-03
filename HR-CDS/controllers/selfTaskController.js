@@ -47,6 +47,7 @@ const {
   cleanRecurringTasksForAbsentUser,
 } = require('../cron/recurringTasks');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
+const { requireEffortSize, normalizeEffortSize } = require('../utils/taskEffort');
 
 const parseRecurringSettingsFromBody = (body = {}) => {
   const normalized = normalizeTaskRecurrenceFields(body);
@@ -186,6 +187,7 @@ const canManagePersonalTask = async (req, task) => {
 exports.createTaskForSelf = async (req, res) => {
   try {
     const { title, description, dueDateTime, whatsappNumber, priorityDays, priority, checkpoints, status } = req.body;
+    const effortSize = normalizeEffortSize(req.body.effortSize) || null;
     const companyCode = getRequestCompanyCode(req);
 
     if (!companyCode) {
@@ -241,6 +243,7 @@ exports.createTaskForSelf = async (req, res) => {
       whatsappNumber,
       priorityDays: priorityDays ? String(priorityDays).trim() : '1',
       priority: safePriority,
+      effortSize,
       companyCode,
       assignedUsers: parsedUsers,
       assignedGroups: [],
@@ -333,9 +336,9 @@ exports.updateTask = async (req, res) => {
     if (!(await canManagePersonalTask(req, task))) return res.status(403).json({ success: false, error: 'Not authorized' });
 
     if (req.body.status && req.body.status !== 'null' && !isOverdueStatus(req.body.status) &&
-        (isOverdueStatus(task.overallStatus) ||
-          isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) &&
-        !isCompanyTaskWrite(req, task)) {
+      (isOverdueStatus(task.overallStatus) ||
+        isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) &&
+      !isCompanyTaskWrite(req, task)) {
       return res.status(409).json({ success: false, error: OVERDUE_STATUS_MESSAGE });
     }
 
@@ -358,6 +361,10 @@ exports.updateTask = async (req, res) => {
     fields.forEach(f => {
       if (req.body[f] !== undefined && req.body[f] !== 'null') task[f] = req.body[f];
     });
+    if (req.body.effortSize !== undefined) {
+      const effortSize = normalizeEffortSize(req.body.effortSize);
+      if (effortSize) task.effortSize = effortSize;
+    }
     const hasRecurringUpdate = ['repeatPattern', 'repeatDays', 'isRecurring', 'recurringPattern', 'recurrenceEndDate', 'repeatEndDate', 'endDate']
       .some(field => Object.prototype.hasOwnProperty.call(req.body, field));
     if (hasRecurringUpdate) {
@@ -513,9 +520,9 @@ exports.updateStatus = async (req, res) => {
 
     const isResumedFromHold = isOnHoldStatus(oldStatus) && normalizedStatus === 'in-progress';
     if (normalizedStatus !== 'overdue' &&
-        (isOverdueStatus(task.overallStatus) || isOverdueStatus(oldStatus) ||
-          isTaskOverdueForStatus(task.dueDateTime || task.dueDate, oldStatus, task)) &&
-        !isCompanyTaskWrite(req, task)) {
+      (isOverdueStatus(task.overallStatus) || isOverdueStatus(oldStatus) ||
+        isTaskOverdueForStatus(task.dueDateTime || task.dueDate, oldStatus, task)) &&
+      !isCompanyTaskWrite(req, task)) {
       return res.status(409).json({ success: false, error: OVERDUE_STATUS_MESSAGE });
     }
 

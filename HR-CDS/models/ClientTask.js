@@ -101,6 +101,13 @@ const clienttaskSchema = new mongoose.Schema({
     default: 'Medium',
     set: normalizeClientTaskPriority
   },
+  effortSize: { type: String, enum: ['small', 'medium', 'large'], default: null },
+  qualityReviews: [{
+    outcome: { type: String, enum: ['pass', 'needs-rework'], required: true },
+    reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    reviewedAt: { type: Date, default: Date.now },
+    note: { type: String, trim: true, maxlength: 500, default: '' },
+  }],
   status: {
     type: String,
     enum: ['pending', 'in-progress', 'completed', 'overdue', 'onhold', 'reopen'],

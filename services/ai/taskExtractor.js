@@ -1,7 +1,7 @@
 const { taskDraftSchema, getSchemaForIntent } = require('./aiSchemas');
 const { getModel } = require('./llm');
 const { executeWithGroqFallback } = require('./groqKeyManager');
-const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle, isSkip, isSkipAll, isInitiationPhrase, cleanAssigneeName, isValidAssigneeCandidate } = require('./hinglishParser');
+const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle, isSkip, isSkipAll, isInitiationPhrase, cleanAssigneeName, isValidAssigneeCandidate, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { consumeTaskBudget } = require('../../middleware/aiTaskBudget');
 const { mergeIntoLedger, syncAssigneeLedgerDerivedFields } = require('./assigneeLedger');
 
@@ -157,7 +157,7 @@ function mergeDraft(previous = {}, extracted = {}, deterministic = {}, rawMessag
   let assigneeId = prev.assigneeId || null;
   let assigneeLabel = prev.assigneeLabel || null;
 
-  const isExplicitAssignCommand = /\b(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|ko\s+assign\s+karo)\b/i.test(rawMessage);
+  const isExplicitAssignCommand = hasExplicitAssignPhrase(rawMessage);
   const isRepeatInstruction = /(?:repeat|dohrana|daily|roz|har\s+din|weekdays|recurrence)/i.test(rawMessage) || /\b(?:monda[yt]|tuesda[yt]|wednesda[yt]|thursda[yt]|frida[yt]|saturda[yt]|sunda[yt])\b/i.test(rawMessage) || Boolean(det.repeatDays?.length > 0);
   const hasExistingAssignee = Boolean(prev.assigneeId || prev.assigneeName || (Array.isArray(prev.assigneeLedger) && prev.assigneeLedger.length > 0) || prev.wantsOthers || prev.taskFor === 'others' || prev.intent === 'task_assigned_user');
   const isPersonalTask = (!hasExistingAssignee && isRepeatInstruction && !isExplicitAssignCommand) || prev.intent === 'self_task' || prev.taskFor === 'self';
@@ -199,7 +199,7 @@ function mergeDraft(previous = {}, extracted = {}, deterministic = {}, rawMessag
   } else if (prev.intent === 'task_project' || prev.projectId || prev.taskFor === 'project' || det.projectName || ext.projectName) {
     taskFor = 'project';
   } else if (!isPersonalTask || isExplicitAssignCommand) {
-    if (assigneeName || validExtAssignee || (assigneeLedger && assigneeLedger.length > 0)) {
+    if (isExplicitAssignCommand || assigneeName || validExtAssignee || (assigneeLedger && assigneeLedger.length > 0)) {
       taskFor = 'others';
       wantsOthers = true;
     }
@@ -373,7 +373,7 @@ function normaliseExtracted(data, message = '') {
   // e.g. "my name is Kanika", "hello my name is Kanika", "i am Kanika", "mera naam Kanika"
   if (assigneeName && message) {
     const selfIntroMatch = message.match(/\b(?:my\s+name\s+is|i\s+am|mera\s+naam|main\s+hoon)\s+([a-zA-Z\u0900-\u097F]+)/i);
-    if (selfIntroMatch && selfIntroMatch[1] && !/\b(?:assign\s+to|ko\s+assign|task\s+to)\b/i.test(message)) {
+    if (selfIntroMatch && selfIntroMatch[1] && !hasExplicitAssignPhrase(message) && !/\b(?:ko\s+assign|task\s+to)\b/i.test(message)) {
       if (selfIntroMatch[1].trim().toLowerCase() === assigneeName.toLowerCase()) {
         assigneeName = null;
       }

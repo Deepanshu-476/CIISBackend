@@ -1403,7 +1403,7 @@ Object.defineProperty(FORM_REGISTRY, 'create_client_plan', {
 // ============================================================================
 
 const SELF_KEYWORDS_REGEX = /(?:\b(?:mere\s+liye|khud\s+ke\s+liye|apne\s+liye|khud\s+ke|apne\s+ko|self|for\s+me|my\s+task|personal\s+task|parshan\s+task|mera\s+task|khud\s+ka\s+task|apna\s+task)\b|(?:\b(?:mera|meri|mere|apna|apne|khud)\s+(?:ek\s+)?(?:naya\s+|new\s+)?(?:personal\s+|parshan\s+|self\s+)?task\b)|(?:(?:मेरा|मेरी|मेरे|अपने|खुद|स्वयं)\s*(?:एक\s*)?(?:नया\s*)?(?:पर्सनल|परशन|स्वयं|खुद)?\s*(?:टास्क|काम))|(?:(?:पर्सनल|परशन)\s*(?:टास्क|काम)))/iu;
-const ASSIGN_OTHERS_REGEX = /\b(?:assign(?:ed)?\s+to|ko\s+assign(?:ed)?|task\s+assign(?:ed)?|assign(?:ed)?\s+karo|assign(?:ed)?|task\s+to|kisi\s+aur\s+ke\s+liye|kisi\s+aur\s+ko|others|[a-zA-Z\u0900-\u097F]+\s+(?:ko|co|koh|kor|ke\s+liye)\b|give\s+to|de\s*do|bhejo)\b/i;
+const ASSIGN_OTHERS_REGEX = /\b(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to|ko\s+assign(?:ed)?|task\s+assign(?:ed)?|assign(?:ed)?\s+karo|assign(?:ed)?|task\s+to|kisi\s+aur\s+ke\s+liye|kisi\s+aur\s+ko|others|[a-zA-Z\u0900-\u097F]+\s+(?:ko|co|koh|kor|ke\s+liye)\b|(?:give|delegate)(?:\s+(?:it|this|that|task))?\s+to|de\s*do|bhejo)\b/i;
 const GROUP_EXTENSION_REGEX = /\b(?:group\s+ko|team\s+ko|group\s+task|group\s+me)\b/i;
 const AMBIGUOUS_PROJECT_PLAN_REGEX = /\bproject\s+plan\s+banao\b/i;
 const CREATE_PROJECT_EXPLICIT_REGEX = /(?:\b(?:naya\s+project|new\s+project|create\s+(?:a\s+)?project|project\s+create\s+karo|project\s+banao)\b|(?:(?:(?:^|\s|[.,;])(?:नया|निया|नयी|नई)\s*)?(?:प्रोजेक्ट|प्रजेक्ट|प्रोज़ेक्ट|प्रोजैक्ट)\s*(?:बनाओ|बना\s*दो|बनाइए|बनाइये|क्रिएट|create\s*karo|banao)(?:[\s.,;!?]|$))|(?:(?:प्रोजेक्ट|प्रजेक्ट|प्रोज़ेक्ट|प्रोजैक्ट)\s+का\s+नाम))/iu;
@@ -1450,7 +1450,7 @@ function detectIntent(opts = {}) {
 
   // 0b. Ambiguous Client Task check (Item 1)
   // "Client meeting ka task banao", "client call kal 5 baje" must not trigger create_client
-  const hasTaskAssignment = /\b(?:assign\s+to|ko\s+assign|task\s+assign|assign\s+karo)\b/i.test(text);
+  const hasTaskAssignment = /\b(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to|ko\s+assign|task\s+assign|assign\s+karo)\b/i.test(text);
   const hasServiceTask = /\b(?:service|services)\b.*(?:task|tasks|kaam)\b/i.test(text) || /\b(?:task|tasks|kaam)\b.*(?:service|services)\b/i.test(text);
   if (!draft?.lastAskedField && draft?.intent !== 'create_client' && draft?.intent !== 'create_client_task' && draft?.intent !== 'create_client_plan' && !CREATE_CLIENT_TASK_REGEX.test(text) && !hasTaskAssignment && !hasServiceTask && !CREATE_CLIENT_EXPLICIT_REGEX.test(text) && AMBIGUOUS_CLIENT_TASK_REGEX.test(text)) {
     return {

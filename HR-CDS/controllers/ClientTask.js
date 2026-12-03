@@ -14,6 +14,7 @@ const { enqueueCompletionJob, enqueueBackgroundJob } = require('../utils/backgro
 const { sendEmail } = require('../../utils/sendEmail');
 const { getPaginationOptions, buildPaginationMeta } = require('../../utils/pagination');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
+const { requireEffortSize, normalizeEffortSize } = require('../utils/taskEffort');
 const { subscriptionExpiresAt } = require('../utils/subscriptionDates');
 const { postSubscriptionTasksMessage } = require('../utils/subscriptionChat');
 const { elapsedTaskSeconds, getTaskBreakActivity } = require('../utils/taskBreaks');
@@ -2227,6 +2228,7 @@ const addTask = async (req, res) => {
   try {
     const { clientId, service } = req.params;
     const { name, dueDate, dueDateTime, assignee, assigneeId, priority, description, subscriptionId, subscriptionNo, checkpoints } = req.body;
+    const effortSize = normalizeEffortSize(req.body.effortSize) || null;
     const currentUser = req.user;
     const requestedDueDate = dueDateTime || dueDate;
     const parsedDueDate = parseClientDueDate(requestedDueDate);
@@ -2325,6 +2327,7 @@ const addTask = async (req, res) => {
       assignee: assignee || '',
       assigneeId: resolvedAssigneeId,
       priority: normalizedPriority,
+      effortSize,
       status: 'pending',
       completed: false,
       checkpoints: parseTaskCheckpoints(checkpoints),
@@ -2458,6 +2461,7 @@ const updateTask = async (req, res) => {
       'status',
       'completed',
       'priority',
+      'effortSize',
       'assignee',
       'assigneeId',
       'dueDate',
@@ -2468,6 +2472,11 @@ const updateTask = async (req, res) => {
 
     if (hasReminderUpdate) {
       updates.reminderSettings = normalizeTaskReminderSettings(updates);
+    }
+    if (updates.effortSize !== undefined) {
+      const normalized = normalizeEffortSize(updates.effortSize);
+      if (normalized) updates.effortSize = normalized;
+      else delete updates.effortSize;
     }
 
     const changes = [];

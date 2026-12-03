@@ -108,8 +108,9 @@ const { findApprovedPhraseRule } = require('./aiAssistantAnalytics');
 const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
-const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
+const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { detectUserIntent, normalizeTranscript } = require('./sttNormalizer');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 const User = require('../../models/User');
 const Department = require('../../models/Department');
 const SidebarConfig = require('../../models/SidebarConfig');
@@ -6574,7 +6575,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?(?:assign|असाइन|सौंप)(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|(?:assign|असाइन|सौंप)\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
+  const isExplicitAssignCommand = hasExplicitAssignPhrase(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     currentDraft.pendingToolCall ||
@@ -8727,7 +8728,7 @@ const lastAskedField = currentDraft.asked.length > 0
       }
     } else if (mentionedNames && mentionedNames.length > 0 && canAssignOthers && currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan') {
       const isAnsweringOtherSlot = lastAskedField && lastAskedField !== 'assignee' && lastAskedField !== 'welcome';
-      if (!isAnsweringOtherSlot) {
+      if (!isAnsweringOtherSlot || isExplicitAssignCommand) {
         currentDraft.assigneeLedger = mergeIntoLedger(currentDraft.assigneeLedger, mentionedNames);
         syncAssigneeLedgerDerivedFields(currentDraft);
         if (currentDraft.intent !== 'task_project') {
@@ -10286,6 +10287,18 @@ const lastAskedField = currentDraft.asked.length > 0
       ? (labels.length === 2 ? `${labels[0]} and ${labels[1]}` : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`)
       : (labels.length === 2 ? `${labels[0]} aur ${labels[1]}` : `${labels.slice(0, -1).join(', ')} aur ${labels[labels.length - 1]}`);
 
+    const englishLabelMap = {
+      project: 'Project',
+      naam: 'Title',
+      description: 'Description',
+      priority: 'Priority',
+      status: 'Status',
+      'due date': 'Due date',
+      assignee: 'Assignee',
+      reminder: 'Reminder',
+      checkpoints: 'Checkpoints',
+    };
+
     const hindiLabelMap = {
       project: 'प्रोजेक्ट',
       naam: 'नाम',
@@ -10298,18 +10311,18 @@ const lastAskedField = currentDraft.asked.length > 0
       checkpoints: 'चेकपॉइंट्स',
     };
 
+    const formatEnglishSummaryLines = () => newlyExtracted.map((item) => {
+      const lbl = englishLabelMap[item.label] || (item.label.charAt(0).toUpperCase() + item.label.slice(1));
+      const cleanDisplay = transliterateDevanagariToHinglish(String(item.display || ''));
+      return `• **${lbl}**: ${cleanDisplay}`;
+    }).join('\n');
+
     if (isEnUser) {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = item.label === 'naam' ? 'Title' : (item.label.charAt(0).toUpperCase() + item.label.slice(1));
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Got it! I have noted the details:\n${summaryLines}\n\n`;
       speechPrefix = `Got it! Noted ${joinedLabels}. `;
     } else {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = hindiLabelMap[item.label] || item.label;
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Samajh gaya! Maine ye details note kar li hain:\n${summaryLines}\n\n`;
       const speechLabels = newlyExtracted.map((item) => hindiLabelMap[item.label] || item.label);
       const joinedSpeechLabels = speechLabels.length === 2
@@ -10681,10 +10694,15 @@ const lastAskedField = currentDraft.asked.length > 0
         };
       } else {
         if (!Array.isArray(currentDraft.assigneeLedger) || currentDraft.assigneeLedger.length === 0) {
+          const pendingNames = Array.isArray(currentDraft.pendingAssigneeNames)
+            ? currentDraft.pendingAssigneeNames.filter(Boolean)
+            : [];
           const rawName = currentDraft.assigneeName || currentDraft.assigneeLabel;
-          if (rawName) {
-            const multi = extractMultipleAssignees(rawName);
-            const names = multi.names && multi.names.length > 0 ? multi.names : [rawName];
+          if (pendingNames.length > 0 || rawName) {
+            const multi = rawName ? extractMultipleAssignees(rawName) : { names: [] };
+            const names = pendingNames.length > 0
+              ? Array.from(new Set([...pendingNames, ...(multi.names || [])]))
+              : (multi.names && multi.names.length > 0 ? multi.names : [rawName]);
             currentDraft.assigneeLedger = createLedger(names);
             if (currentDraft.assigneeId) {
               updateLedgerWithPick(currentDraft, {
@@ -12416,6 +12434,73 @@ const lastAskedField = currentDraft.asked.length > 0
     (currentDraft.assigneeId || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0)) &&
     currentDraft.taskFor === 'others'
   );
+  const requiresTeamAssignee = Boolean(
+    currentDraft.intent === 'task_assigned_user' ||
+    currentDraft.taskFor === 'others' ||
+    currentDraft.wantsOthers
+  ) && !['task_project', 'create_project', 'create_client', 'create_client_plan', 'create_client_task'].includes(currentDraft.intent);
+
+  // Guard: NEVER silently downgrade an assigned-task draft into a Personal/Self task if assignee was not resolved
+  if (requiresTeamAssignee && !isFinalOthers) {
+    if (!canAssignOthers) {
+      const denial = userLang === 'en'
+        ? 'You do not have permission to assign tasks to other people. I have not created or changed any task.'
+        : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya.';
+      return {
+        success: true,
+        status: 'needs_input',
+        field: 'intent',
+        reply: denial,
+        speech: denial,
+        speakText: denial,
+        speakTextHi: userLang === 'en' ? null : denial,
+        language: userLang,
+        draft: null,
+        chips: [],
+        candidates: [],
+        notices,
+        canAssignOthers,
+        meta: { model: modelName },
+      };
+    }
+
+    currentDraft.intent = 'task_assigned_user';
+    currentDraft.taskFor = 'others';
+    currentDraft.wantsOthers = true;
+    currentDraft.lastAskedField = 'assignee';
+    if (!currentDraft.asked.includes('assignee')) currentDraft.asked.push('assignee');
+
+    const askAssigneeReply = userLang === 'en'
+      ? 'Who should this task be assigned to? Please select a team member or enter their full name:'
+      : 'Task kisse assign karna hai? Kripya team member chunein ya poora naam batayein:';
+    const assigneeChips = buildChips('task_assigned_user', 'assignee', {
+      ...deps,
+      companyUsers,
+      draft: currentDraft,
+      memberPage: currentDraft.memberPage || 0,
+    });
+    return {
+      success: true,
+      status: 'needs_input',
+      field: 'assignee',
+      reply: askAssigneeReply,
+      speech: askAssigneeReply,
+      speakText: askAssigneeReply,
+      speakTextHi: userLang === 'en' ? null : 'Task किसे assign करना है? कृपया team member चुनें या पूरा नाम बताएं:',
+      language: userLang,
+      draft: currentDraft,
+      missing: ['assigneeId'],
+      chips: assigneeChips,
+      candidates: [],
+      notices,
+      canAssignOthers,
+      progress: { done: 5, total: 6 },
+      payload: null,
+      preview: null,
+      intent: detectedIntent ? { type: detectedIntent.type, field: detectedIntent.field } : null,
+      meta: { model: modelName },
+    };
+  }
   const taskFor = currentDraft.intent === 'task_project' ? 'project' : (isFinalOthers ? 'others' : 'self');
 
   let payload;
@@ -12835,7 +12920,7 @@ const lastAskedField = currentDraft.asked.length > 0
     success: true,
     status: 'ready',
     field: 'ready',
-    reply: finalReply,
+    reply: transliterateDevanagariToHinglish(finalReply),
     speech: finalSpeech,
     speakText: finalReply ? finalReply.split('\n')[0] : (userLang === 'en' ? 'Draft is ready.' : 'Draft taiyar hai.'),
     speakTextHi: userLang === 'en' ? null : (currentDraft.intent === 'create_client' ? `Client "${currentDraft.client}" का Draft तैयार है। क्या मैं create कर दूं?` : (finalSpeech || 'Draft तैयार है।')),

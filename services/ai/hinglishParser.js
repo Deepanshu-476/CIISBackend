@@ -350,6 +350,11 @@ const SKIP_ALL_PHRASES = [
   'baki skip',
   'sab default',
   'all default',
+  'skip remaining',
+  'skip the remaining',
+  'skip all remaining',
+  'skip rest',
+  'rest default',
   'बस इतना ही',
   'बस',
   'बाकी सब डिफ़ॉल्ट',
@@ -545,6 +550,14 @@ function cleanAssigneeName(name) {
   return null;
 }
 
+// Explicit assignment phrases across English, Hinglish, and Hindi
+const EXPLICIT_ASSIGN_PHRASE_RE = /(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to\b|(?:give|delegate)(?:\s+(?:it|this|that|this\s+task|the\s+task|task))?\s+to\b|kisi\s+aur\s+ko|others?\s+ko|(?:ko|co|koh|kor|के|को|ke\s+liye|के\s+लिए)\s+(?:ek\s+|एक\s+)?(?:task\s+|टास्क\s+)?(?:assign(?:ed)?|असाइन|सौंप)(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|(?:assign(?:ed)?|असाइन|सौंप)\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu;
+
+function hasExplicitAssignPhrase(text) {
+  if (!text || typeof text !== 'string') return false;
+  return EXPLICIT_ASSIGN_PHRASE_RE.test(text);
+}
+
 // Separators for multiple assignees: aur, or, and, &, comma, plus, +, Devanagari और, तथा, tatha
 const MULTI_NAME_SEP_REGEX = /(?:,\s*|\s+(?:and|aur|or|plus|tatha|और|तथा)\s+|\s*[&+]\s*)/iu;
 
@@ -553,8 +566,8 @@ function extractAssigneeMention(text) {
   const clean = text.trim();
   if (isSelfPhrase(clean)) return null;
 
-  // 1. "assign to <Name>" or "task to <Name>"
-  const assignToMatch = clean.match(/\b(?:assign(?:ed)?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F]+(?:\s+[a-zA-Z\u0900-\u097F]+)?)/i);
+  // 1. "assign [it|this|task] to <Name>", "delegate [it] to <Name>", "give [it] to <Name>", or "task to <Name>"
+  const assignToMatch = clean.match(/\b(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to|(?:give|delegate)(?:\s+(?:it|this|that|this\s+task|the\s+task|task))?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F]+(?:\s+[a-zA-Z\u0900-\u097F]+)*?)(?=\s+(?:and\b|aur\b|or\b|for\b|regarding\b|about\b|(?:the\s+)?task\b|title\b|naam\b|name\b|description\b|desc\b|priority\b|status\b|due\b|deadline\b|reminder\b|checkpoints?\b|kal\b|aaj\b|today\b|tomorrow\b)|[.,;!?\n]|$)/i);
   if (assignToMatch && assignToMatch[1]) {
     const cleaned = cleanAssigneeName(assignToMatch[1]);
     if (cleaned) return cleaned;
@@ -622,7 +635,7 @@ function extractMultipleAssignees(text) {
   // 3. Multi-name extraction from sentence
   let candidateSegment = null;
 
-  const assignToMatch = clean.match(/\b(?:assign(?:ed)?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F\s,&+]+?)(?=\s+(?:due|kal|aaj|priority|status|description|checkpoints|$))/i);
+  const assignToMatch = clean.match(/\b(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to|(?:give|delegate)(?:\s+(?:it|this|that|this\s+task|the\s+task|task))?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F\s,&+]+?)(?=,?\s*(?:(?:and|aur)\s+(?:the\s+)?(?:task|title|name|naam|description|desc|priority|status|due|deadline|reminder|checkpoints?)|for\b|regarding\b|about\b|task\s+(?:title|naam|name|ka\s+naam)|title\b|naam\b|due\b|kal\b|aaj\b|tomorrow\b|today\b|priority\b|status\b|description\b|desc\b|checkpoints?\b|reminder\b|repeat\b)|[.;!\n]|$)/i);
   if (assignToMatch && assignToMatch[1]) {
     candidateSegment = assignToMatch[1];
   } else {
@@ -1150,7 +1163,7 @@ function parseHinglishSlots(rawText, now = new Date(), referenceDate = null, las
     new RegExp(`(?:(?:task\\s+)?title\\s*(?:is\\s+|:\\s*|\\s+as\\s+|\\s+to\\s+be\\s+|hai\\s+|hoga\\s+)?)(.+?)${stopKeywords}`, 'i'),
     new RegExp(`(?:name\\s+it\\s+|call\\s+it\\s+)(.+?)${stopKeywords}`, 'i'),
     new RegExp(`(?:task\\s*(?:is\\s+|:\\s*))(.+?)${stopKeywords}`, 'i'),
-    new RegExp(`(?:(?:task\\s+)?(?:ka\\s+)?naam\\s*(?:badal\\s*kar|badlo|karo)?\\s*(?:hai\\s+|:\\s*|is\\s+|hoga\\s+)?)(.+?)${stopKeywords}`, 'i'),
+    new RegExp(`(?:(?:task\\s+)?(?:ka\\s+)?naam\\s*(?:badal\\s*kar|badlo|rakho|rakhein|rakhna|karo)?\\s*(?:hai\\s+|:?\\s*|is\\s+|hoga\\s+)?)(.+?)${stopKeywords}`, 'i'),
     new RegExp(`(?:(?:uska|iska|उसका|इसका)?\\s*(?:naam|नाम|title)\\s*(?:badal\\s*kar|badlo|rakho|rakhein|rakhna|रखो|रखें|रखना|hai|is|:)?(?:[\\s,:]*))(.+?)${stopKeywords}`, 'i'),
     new RegExp(`(?:(?:title|naam|नाम)\\s*(?:badlo|badal\\s*kar|badal\\s*do|change\\s*karo|change\\s*kar\\s*do|बदलो)\\s*[,:]?\\s*)(.+?)${stopKeywords}`, 'i'),
     new RegExp(`(?:uska\\s+naam\\s+(?:yah\\s+|yeh\\s+)?)(.+?)${stopKeywords}`, 'i'),
@@ -1421,8 +1434,8 @@ function parseHinglishSlots(rawText, now = new Date(), referenceDate = null, las
   const isNonAssigneeField = Boolean(lastAskedField && ['priority', 'priorityDays', 'status', 'dueDateTime', 'dueDate', 'description', 'title', 'reminder', 'reminderOption', 'repeatPattern', 'repeatDays', 'recurrenceEndDate', 'checkpoints', 'attachments', 'file'].includes(lastAskedField));
 
   if (isRepeatSlot || hasRepeatData || (slots.checkpoints && slots.checkpoints.length > 0) || isNonAssigneeField) {
-    // Checkpoints, repeat, or non-assignee slot (priority, due date, description): only extract assignee if explicit assignment syntax is present (e.g. "assign to Rahul" or "Rahul ko")
-    const assignToMatch = normalized.match(/\b(?:assign(?:ed)?\s+to|task\s+to)\s+([a-zA-Z\u0900-\u097F\s,&+]+?)(?=\s+(?:due|kal|aaj|priority|status|description|checkpoints|repeat|$))/i);
+    // Checkpoints, repeat, or non-assignee slot (priority, due date, description): only extract assignee if explicit assignment syntax is present (e.g. "assign to Rahul", "assign it to Rahul", or "Rahul ko")
+    const assignToMatch = normalized.match(/\b(?:assign(?:ed)?(?:\s+(?:it|this|that|this\s+task|the\s+task|a\s+task|task|ye|ise|isko))?\s+to|(?:give|delegate)(?:\s+(?:it|this|that|this\s+task|the\s+task|task))?\s+to|task\s+to)\s+/i);
     const koMatch = normalized.match(/(?:^|\s)([a-zA-Z\u0900-\u097F\s,&+]+?)\s+(?:ko|co|koh|kor|core|cor|के|को)\b/i);
     if (assignToMatch || koMatch) {
       const multiAssignee = extractMultipleAssignees(normalized);
@@ -1867,6 +1880,8 @@ function parseProjectPriorityHinglish(text) {
 
 module.exports = {
   MULTI_NAME_SEP_REGEX,
+  EXPLICIT_ASSIGN_PHRASE_RE,
+  hasExplicitAssignPhrase,
   isSkip,
   isSkipAll,
   isSelfPhrase,

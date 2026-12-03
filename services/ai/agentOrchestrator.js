@@ -11,7 +11,8 @@ const { buildMcpAuthContext } = require('../../mcp/auth');
 const { getAvailableTools, executeTool } = require('../../mcp/tools');
 const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
 const { getModelName } = require('./llm');
-const { parseHinglishSlots } = require('./hinglishParser');
+const { parseHinglishSlots, extractMultipleAssignees, hasExplicitAssignPhrase } = require('./hinglishParser');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 
 const MAX_TOOL_ITERATIONS = 4;
 const MAX_HISTORY_TURNS = 8;
@@ -104,6 +105,12 @@ function formatToolsForGroq(mcpTools = []) {
 }
 
 function isPersonalSelfTaskTurn(message = '', currentDraft = null) {
+  if (hasExplicitAssignPhrase(message)) {
+    return false;
+  }
+  if (extractMultipleAssignees(message).names.length > 0) {
+    return false;
+  }
   if (currentDraft?.intent === 'self_task' || currentDraft?.taskFor === 'self') {
     const msgLow = String(message || '').toLowerCase();
     if (!/\b(?:assign|team|member|project|client|plan|export|attend)\b/i.test(msgLow)) {
@@ -111,18 +118,23 @@ function isPersonalSelfTaskTurn(message = '', currentDraft = null) {
     }
   }
   const msg = String(message || '').toLowerCase();
-  const mentionsPersonal = /\b(?:personal|self|mera\s+(?:ek\s+)?task|mere\s+liye|apne\s+liye)\b/i.test(msg);
+  const mentionsPersonal = /\b(?:personal|parsonal|parasting|self|mera\s+(?:ek\s+)?task|mere\s+(?:ek\s+)?(?:[a-z]+\s+)?task|mere\s+liye|apne\s+liye)\b/i.test(msg);
   const mentionsOtherDomain = /\b(?:assign|kisko|kaun|kon|team|member|staff|project|client|plan|export|attend|प्रोजेक्ट|क्लाइंट|असाइन)\b/iu.test(msg);
   return mentionsPersonal && !mentionsOtherDomain;
 }
 
 /**
  * Builds a structured partial task draft when Groq responds conversationally without a tool call,
- * preserving extracted Title / Description / Due Date / Priority so follow-up turns remember Title
- * and route deterministically with 0 Groq tokens.
+ * preserving extracted Title / Description / Due Date / Priority / Assignees so follow-up turns
+ * never forget Title or Assignee and never downgrade an assigned task to self_task.
  */
 function hydratePartialTaskDraft(message = '', currentDraft = null, now = new Date(), lastMutation = null, lastExportLinks = null) {
   if (lastMutation || lastExportLinks) return null;
+
+  const msg = String(message || '').trim();
+  const multiAssignees = extractMultipleAssignees(msg);
+  const extractedNames = Array.isArray(multiAssignees?.names) ? multiAssignees.names : [];
+  const explicitAssign = hasExplicitAssignPhrase(msg);
 
   const hasOpenDraft = Boolean(
     currentDraft &&
@@ -136,16 +148,27 @@ function hydratePartialTaskDraft(message = '', currentDraft = null, now = new Da
     )
   );
   if (hasOpenDraft) {
+    if ((explicitAssign || extractedNames.length > 0) &&
+      currentDraft.intent !== 'create_project' &&
+      currentDraft.intent !== 'create_client' &&
+      currentDraft.intent !== 'create_client_plan' &&
+      currentDraft.intent !== 'task_project') {
+      return {
+        ...currentDraft,
+        intent: 'task_assigned_user',
+        taskFor: 'others',
+        wantsOthers: true,
+        ...(extractedNames.length > 0 ? {
+          assigneeName: currentDraft.assigneeName || extractedNames[0],
+          pendingAssigneeNames: Array.from(new Set([...(currentDraft.pendingAssigneeNames || []), ...extractedNames])),
+        } : {}),
+      };
+    }
     return currentDraft;
   }
 
-  const msg = String(message || '').trim();
   const looksLikeQuery = msg.includes('?') || /\b(?:kya\s+chal|kitne|how\s+many|list|show|dikhao|batao|batayein|attendance|export|sheet|pdf|workload|performance)\b/i.test(msg);
   const isCreationStart = /\b(?:create|make|add|start|banao|bana\s*do|banayein|assign|naya|new)\b.*\b(?:task|tasks|kaam|टास्क)\b|\b(?:task|tasks|kaam|टास्क)\b.*\b(?:banao|bana\s*do|create|assign)\b/iu.test(msg) && !looksLikeQuery;
-
-  if (!isCreationStart) {
-    return null;
-  }
 
   let parsedSlots = {};
   try {
@@ -154,9 +177,29 @@ function hydratePartialTaskDraft(message = '', currentDraft = null, now = new Da
     parsedSlots = {};
   }
 
+  const hasTaskSlotCues = !looksLikeQuery && /\b(?:task|tasks|kaam|टास्क)\b/iu.test(msg) &&
+    Boolean(parsedSlots.title || parsedSlots.description || /\b(?:naam|title|description|rakh|rakho|due|priority)\b/i.test(msg));
+
+  if (!isCreationStart && !explicitAssign && !hasTaskSlotCues) {
+    return null;
+  }
+
+  const slotNames = Array.isArray(parsedSlots.pendingAssigneeNames) && parsedSlots.pendingAssigneeNames.length > 0
+    ? parsedSlots.pendingAssigneeNames
+    : extractedNames;
+  const effectiveAssignNames = slotNames.length > 0 ? slotNames : (parsedSlots.assigneeName ? [parsedSlots.assigneeName] : []);
+
   const nextDraft = {};
-  const isPersonal = isPersonalSelfTaskTurn(msg, nextDraft);
-  if (isPersonal) {
+  const isPersonal = !explicitAssign && effectiveAssignNames.length === 0 && isPersonalSelfTaskTurn(msg, nextDraft);
+  if (explicitAssign || effectiveAssignNames.length > 0) {
+    nextDraft.intent = 'task_assigned_user';
+    nextDraft.taskFor = 'others';
+    nextDraft.wantsOthers = true;
+    if (effectiveAssignNames.length > 0) {
+      nextDraft.assigneeName = effectiveAssignNames[0];
+      nextDraft.pendingAssigneeNames = effectiveAssignNames;
+    }
+  } else if (isPersonal) {
     nextDraft.intent = 'self_task';
     nextDraft.taskFor = 'self';
     nextDraft.wantsOthers = false;
@@ -171,9 +214,13 @@ function hydratePartialTaskDraft(message = '', currentDraft = null, now = new Da
 
   const askedSet = new Set();
   if (nextDraft.title) askedSet.add('title');
+  if (effectiveAssignNames.length > 0) askedSet.add('assignee');
   if (!nextDraft.title) {
     nextDraft.lastAskedField = 'title';
     askedSet.add('title');
+  } else if (nextDraft.intent === 'task_assigned_user' && !nextDraft.assigneeName) {
+    nextDraft.lastAskedField = 'assignee';
+    askedSet.add('assignee');
   } else if (!nextDraft.dueDateTime) {
     nextDraft.lastAskedField = 'dueDateTime';
     askedSet.add('dueDateTime');
@@ -637,6 +684,7 @@ Core Instructions:
 2. Always use the provided tools for portal facts and actions. Never invent tasks, clients, projects, attendance, or status updates. Never use the word "CRM" in replies; say "portal".
 3. Creation & Preview Card Rules:
    - Understand natural voice/Hindi/English label phrasing: "task name, X" / "task name is X" / "iska naam X" / "name X" means title = X (never set title literally to "task name" or "naam").
+   - CRITICAL ASSIGNMENT RULE: Whenever the user mentions assigning to another person (e.g. "assign it to <Name>", "assign to <Name>", "delegate to <Name>", "<Name> ko assign"), ALWAYS treat it as an assigned task (assign_task with assigneeNameOrEmail) and NEVER downgrade it to a personal task (create_personal_task). Acknowledge both the assignee name AND captured fields when asking for missing details.
    - REQUIRED task fields (NEVER skip these, and NEVER offer "skip" for Description!): (a) Title, (b) Description (must be a real description provided by the user — never copy title into description), and (c) Due Date & Time (unless user explicitly asks to use default for due date).
    - OPTIONAL task fields (skippable via "skip" or "baaki sab default"): Priority (Low/Medium/High), Status, Reminder, Checkpoints.
    - Before calling create_personal_task, assign_task, or create_project_task, if Description or Due Date & Time is missing, do NOT call the create tool yet! Acknowledge the captured fields (e.g. Title) and ask for the missing required details cleanly.
@@ -646,7 +694,12 @@ Core Instructions:
 4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
    - For direct follow-up questions about the chat ("kya task ban gaya?", "what happened just now?"), check the recent conversation history first and answer directly without dumping a long list unless the user asks for a list.
    - For listing tasks/clients/projects, pass concise filters (e.g. search/limit: 10) instead of fetching everything, then answer cleanly matching ONLY what the user asked.
-   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Hinglish'} with clean bullet points.`;
+   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Roman Hinglish (Latin alphabet ONLY — NEVER output Devanagari/Hindi script)'} with clean bullet points. Always keep all portal/task field labels strictly in English (e.g. Title, Description, Priority, Status, Due Date, Assignee, Reminder, Checkpoints, Project).
+5. Employee performance questions:
+   - Always call get_employee_performance (it returns score, attendance, previous period comparison, AND current.taskSignals with every task's title, description, activeTrackedHours, elapsedTurnaroundHours, checkpoints, and deadline status).
+   - Use YOUR FULL ANALYTICAL BRAIN — never give generic robotic bullets! Read each task's title + description to judge its real complexity and typical completion time, then compare against how much time the employee actually took (activeTrackedHours / elapsedTurnaroundHours), the full-day task flow, and attendance (present/late/halfDay/absent, excluding approved leaves/holidays/week-offs).
+   - Explicitly praise specific named tasks completed fast or well before deadline.
+   - For any task taking noticeably longer than normal OR still in-progress/overdue, give crisp, senior-level practical coaching naming that task: e.g. mention roughly what that kind of task normally takes vs time already spent, suggest logging extra mid-task additions as Checkpoints or splitting them into a New Task so performance isn't penalized, and suggest taking a quick push/help from a senior if stuck on an issue. Keep suggestions tight, specific, and grounded strictly in returned metrics.`;
 
   const rawHistory = Array.isArray(history) && history.length > 0
     ? history
@@ -696,8 +749,9 @@ Core Instructions:
 
     const toolCalls = Array.isArray(llmRes.toolCalls) ? llmRes.toolCalls : [];
     if (toolCalls.length === 0) {
-      const replyText = String(llmRes.content || '').trim();
-      if (!replyText) return null;
+      const rawReplyText = String(llmRes.content || '').trim();
+      if (!rawReplyText) return null;
+      const replyText = transliterateDevanagariToHinglish(rawReplyText);
 
       const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
       const updatedTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
@@ -748,14 +802,20 @@ Core Instructions:
         parsedArgs = {};
       }
 
-      // Mandatory Description server guard: prevent Preview Card creation if task description is missing
+      // Mandatory Description server guard: prevent Preview Card creation if task description is missing.
+      // IMPORTANT: Allow identical title & description if user explicitly gave a description in this turn,
+      // saved draft, or earlier conversation history (e.g. Turn 1: "title testing, description testing", Turn 2: "aaj shaam 7 baje").
       const TASK_DESC_REQUIRED_TOOLS = new Set(['create_personal_task', 'assign_task', 'create_project_task']);
       const rawDesc = String(parsedArgs.description || '').trim();
       const rawTitleStr = String(parsedArgs.title || '').trim();
+      const hasUserDescriptionInTurnOrHistory =
+        /\b(?:description|desc|detail|details|vivaran)\b|डिस्क्रिप्शन|विवरण/iu.test(message) ||
+        Boolean(currentDraft?.description && String(currentDraft.description).trim()) ||
+        historyMessages.some((h) => h.role === 'user' && /\b(?:description|desc|detail|details|vivaran)\b|डिस्क्रिप्शन|विवरण/iu.test(String(h.content || '')));
       if (
         TASK_DESC_REQUIRED_TOOLS.has(toolName) &&
         parsedArgs.confirmed !== true &&
-        (!rawDesc || (rawTitleStr && rawDesc.toLowerCase() === rawTitleStr.toLowerCase() && !/\bdescription\b/i.test(message)))
+        (!rawDesc || (rawTitleStr && rawDesc.toLowerCase() === rawTitleStr.toLowerCase() && !hasUserDescriptionInTurnOrHistory))
       ) {
         const isSelf = toolName === 'create_personal_task';
         const isProj = toolName === 'create_project_task';
@@ -770,6 +830,9 @@ Core Instructions:
           priority: parsedArgs.priority ? String(parsedArgs.priority).toLowerCase() : (currentDraft?.priority || null),
           status: parsedArgs.status || currentDraft?.status || null,
           assigneeName: parsedArgs.assigneeNameOrEmail || currentDraft?.assigneeName || null,
+          pendingAssigneeNames: parsedArgs.assigneeNameOrEmail
+            ? Array.from(new Set([...(currentDraft?.pendingAssigneeNames || []), parsedArgs.assigneeNameOrEmail]))
+            : (currentDraft?.pendingAssigneeNames || []),
           projectName: parsedArgs.projectNameOrId || currentDraft?.projectName || null,
           asked: Array.from(new Set([...(Array.isArray(currentDraft?.asked) ? currentDraft.asked : []), 'title', 'description'])),
           lastAskedField: 'description',

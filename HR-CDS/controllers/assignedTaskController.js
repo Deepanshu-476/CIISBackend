@@ -39,6 +39,7 @@ const {
   validateRecurrenceSettings,
 } = require('../utils/taskRecurrence');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
+const { requireEffortSize } = require('../utils/taskEffort');
 const { generateRecurringOccurrences } = require('../cron/recurringTasks');
 const mongoose = require('mongoose');
 
@@ -93,6 +94,8 @@ const fetchAssignedToMeTaskList = async (req) => {
 exports.createTaskForOthers = async (req, res) => {
   try {
     const { title, description, dueDateTime, whatsappNumber, priorityDays, priority, assignedUsers, assignedGroups, checkpoints, status } = req.body;
+    const { normalizeEffortSize } = require('../utils/taskEffort');
+    const effortSize = normalizeEffortSize(req.body.effortSize) || null;
     const companyCode = getRequestCompanyCode(req);
     const branchId = getRequestedTaskBranchId(req);
 
@@ -150,6 +153,7 @@ exports.createTaskForOthers = async (req, res) => {
       whatsappNumber,
       priorityDays,
       priority: priority || 'medium',
+      effortSize,
       companyCode,
       branch: branchId || null,
       assignedUsers: parsedUsers,
