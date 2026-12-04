@@ -30,19 +30,16 @@ function validate(body = {}) {
     if (data[key].length > limit) errors[key] = `Maximum ${limit} characters allowed.`;
   }
   const rawFullName = body.fullName || body.name || '';
-  if (!rawFullName.trim()) {
-    errors.fullName = 'Full Name is required.';
-  } else {
-    data.fullName = toTitleCase(rawFullName.trim());
-  }
+  data.fullName = toTitleCase(rawFullName.trim());
   data.email = data.email.toLowerCase();
-  if (!validator.isEmail(data.email)) errors.email = 'Enter a valid email address.';
+  if (data.email && !validator.isEmail(data.email)) errors.email = 'Enter a valid email address.';
   if (!/^\d{10}$/.test(data.phone)) errors.phone = 'Enter a valid 10-digit phone number.';
   if (!['', 'Male', 'Female', 'Other'].includes(data.gender)) errors.gender = 'Choose a valid gender.';
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(data.leadDate) || !validator.isDate(data.leadDate, { format: 'YYYY-MM-DD', strictMode: true })) errors.leadDate = 'Enter a valid lead date.';
+  if (data.leadDate && (!/^\d{4}-\d{2}-\d{2}$/.test(data.leadDate) || !validator.isDate(data.leadDate, { format: 'YYYY-MM-DD', strictMode: true }))) errors.leadDate = 'Enter a valid lead date.';
   for (const key of ['leadType', 'leadSource']) {
     data[key] = typeof body[key] === 'string' ? body[key] : '';
-    if (!mongoose.isValidObjectId(data[key])) errors[key] = `Select a valid ${key === 'leadType' ? 'lead type' : 'lead source'}.`;
+    if (data[key] && !mongoose.isValidObjectId(data[key])) errors[key] = `Select a valid ${key === 'leadType' ? 'lead type' : 'lead source'}.`;
+    if (!data[key]) data[key] = null;
   }
   if (!data.remarks && typeof body.notes === 'string') {
     data.remarks = body.notes.trim();
@@ -69,18 +66,18 @@ const createLead = async (req, res, next, { company, assignToSelf = false }) => 
     // Custom fields named by the admin are checked against their type (number, date, dropdown, required).
     const pipeline = require('./crmPipelineController');
     if (typeof pipeline.loadFieldConfig === 'function') {
-      Object.assign(errors, pipeline.validateCustomValues(await pipeline.loadFieldConfig(company), data, { requireRequired: true }));
+      Object.assign(errors, pipeline.validateCustomValues(await pipeline.loadFieldConfig(company), data, { requireRequired: false }));
     }
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Please check the highlighted fields.', errors });
     const [type, source] = await Promise.all([
-      LeadType.findOne({ _id: data.leadType, company, status: 'Active' }).lean(),
-      LeadSource.findOne({ _id: data.leadSource, company, status: 'Active' }).lean()
+      data.leadType ? LeadType.findOne({ _id: data.leadType, company, status: 'Active' }).lean() : null,
+      data.leadSource ? LeadSource.findOne({ _id: data.leadSource, company, status: 'Active' }).lean() : null
     ]);
-    if (!type) errors.leadType = 'This lead type is unavailable or inactive. Select an active type.';
-    if (!source) errors.leadSource = 'This lead source is unavailable or inactive. Select an active source.';
+    if (data.leadType && !type) errors.leadType = 'This lead type is unavailable or inactive. Select an active type.';
+    if (data.leadSource && !source) errors.leadSource = 'This lead source is unavailable or inactive. Select an active source.';
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Please update the lead classification.', errors });
     // Same rule as the Excel import (leadTransferService): phone or email already used in this company.
-    const existing = await Lead.findOne({ company, $or: [{ phone: data.phone }, { email: data.email }] }).select('name phone email').lean();
+    const existing = await Lead.findOne({ company, $or: [{ phone: data.phone }, ...(data.email ? [{ email: data.email }] : [])] }).select('name phone email').lean();
     if (existing) {
       const field = existing.phone === data.phone ? 'phone' : 'email';
       return res.status(409).json({
@@ -91,9 +88,9 @@ const createLead = async (req, res, next, { company, assignToSelf = false }) => 
     const item = await Lead.create({
       ...data,
       company,
-      source: source.name,
-      leadSourceName: source.name,
-      leadTypeName: type.name,
+      source: source?.name || '',
+      leadSourceName: source?.name || '',
+      leadTypeName: type?.name || '',
       status: 'new',
       assignedTo: null,
       ...(assignToSelf ? {
@@ -122,6 +119,23 @@ const createLead = async (req, res, next, { company, assignToSelf = false }) => 
 };
 exports.createLead = createLead;
 exports.create = (req, res, next) => createLead(req, res, next, { company: req.crmCompany });
+exports.update = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid lead ID.' });
+    const lead = await Lead.findOne({ _id: req.params.id, company: req.crmCompany });
+    if (!lead) return res.status(404).json({ message: 'Lead not found.' });
+    const fields = ['name', 'email', 'phone', 'gender', 'leadDate', 'address', 'remarks', 'customField1', 'customField2', 'customField3', 'customField4', 'customField5'];
+    const input = Object.fromEntries(fields.map(key => [key, Object.prototype.hasOwnProperty.call(req.body, key) ? req.body[key] : (lead[key] || '')]));
+    input.fullName = input.name;
+    const { data, errors } = validate(input);
+    if (Object.keys(errors).length) return res.status(400).json({ message: 'Please check the highlighted fields.', errors });
+    const existing = await Lead.findOne({ company: req.crmCompany, _id: { $ne: lead._id }, $or: [{ phone: data.phone }, ...(data.email ? [{ email: data.email }] : [])] }).lean();
+    if (existing) return res.status(409).json({ message: `A lead with this ${existing.phone === data.phone ? 'phone' : 'email'} already exists.` });
+    for (const key of fields) lead[key] = data[key];
+    await lead.save();
+    return res.json({ item: lead });
+  } catch (error) { next(error); }
+};
 exports.list = async (req, res, next) => {
   try {
     if (typeof crmListQuery.isPagedRequest === 'function' && crmListQuery.isPagedRequest(req)) {
