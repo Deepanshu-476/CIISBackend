@@ -911,6 +911,7 @@ async function explainEmployeePerformance({ report, req, language = 'hinglish', 
       temperature: 0.3,
       timeoutMs: 22000,
       company: req?.company,
+      strictDedicatedOnly: deps.strictDedicatedOnly !== false,
     });
   } catch (error) {
     return {

@@ -3,7 +3,7 @@ const { explainEmployeePerformance } = require('../services/ai/employeePerforman
 const AiPerformanceSnapshot = require('../models/AiPerformanceSnapshot');
 
 const ALLOWED_PERIODS = new Set(['today', 'yesterday', 'week', 'month', 'sixMonths', 'custom']);
-const CURRENT_PROMPT_VERSION = 7;
+const CURRENT_PROMPT_VERSION = 8;
 
 const buildWindowKey = (win = {}) => `${String(win.from || '')}:${String(win.to || win.from || '')}`;
 

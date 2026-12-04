@@ -7,6 +7,7 @@ const {
   refreshKeyCache,
   PERFORMANCE_PROVIDER_CONFIGS,
   inferProviderFromKey,
+  resolvePerformanceModelForProvider,
 } = require("../services/ai/groqKeyManager");
 
 const maskApiKey = (key) => {
@@ -169,7 +170,9 @@ const formatSettingsResponse = (settings) => {
     primaryLabel: activePrimaryItem ? activePrimaryItem.label : "",
     performanceLabel: activePerfItem ? activePerfItem.label : "",
     performanceProvider: settings.performanceApiKey ? perfProvider : "groq",
-    performanceModel: String(settings.performanceModel || "").trim() || perfMeta.defaultModel,
+    performanceModel: resolvePerformanceModelForProvider
+      ? resolvePerformanceModelForProvider(perfProvider, settings.performanceModel)
+      : (String(settings.performanceModel || "").trim() || perfMeta.defaultModel),
     keyVault: activeVault,
     deletedVault: deletedVault,
     selectedModel: settings.selectedModel || "qwen/qwen3.8-27b",

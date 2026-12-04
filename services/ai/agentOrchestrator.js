@@ -10,6 +10,7 @@ const mongoose = require('mongoose');
 const { buildMcpAuthContext } = require('../../mcp/auth');
 const { getAvailableTools, executeTool } = require('../../mcp/tools');
 const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
+const { recordLlmTurnEvent } = require('./turnTelemetry');
 const { getModelName } = require('./llm');
 const { parseHinglishSlots, extractMultipleAssignees, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
@@ -830,9 +831,15 @@ Core Instructions:
 
     if (!llmRes) return null;
     if (llmRes.model) usedModel = llmRes.model;
-    if (llmRes.usage?.total_tokens) {
-      totalTokensUsed += Number(llmRes.usage.total_tokens) || 0;
+    const stepTokens = Number(llmRes.usage?.total_tokens) || 0;
+    if (stepTokens) {
+      totalTokensUsed += stepTokens;
     }
+    recordLlmTurnEvent(req, {
+      phase: 'agent_orchestrator',
+      model: llmRes.model || usedModel,
+      tokens: stepTokens,
+    });
 
     const toolCalls = Array.isArray(llmRes.toolCalls) ? llmRes.toolCalls : [];
     if (toolCalls.length === 0) {

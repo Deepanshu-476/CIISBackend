@@ -105,6 +105,7 @@ const { getModelName } = require('./llm');
 const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
 const { runPortalAgentTurn, buildPortalAgentContext } = require('./agentOrchestrator');
 const { findApprovedPhraseRule } = require('./aiAssistantAnalytics');
+const { initTurnTelemetry, finalizeTurnMeta } = require('./turnTelemetry');
 const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
@@ -3922,7 +3923,13 @@ function setCachedTenantMeta(key, data) {
   }
 }
 
-async function parseTaskRequest({
+async function parseTaskRequest(params = {}, deps = {}) {
+  initTurnTelemetry(params?.req);
+  const result = await parseTaskRequestImpl(params, deps);
+  return finalizeTurnMeta(params?.req, result);
+}
+
+async function parseTaskRequestImpl({
   req,
   message,
   language = null,

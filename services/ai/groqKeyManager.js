@@ -22,10 +22,10 @@ const PERFORMANCE_PROVIDER_CONFIGS = {
     label: 'Google Gemini (Free AI Studio)',
     chatUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.5-flash',
     keyPrefix: 'AIza',
     keyPrefixes: ['AIza', 'AQ.'],
-    fallbackModels: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+    fallbackModels: ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'],
   },
   openai: {
     id: 'openai',
@@ -53,6 +53,19 @@ let cachedSttModel = null;
 let cachedPerformanceConfig = null;
 let lastCacheTime = 0;
 const CACHE_TTL_MS = 30000;
+
+const RETIRED_GEMINI_MODELS = new Set(['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
+
+const resolvePerformanceModelForProvider = (provider, rawModel = '') => {
+  const cleanProvider = String(provider || 'groq').trim().toLowerCase();
+  const providerMeta = PERFORMANCE_PROVIDER_CONFIGS[cleanProvider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+  const trimmed = String(rawModel || '').trim();
+  if (!trimmed) return providerMeta.defaultModel;
+  if (cleanProvider === 'gemini' && RETIRED_GEMINI_MODELS.has(trimmed)) {
+    return providerMeta.defaultModel;
+  }
+  return trimmed;
+};
 
 const inferProviderFromKey = (apiKey = '', explicitProvider = '') => {
   const cleanProvider = String(explicitProvider || '').trim().toLowerCase();
@@ -95,7 +108,7 @@ async function refreshKeyCache() {
           cachedPerformanceConfig = {
             provider: perfProvider,
             apiKey: perfKey,
-            model: String(doc.performanceModel || '').trim() || providerMeta.defaultModel,
+            model: resolvePerformanceModelForProvider(perfProvider, doc.performanceModel),
           };
         } else {
           cachedPerformanceConfig = null;
@@ -315,6 +328,7 @@ module.exports = {
   getActiveSttModelName,
   getPerformanceAiConfig,
   getFreshPerformanceAiConfig,
+  resolvePerformanceModelForProvider,
   setCachedPerformanceConfigForTesting,
   PERFORMANCE_PROVIDER_CONFIGS,
   inferProviderFromKey,

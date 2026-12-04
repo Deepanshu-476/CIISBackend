@@ -12,6 +12,7 @@ const {
   PERFORMANCE_PROVIDER_CONFIGS,
 } = require('./groqKeyManager');
 const { consumeTaskBudget, getEmployeeTokenUsageSummary } = require('../../middleware/aiTaskBudget');
+const { recordLlmTurnEvent } = require('./turnTelemetry');
 
 async function trackGroqTokenUsage(req, tokensUsed, deps = {}) {
   if (!req?.user?._id || !(Number(tokensUsed) > 0)) return null;
@@ -265,6 +266,13 @@ User Query: ${message}`;
     timeoutMs: 7000,
     company: req?.user?.company || user?.company || null,
   });
+  if (chatRes) {
+    recordLlmTurnEvent(req, {
+      phase: 'crm_qa',
+      model: chatRes.model || '',
+      tokens: Number(chatRes?.usage?.total_tokens) || 0,
+    });
+  }
   if (chatRes?.usage?.total_tokens && req) {
     await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
   }
@@ -306,6 +314,9 @@ User Message: "${message}"`;
   let raw = null;
   if (callLlmFn) {
     raw = await callLlmFn({ systemPrompt, userMessage, message, taskTitles: taskList, projectNames: projectList });
+    if (raw) {
+      recordLlmTurnEvent(req, { phase: 'crm_update_parser' });
+    }
   } else {
     const chatRes = await callGroqChat({
       messages: [
@@ -318,6 +329,13 @@ User Message: "${message}"`;
       company: req?.user?.company || null,
     });
     raw = chatRes?.content || null;
+    if (chatRes) {
+      recordLlmTurnEvent(req, {
+        phase: 'crm_update_parser',
+        model: chatRes.model || '',
+        tokens: Number(chatRes?.usage?.total_tokens) || 0,
+      });
+    }
     if (chatRes?.usage?.total_tokens && req) {
       await trackGroqTokenUsage(req, chatRes.usage.total_tokens);
     }
@@ -388,7 +406,7 @@ async function callPerformanceLlmChat({
                 role: m.role === 'assistant' ? 'model' : 'user',
                 parts: [{ text: String(m.content || '') }],
               }));
-            const isGemini25 = /^gemini-2\.5/i.test(model);
+            const supportsThinkingBudget = /^gemini-(?:2\.5|3)/i.test(model);
             const nativeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
             const nativeRes = await postFn(
               nativeUrl,
@@ -399,7 +417,7 @@ async function callPerformanceLlmChat({
                   temperature,
                   maxOutputTokens: Math.max(Number(maxTokens) || 0, 4096),
                   responseMimeType: 'application/json',
-                  ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
+                  ...(supportsThinkingBudget ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
                 },
               },
               {

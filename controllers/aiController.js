@@ -88,7 +88,15 @@ exports.parseTask = async (req, res, deps = {}) => {
     }, activeDeps);
 
     const analyticsEntityNames = await getCompanySttEntityNames(companyCode);
-    await recordAiAnalytics({ req, message, result, language, tokens: result?.meta?.totalTokens, entityNames: analyticsEntityNames });
+    await recordAiAnalytics({
+      req,
+      message,
+      result,
+      path: result?.meta?.llmUsed ? 'llm' : 'local',
+      language,
+      tokens: result?.meta?.totalTokens,
+      entityNames: analyticsEntityNames,
+    });
 
     if (result && typeof result === 'object') {
       if (!result.tokenUsage) {

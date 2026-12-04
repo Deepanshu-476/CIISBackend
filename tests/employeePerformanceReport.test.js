@@ -1148,4 +1148,10 @@ test('callPerformanceLlmChat routes to dedicated Gemini/OpenAI provider and logs
     setCachedPerformanceConfigForTesting(null);
   }
   assert.equal(nextCalled, 2);
+
+  // Verify retired Gemini 2.x default IDs automatically promote to Gemini 3.5 Flash
+  const { resolvePerformanceModelForProvider } = require('../services/ai/groqKeyManager');
+  assert.equal(resolvePerformanceModelForProvider('gemini', 'gemini-2.5-flash'), 'gemini-3.5-flash');
+  assert.equal(resolvePerformanceModelForProvider('gemini', 'gemini-2.5-flash-lite'), 'gemini-3.5-flash');
+  assert.equal(resolvePerformanceModelForProvider('gemini', 'gemini-3.5-flash-lite'), 'gemini-3.5-flash-lite');
 });
