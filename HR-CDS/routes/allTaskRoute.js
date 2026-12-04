@@ -2,6 +2,7 @@
 const express = require('express');
 const router = express.Router();
 const allTaskController = require('../controllers/allTaskController');
+const extensionRequestController = require('../controllers/extensionRequestController');
 const { protect } = require('../../middleware/authMiddleware'); 
 
 const assigned = require('../controllers/taskController');
@@ -9,6 +10,11 @@ const personal = require('../controllers/selfTaskController');
 const client = require('../controllers/ClientTask');
 const project = require('../controllers/projectController');
 const { authorizeCompanyTaskWrite } = require('../utils/companyTaskStatus');
+
+router.get('/extension-requests', protect, extensionRequestController.listExtensionRequests);
+router.get('/extension-requests/my-status', protect, extensionRequestController.getMyExtensionRequests);
+router.post('/extension-requests', protect, extensionRequestController.createExtensionRequest);
+router.patch('/extension-requests/:requestId/decide', protect, extensionRequestController.decideExtensionRequest);
 
 router.patch('/company/assigned/:taskId/status', protect, authorizeCompanyTaskWrite, assigned.updateStatus);
 router.patch('/company/self/:taskId/status', protect, authorizeCompanyTaskWrite, personal.updateStatus);

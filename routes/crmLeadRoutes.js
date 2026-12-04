@@ -37,6 +37,7 @@ router.put('/:id/assign', context(['all-leads', 'assignments', 'transferred-call
   '/ciisUser/crm/admin/scheduled-calls'
 ], 'edit'), controller.assign);
 router.get('/', context('all-leads'), requireCrmPagePermission('/ciisUser/crm/admin/all-leads'), controller.list);
+router.put('/:id', context('all-leads'), requireCrmPagePermission('/ciisUser/crm/admin/all-leads', 'edit'), controller.update);
 
 // Pipeline board, campaigns and custom fields (All Leads / Add Lead pages).
 const pipeline = require('../controllers/crmPipelineController');

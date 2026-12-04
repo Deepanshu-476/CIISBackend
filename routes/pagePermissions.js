@@ -29,7 +29,7 @@ const payrollPermissionActions = {
   jobRoleManagement: { view: 'View', edit: 'Create / Edit', delete: 'Delete' },
   companyAssets: { view: 'View', edit: 'Create / Edit', delete: 'Delete' },
   'company-assets': { view: 'View', edit: 'Create / Edit', delete: 'Delete' },
-  'company-all-task': { view: 'View', edit: 'Edit Tasks', delete: 'Delete' },
+  'company-all-task': { view: 'View', edit: 'Edit Tasks', approve: 'Approve Extensions', delete: 'Delete' },
   'company-all-task-tasks': { view: 'View', edit: 'Edit Tasks', delete: 'Delete' },
 };
 
@@ -49,7 +49,7 @@ const APP_PAGES = [
   { pageKey: 'department', name: 'Department Management', path: '/ciisUser/department', permissionPattern: 'viewEdit' },
   { pageKey: 'JobRoleManagement', name: 'Job Role Management', path: '/ciisUser/JobRoleManagement', permissionPattern: 'viewEdit', permissionActions: { view: 'View', edit: 'Create / Edit', delete: 'Delete' } },
   { pageKey: 'manage-groups', name: 'Manage Group', path: '/ciisUser/manage-groups', permissionPattern: 'viewEdit' },
-  { pageKey: 'company-all-task', name: 'Company All Task', path: '/ciisUser/company-all-task', permissionPattern: 'viewEdit', permissionActions: { view: 'View', edit: 'Edit Tasks', delete: 'Delete' } },
+  { pageKey: 'company-all-task', name: 'Company All Task', path: '/ciisUser/company-all-task', permissionPattern: 'viewEdit', permissionActions: { view: 'View', edit: 'Edit Tasks', approve: 'Approve Extensions', delete: 'Delete' } },
   { pageKey: 'company-all-task-tasks', name: 'Company Tasks', path: '/ciisUser/company-all-task/tasks', permissionPattern: 'viewEdit', requiresExplicitGrant: false, autoFullAccess: true, permissionActions: { view: 'View', edit: 'Edit Tasks', delete: 'Delete' } },
   { pageKey: 'company-assets', name: 'Asset Management', path: '/ciisUser/company-assets', permissionPattern: 'viewEdit', permissionActions: { view: 'View', edit: 'Create / Edit', delete: 'Delete' } },
   { pageKey: 'company-ai-settings', name: 'Company AI & Tokens', path: '/ciisUser/company-ai-settings', permissionPattern: 'viewEdit' },
