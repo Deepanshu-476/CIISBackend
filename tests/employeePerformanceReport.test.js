@@ -6,6 +6,7 @@ const {
   buildPerformanceScore,
   buildEvidenceInsights,
   getRoleFlags,
+  computePeerBenchmarksFromRows,
 } = require('../services/employeePerformanceReport');
 const {
   sanitizePerformanceReportForModel,
@@ -509,4 +510,642 @@ test('lunch/tea/auto breaks are subtracted from task time and active non-overdue
     },
   });
   assert.equal(liveFixed.aiAnalysis.taskInsights[0].pacing, 'On Track');
+});
+
+test('admin audience mode guides manager using employee name without leaking PII into LLM prompt', async () => {
+  const reportForKanika = {
+    period: 'today',
+    timezone: 'Asia/Kolkata',
+    employee: { id: 'emp-kanika', name: 'Kanika' },
+    current: {
+      tasksInScope: 2,
+      completedInPeriod: 1,
+      sameDayCompletedCount: 1,
+      onTimeRate: 100,
+      onTimeCompleted: 1,
+      completedWithDeadline: 1,
+      trackedWorkHours: 3.5,
+      trackedWorkLabel: '3h 30m',
+      effort: { dueTasks: 2, dueEffortPoints: 4, completedDueEffortPoints: 2 },
+      taskSignals: [
+        {
+          title: 'ADS',
+          description: 'Campaign check',
+          status: 'completed',
+          activeTrackedHours: 1,
+          metDeadline: true,
+          isOverdue: false,
+          complexityBand: 'standard',
+        },
+        {
+          title: 'Training Video',
+          description: 'Video review edits',
+          status: 'in-progress',
+          activeTrackedHours: 4.5,
+          isOverdue: false,
+          complexityBand: 'standard',
+        },
+      ],
+      attendance: { scheduledDays: 1, present: 1, late: 0, halfDay: 0, absent: 0, score: 100, totalBreakMinutes: 30, excluded: { approvedLeaveDays: 0, holidays: 0, weeklyOffs: 0 } },
+      quality: { reviewSamples: 0, passes: 0, needsRework: 0, passRate: null },
+      score: { value: 90, label: 'Provisional', provisional: true, availableWeight: 85, pillars: [] },
+    },
+    previous: { completedInPeriod: 2, score: { value: 88 } },
+    comparison: { scorePoints: 2, completedInPeriod: -1 },
+    coverage: { sufficientForNarrative: true },
+    insights: { positives: [{ evidence: '100% on-time delivery.' }], improvements: [] },
+  };
+
+  let sentToLlm = '';
+  const adminRes = await explainEmployeePerformance({
+    report: reportForKanika,
+    language: 'hinglish',
+    audience: 'admin',
+    deps: {
+      callGroqChatFn: async ({ messages }) => {
+        sentToLlm = JSON.stringify(messages);
+        return {
+          model: 'test-model',
+          usage: { total_tokens: 150 },
+          content: JSON.stringify({
+            headline: '__EMPLOYEE_NAME__ ki aaj ki performance steady aur on-time rahi',
+            executiveSummary: '__EMPLOYEE_NAME__ ne ADS fast complete kiya. Training Video mein inko thoda time lag raha hai, aap ek baar check kar lein.',
+            qualitativeVerdict: 'Fast ADS Delivery With One Task Needing Admin Check-In Soon',
+            momentum: 'Steady',
+            confidence: 'Provisional',
+            patternInsight: '__EMPLOYEE_NAME__ attendance mein 100% consistent rahi.',
+            taskInsights: [
+              {
+                taskTitle: 'Training Video',
+                status: 'in-progress',
+                timeSpent: '4.5h active',
+                aiExpectedNorm: '1.5-3h',
+                pacing: 'Taking Longer',
+                coachingTip: '__EMPLOYEE_NAME__ ko is task mein 4.5h lag rahe hain — ek baar check karein ki koi blocker toh nahi hai.',
+              },
+            ],
+            strengths: ['__EMPLOYEE_NAME__ ne 100% attendance aur on-time ADS delivery maintain ki.'],
+            improvements: [],
+            actionPlan: ['__EMPLOYEE_NAME__ ke sath Training Video par quick check-in karein.'],
+            dataLimitations: 'Quality pillar provisional.',
+          }),
+        };
+      },
+      trackTokenUsageFn: async () => null,
+    },
+  });
+
+  assert.equal(sentToLlm.includes('Kanika'), false);
+  assert.match(sentToLlm, /__EMPLOYEE_NAME__/);
+  assert.match(adminRes.aiAnalysis.headline, /Kanika ki aaj ki performance/);
+  assert.match(adminRes.aiAnalysis.executiveSummary, /Kanika ne ADS fast complete kiya/);
+  assert.equal(adminRes.aiAnalysis.qualitativeVerdict, 'Fast ADS Delivery With One Task Needing Admin Check-In Soon');
+  assert.match(adminRes.aiAnalysis.taskInsights[0].coachingTip, /Kanika ko is task mein/);
+  assert.match(adminRes.aiAnalysis.actionPlan[0], /Kanika ke sath Training Video/);
+
+  const deterministicAdmin = buildDeterministicAiAnalysis(reportForKanika, { audience: 'admin' });
+  assert.match(deterministicAdmin.headline, /Kanika/);
+  assert.match(deterministicAdmin.executiveSummary, /Kanika ne/);
+  assert.match(deterministicAdmin.actionPlan[0], /Kanika se/);
+});
+
+test('controller serves saved AI performance snapshot without extra LLM calls until refresh=true', async () => {
+  const perfController = require('../controllers/employeePerformanceController');
+  const store = new Map();
+  let explainCalls = 0;
+  const fakeSnapshotModel = {
+    findOne(filter) {
+      const key = JSON.stringify(filter);
+      return { lean: async () => store.get(key) || null };
+    },
+    findOneAndUpdate(filter, update) {
+      const key = JSON.stringify(filter);
+      const doc = { ...filter, ...update.$set };
+      store.set(key, doc);
+      return { lean: async () => doc };
+    },
+  };
+  const baseDeps = {
+    SnapshotModel: fakeSnapshotModel,
+    resolveEmployeeFn: async () => ({
+      targetUser: { _id: '507f1f77bcf86cd799439011', name: 'Kanika' },
+      companyCode: 'C1',
+      flags: { canViewTeam: true },
+    }),
+    getEmployeePerformanceReportFn: async () => ({
+      period: 'today',
+      employee: { id: '507f1f77bcf86cd799439011', name: 'Kanika' },
+      current: { tasksInScope: 1, completedInPeriod: 1, score: { value: 100 } },
+      access: { canViewTeam: true },
+    }),
+    explainEmployeePerformanceFn: async () => {
+      explainCalls += 1;
+      return {
+        narrative: `Run ${explainCalls}`,
+        aiAnalysis: { headline: `Saved Run ${explainCalls}`, executiveSummary: `Kanika summary #${explainCalls}` },
+        narrativeAvailable: true,
+        model: 'qwen-test',
+        tokens: 1420,
+      };
+    },
+  };
+  const callController = async (query) => {
+    let statusCode = 200;
+    let body;
+    await perfController.getReport(
+      { query: { employeeId: '507f1f77bcf86cd799439011', period: 'today', ...query }, user: { _id: 'admin1', companyCode: 'C1' } },
+      { status(code) { statusCode = code; return this; }, json(v) { body = v; return this; } },
+      baseDeps
+    );
+    return { statusCode, body };
+  };
+
+  // 1. cacheOnly before generation returns null with 0 LLM calls
+  const emptyCache = await callController({ cacheOnly: 'true' });
+  assert.equal(emptyCache.body.report, null);
+  assert.equal(explainCalls, 0);
+
+  // 2. First AI Analysis runs LLM once and saves snapshot
+  const firstGen = await callController({ includeNarrative: 'true', audience: 'admin' });
+  assert.equal(explainCalls, 1);
+  assert.equal(firstGen.body.report.tokens, 1420);
+
+  // 3. Reopening page later (cacheOnly=true) returns saved snapshot with 0 new LLM calls
+  const cachedRead = await callController({ cacheOnly: 'true', audience: 'admin' });
+  assert.equal(cachedRead.body.fromCache, true);
+  assert.equal(cachedRead.body.report.aiAnalysis.headline, 'Saved Run 1');
+  assert.equal(explainCalls, 1);
+
+  // 4. Refreshing later in the day runs fresh LLM call and updates saved snapshot
+  const refreshed = await callController({ includeNarrative: 'true', refresh: 'true', audience: 'admin' });
+  assert.equal(explainCalls, 2);
+  assert.equal(refreshed.body.report.aiAnalysis.headline, 'Saved Run 2');
+});
+
+test('live mid-day shift hides full-day hour deltas and prevents misleading partial-day hour comparisons', async () => {
+  const liveMidDayReport = {
+    period: 'today',
+    timezone: 'Asia/Kolkata',
+    shiftContext: {
+      currentDateIst: '2026-12-04',
+      currentTimeIst: '11:39 am',
+      isLiveDayInProgress: true,
+      clockedInAtIst: '09:30 am',
+      elapsedShiftHoursToday: 2.1,
+      standardShift: '09:30 AM - 07:00 PM IST',
+    },
+    employee: { id: 'emp-kanika', name: 'Kanika Rana' },
+    current: {
+      tasksInScope: 2,
+      completedInPeriod: 1,
+      sameDayCompletedCount: 1,
+      inProgress: 1,
+      overdueAtPeriodEnd: 0,
+      onTimeRate: 100,
+      onTimeCompleted: 1,
+      completedWithDeadline: 1,
+      trackedWorkHours: 1.8,
+      trackedWorkLabel: '1h 48m',
+      effort: { dueTasks: 2, dueEffortPoints: 4, completedDueEffortPoints: 2 },
+      taskSignals: Array.from({ length: 15 }, (_, i) => ({
+        title: `Task ${i + 1}`,
+        status: i === 0 ? 'in-progress' : 'completed',
+        activeTrackedHours: 0.4,
+      })),
+      attendance: { scheduledDays: 1, present: 1, late: 0, halfDay: 0, absent: 0, score: 100, totalBreakMinutes: 0 },
+      quality: { reviewSamples: 0, passes: 0, needsRework: 0, passRate: null },
+      score: { value: 95, label: 'Provisional', provisional: true, availableWeight: 85, pillars: [] },
+    },
+    previous: {
+      completedInPeriod: 14,
+      trackedWorkHours: 9.4,
+      taskSignals: Array.from({ length: 15 }, (_, i) => ({ title: `Old Task ${i}`, status: 'completed', description: 'Heavy yesterday log' })),
+      score: { value: 98 },
+    },
+    comparison: { scorePoints: -3, trackedWorkHoursDelta: -7.6, onTimeRatePoints: 0, attendancePoints: 0 },
+  };
+
+  const compactForModel = sanitizePerformanceReportForModel(liveMidDayReport);
+  assert.equal(compactForModel.current.taskSignals.length, 10);
+  assert.equal(compactForModel.previous.taskSignals, undefined);
+  assert.equal(compactForModel.previous.trackedWorkHours, undefined);
+  assert.equal(compactForModel.comparison.trackedWorkHoursDelta, undefined);
+  assert.equal(compactForModel.shiftContext.isLiveDayInProgress, true);
+
+  const res = await explainEmployeePerformance({
+    report: liveMidDayReport,
+    language: 'hinglish',
+    audience: 'admin',
+    deps: {
+      callGroqChatFn: async () => ({
+        model: 'qwen-test',
+        usage: { total_tokens: 1450 },
+        content: JSON.stringify({
+          headline: 'Focused but Low Volume',
+          executiveSummary: '__EMPLOYEE_NAME__ ne aaj 1.8h mein 1 task complete kiya. Total tracked work hours (1.8h) previous day ke (9.4h) se significantly kam hain.',
+          qualitativeVerdict: 'Strong Morning Pace',
+          momentum: 'Steady',
+          confidence: 'Provisional',
+          taskInsights: [],
+          strengths: ['100% on-time morning delivery'],
+          improvements: [],
+          actionPlan: ['Continue steady execution'],
+          dataLimitations: 'Quality provisional',
+        }),
+      }),
+      trackTokenUsageFn: async () => null,
+    },
+  });
+
+  assert.equal(/Low Volume/i.test(res.aiAnalysis.headline), false);
+  assert.equal(/9\.4h|significantly kam/i.test(res.aiAnalysis.executiveSummary), false);
+  assert.match(res.aiAnalysis.executiveSummary, /Kanika Rana/);
+  assert.ok(res.aiAnalysis.voiceSummaryHi.includes('कनिका') || res.aiAnalysis.voiceSummaryHi.includes('Kanika Rana'));
+  assert.ok(res.aiAnalysis.voiceSummaryEn.includes('Kanika Rana'));
+});
+
+test('admin mode rewrites accidental employee-directed actionPlan sentences into admin guidance', async () => {
+  const sampleReport = {
+    period: 'today',
+    timezone: 'Asia/Kolkata',
+    employee: { id: 'emp-kanika', name: 'Kanika Rana' },
+    current: {
+      tasksInScope: 2,
+      completedInPeriod: 1,
+      sameDayCompletedCount: 1,
+      inProgress: 1,
+      overdueAtPeriodEnd: 0,
+      onTimeRate: 100,
+      onTimeCompleted: 1,
+      completedWithDeadline: 1,
+      trackedWorkHours: 1.8,
+      trackedWorkLabel: '1h 48m',
+      taskSignals: [{ title: 'Fixing ui of performance page', status: 'in-progress', activeTrackedHours: 0.4 }],
+      attendance: { scheduledDays: 1, present: 1, late: 0, halfDay: 0, absent: 0, score: 100 },
+      quality: { reviewSamples: 0, passes: 0, needsRework: 0, passRate: null },
+      score: { value: 95, label: 'Provisional', provisional: true, availableWeight: 85, pillars: [] },
+    },
+    previous: {},
+    comparison: {},
+  };
+
+  const res = await explainEmployeePerformance({
+    report: sampleReport,
+    language: 'hinglish',
+    audience: 'admin',
+    deps: {
+      callGroqChatFn: async () => ({
+        model: 'qwen-test',
+        usage: { total_tokens: 900 },
+        content: JSON.stringify({
+          headline: '__EMPLOYEE_NAME__ steady morning pace',
+          executiveSummary: '__EMPLOYEE_NAME__ ne aaj 1.8h active kaam kiya.',
+          voiceSummaryHi: '__EMPLOYEE_NAME__ ने आज अच्छा काम किया है।',
+          voiceSummaryEn: '__EMPLOYEE_NAME__ has made steady progress today.',
+          qualitativeVerdict: 'Steady Morning Progress',
+          momentum: 'Steady',
+          confidence: 'Provisional',
+          taskInsights: [],
+          strengths: ['__EMPLOYEE_NAME__ ne 100% deadline adherence dikhayi.'],
+          improvements: ['Task complete karne par focus karein.'],
+          actionPlan: [
+            "Aaj ke baaki shift mein 'Fixing ui of performance page' task ko complete karne par focus karein.",
+            'Agar koi technical blocker hai to abhi inform karein taaki team support de sake.',
+          ],
+          dataLimitations: 'Quality provisional',
+        }),
+      }),
+      trackTokenUsageFn: async () => null,
+    },
+  });
+
+  assert.equal(/focus karein|inform karein taaki/i.test(res.aiAnalysis.actionPlan.join(' ')), false);
+  assert.match(res.aiAnalysis.actionPlan[0], /Kanika Rana se/);
+  assert.match(res.aiAnalysis.actionPlan[1], /Kanika Rana se/);
+  assert.equal(/focus karein/i.test(res.aiAnalysis.improvements[0]), false);
+  assert.match(res.aiAnalysis.voiceSummaryHi, /Kanika Rana/);
+  assert.match(res.aiAnalysis.voiceSummaryEn, /Kanika Rana/);
+});
+
+test('deepPatterns and peer benchmarks mask PII via __PEER_k__ and hydrate max 5 strategicRecommendations', async () => {
+  const windowSummary = summarizeTaskWindow([
+    {
+      title: 'Integrate CIIS AI prompt caching',
+      description: 'LLM token optimization for employee advisor',
+      projectName: 'CIIS Network',
+      status: 'completed',
+      priority: 'high',
+      dueDate: '2026-12-03',
+      createdAt: '2026-12-03T10:00:00+05:30',
+      completedAt: '2026-12-03T11:30:00+05:30',
+      workTime: { seconds: 5400 },
+    },
+    {
+      title: 'Build Groq streaming parser',
+      description: 'LLM json handler',
+      projectName: 'CIIS Network',
+      status: 'completed',
+      priority: 'high',
+      dueDate: '2026-12-03',
+      createdAt: '2026-12-03T12:00:00+05:30',
+      completedAt: '2026-12-03T13:00:00+05:30',
+      workTime: { seconds: 0 },
+    },
+    {
+      title: 'Fix CSS alignment in dashboard modal',
+      description: 'Responsive React drawer layout',
+      projectName: 'CIIS Network',
+      status: 'overdue',
+      priority: 'medium',
+      dueDate: '2026-12-02',
+      createdAt: '2026-12-02T10:00:00+05:30',
+      workTime: { seconds: 1800 },
+    },
+  ], { trackedTaskSeconds: 7200, trackedTaskLabel: '2h 0m' }, { from: '2026-12-03', to: '2026-12-03' }, new Date('2026-12-03T15:00:00+05:30'));
+
+  assert.equal(windowSummary.workProfile.deepPatterns.bestTheme, 'AI & LLM Integration');
+  assert.equal(windowSummary.workProfile.deepPatterns.weakTheme, 'UI & Frontend Development');
+  assert.equal(windowSummary.workProfile.deepPatterns.hiddenSignals.unclockedCompletedCount, 1);
+
+  const teamBenchmarks = computePeerBenchmarksFromRows({
+    targetUserId: 'emp-secret-99',
+    targetDepartment: 'IT_TEAM',
+    targetDepartmentName: 'IT_TEAM',
+    targetJobRole: 'Full Stack Developer',
+    targetJobRoleName: 'Full Stack Developer',
+    empBestTheme: 'AI & LLM Integration',
+    empWeakTheme: 'UI & Frontend Development',
+    peers: [
+      { _id: 'peer-1', name: 'Riya Sharma', jobRoleName: 'Full Stack Developer', departmentName: 'IT_TEAM' },
+      { _id: 'peer-2', name: 'Aman Verma', jobRoleName: 'Full Stack Developer', departmentName: 'IT_TEAM' },
+      // Same department (IT_TEAM) but DIFFERENT job role (Manager / User) -> MUST BE EXCLUDED!
+      { _id: 'peer-diff-role', name: 'Kiran Manager', jobRoleName: 'Manager', departmentName: 'IT_TEAM' },
+      // Same job role (Full Stack Developer) but DIFFERENT department (Marketing) -> MUST BE EXCLUDED!
+      { _id: 'peer-diff-dept', name: 'Pooja Marketing', jobRoleName: 'Full Stack Developer', departmentName: 'Marketing' },
+    ],
+    tasks: [
+      {
+        title: 'UI card polish in React dashboard',
+        assignedUsers: ['peer-1'],
+        overallStatus: 'completed',
+        dueDateTime: '2026-12-04T18:00:00Z',
+        completionDate: '2026-12-04T14:00:00Z',
+      },
+      {
+        title: 'Fix frontend modal layout css',
+        assignedUsers: ['peer-1'],
+        overallStatus: 'completed',
+        dueDateTime: '2026-12-04T18:00:00Z',
+        completionDate: '2026-12-04T15:00:00Z',
+      },
+      {
+        title: 'UI responsive layout fix',
+        assignedUsers: ['peer-diff-role', 'peer-diff-dept'],
+        overallStatus: 'completed',
+        dueDateTime: '2026-12-04T18:00:00Z',
+        completionDate: '2026-12-04T11:00:00Z',
+      },
+      {
+        title: 'UI navbar mobile polish',
+        assignedUsers: ['peer-diff-role', 'peer-diff-dept'],
+        overallStatus: 'completed',
+        dueDateTime: '2026-12-04T18:00:00Z',
+        completionDate: '2026-12-04T11:30:00Z',
+      },
+      {
+        title: 'Build Groq AI prompt agent',
+        assignedUsers: ['peer-2', 'peer-diff-role'],
+        overallStatus: 'overdue',
+        dueDateTime: '2026-12-02T18:00:00Z',
+      },
+      {
+        title: 'Debug LLM bot parser',
+        assignedUsers: ['peer-2', 'peer-diff-dept'],
+        overallStatus: 'pending',
+        dueDateTime: '2026-12-02T18:00:00Z',
+      },
+    ],
+  });
+
+  assert.equal(teamBenchmarks.sampledPeers, 2);
+  assert.equal(teamBenchmarks.peerScopeNote, 'matched_same_dept_and_role');
+  assert.equal(teamBenchmarks.weakAreaHelpers.length, 1);
+  assert.equal(teamBenchmarks.weakAreaHelpers[0].name, 'Riya Sharma');
+  assert.equal(teamBenchmarks.mentorTargets.length, 1);
+  assert.equal(teamBenchmarks.mentorTargets[0].name, 'Aman Verma');
+  assert.equal(JSON.stringify(teamBenchmarks).includes('Kiran Manager'), false);
+  assert.equal(JSON.stringify(teamBenchmarks).includes('Pooja Marketing'), false);
+
+  const report = {
+    period: 'today',
+    employee: { id: 'emp-secret-99', name: 'Kanika Rana', email: 'kanika@example.com' },
+    employeeProfile: { role: 'Full Stack Developer', department: 'IT_TEAM', employeeType: 'Full-Time', experienceType: 'Experienced' },
+    workProfile: windowSummary.workProfile,
+    teamBenchmarks,
+    current: windowSummary,
+    previous: {},
+    comparison: {},
+  };
+
+  const sanitized = sanitizePerformanceReportForModel(report);
+  const serialized = JSON.stringify(sanitized);
+  assert.equal(serialized.includes('Kanika Rana'), false);
+  assert.equal(serialized.includes('Riya Sharma'), false);
+  assert.equal(serialized.includes('Aman Verma'), false);
+  assert.equal(serialized.includes('peer-1'), false);
+  assert.equal(serialized.includes('__PEER_1__'), true);
+
+  const liveRes = await explainEmployeePerformance({
+    report,
+    language: 'hinglish',
+    audience: 'admin',
+    deps: {
+      callGroqChatFn: async () => ({
+        model: 'qwen-test',
+        usage: { total_tokens: 920 },
+        content: JSON.stringify({
+          headline: '__EMPLOYEE_NAME__ steady AI output',
+          executiveSummary: '__EMPLOYEE_NAME__ ne AI integration fast deliver ki.',
+          recommendationsVoiceHi: '__EMPLOYEE_NAME__ एआई में मजबूत हैं, यूआई के लिए __PEER_1__ को पेयर करें।',
+          recommendationsVoiceEn: 'Pair __PEER_1__ with __EMPLOYEE_NAME__ for UI delivery.',
+          qualitativeVerdict: 'Strong AI Execution',
+          momentum: 'Steady',
+          confidence: 'Provisional',
+          taskInsights: [],
+          strengths: ['__EMPLOYEE_NAME__ ne 2 AI tasks complete kiye.'],
+          improvements: ['UI drawer layout delay hua.'],
+          strategicRecommendations: [
+            {
+              tag: 'Mentor Fit',
+              title: 'Assign Mentor for AI Work',
+              detail: '__EMPLOYEE_NAME__ ko AI & LLM tasks par __PEER_2__ ki help ke liye mentor banayein.',
+              copyText: 'Please help Aman on AI tasks.',
+            },
+            {
+              tag: 'Peer Pairing',
+              title: 'Pair Frontend Specialist',
+              detail: 'UI bottlenecks ke liye __PEER_1__ ko __EMPLOYEE_NAME__ ke saath pair karein.',
+              copyText: 'Riya will pair with you on UI drawer fixes.',
+            },
+            {
+              tag: 'Blind Spot',
+              title: 'Shadow Work Unclocked',
+              detail: '__EMPLOYEE_NAME__ ka 50% completed work bina timer ke close hua.',
+              copyText: 'Please log active time cleanly before closing tasks.',
+            },
+            {
+              tag: 'Growth Resource',
+              title: 'UI Responsive Debugging Guides',
+              detail: 'Drawer responsive glitches resolve karne ke liye ye technical references share karein.',
+              resources: [
+                { type: 'youtube', label: 'React CSS Debugging', query: 'React CSS drawer debugging DevTools' },
+                { type: 'google', label: 'MDN Flexbox Debugging', query: 'MDN flexbox responsive drawer layout guide' },
+              ],
+              copyText: 'Drawer fixes ke liye ye links dekhein.',
+            },
+          ],
+          dataLimitations: 'Quality provisional',
+        }),
+      }),
+      trackTokenUsageFn: async () => null,
+    },
+  });
+
+  assert.equal(liveRes.aiAnalysis.strategicRecommendations.length <= 5, true);
+  assert.match(liveRes.aiAnalysis.strategicRecommendations[0].detail, /Aman Verma/);
+  assert.match(liveRes.aiAnalysis.strategicRecommendations[1].detail, /Riya Sharma/);
+  assert.match(liveRes.aiAnalysis.strategicRecommendations[2].detail, /Kanika Rana/);
+  const liveResourceRec = liveRes.aiAnalysis.strategicRecommendations.find(r => Array.isArray(r.resources) && r.resources.length > 0);
+  assert.ok(liveResourceRec);
+  assert.equal(liveResourceRec.resources.some(res => res.type === 'youtube' && /youtube\.com\/results\?search_query=/.test(res.url)), true);
+  assert.equal(liveResourceRec.resources.some(res => res.type === 'google' && /google\.com\/search\?q=/.test(res.url)), true);
+  assert.match(liveResourceRec.copyText, /https:\/\/www\.(youtube|google)\.com/);
+  assert.match(liveRes.aiAnalysis.recommendationsVoiceHi, /Kanika Rana/);
+  assert.match(liveRes.aiAnalysis.recommendationsVoiceHi, /Riya Sharma/);
+
+  const fallbackRes = await explainEmployeePerformance({
+    report,
+    language: 'hinglish',
+    audience: 'admin',
+    deps: {
+      callGroqChatFn: async () => {
+        throw new Error('offline');
+      },
+    },
+  });
+  assert.equal(fallbackRes.aiAnalysis.strategicRecommendations.length >= 2, true);
+  assert.equal(fallbackRes.aiAnalysis.strategicRecommendations.length <= 5, true);
+  assert.match(fallbackRes.aiAnalysis.strategicRecommendations.map(r => r.detail).join(' '), /Riya Sharma/);
+  const fbResourceRec = fallbackRes.aiAnalysis.strategicRecommendations.find(r => r.tag === 'Growth Resource');
+  assert.ok(fbResourceRec);
+  assert.equal(fbResourceRec.resources.some(res => res.type === 'youtube' && /youtube\.com/.test(res.url)), true);
+  assert.equal(fbResourceRec.resources.some(res => res.type === 'google' && /google\.com/.test(res.url)), true);
+  assert.match(fallbackRes.aiAnalysis.recommendationsVoiceHi, /Kanika Rana/);
+
+  // 100% healthy performer with weakTheme=null MUST return weakAreaHelpers: [] (never force unrelated peer domain!)
+  const healthyBenchmarks = computePeerBenchmarksFromRows({
+    targetUserId: 'emp-secret-99',
+    targetDepartment: 'IT_TEAM',
+    targetDepartmentName: 'IT_TEAM',
+    targetJobRole: 'Developer',
+    targetJobRoleName: 'Developer',
+    empBestTheme: 'AI & LLM Integration',
+    empWeakTheme: null,
+    peers: [{ _id: 'peer-1', name: 'Vansh Gupta', jobRoleName: 'Developer', departmentName: 'IT_TEAM' }],
+    tasks: [
+      { title: 'QA regression verification', assignedUsers: ['peer-1'], overallStatus: 'completed' },
+      { title: 'QA test suite', assignedUsers: ['peer-1'], overallStatus: 'completed' },
+      { title: 'Bug fix testing', assignedUsers: ['peer-1'], overallStatus: 'completed' },
+      { title: 'Unit test coverage', assignedUsers: ['peer-1'], overallStatus: 'completed' },
+    ],
+  });
+  assert.equal(healthyBenchmarks.weakAreaHelpers.length, 0);
+
+  // Truncated JSON salvage must recover complete strategicRecommendations objects
+  const truncatedJson = '{"headline":"Kanika high output","executiveSummary":"Strong AI execution","strategicRecommendations":[{"tag":"Core Mastery","title":"AI Architecture Ownership","detail":"Kanika consistently finishes LLM work on time.","resources":[{"type":"google","label":"LLM Eval","query":"LLM evaluation best practices"}],"copyText":"Share ownership."}], "taskInsights":[{"taskTitle":"Partial cut';
+  const salvaged = parseStructuredAiJson(truncatedJson);
+  assert.equal(salvaged.strategicRecommendations.length, 1);
+  assert.equal(salvaged.strategicRecommendations[0].tag, 'Core Mastery');
+  assert.equal(salvaged.strategicRecommendations[0].resources.length, 1);
+});
+
+test('callPerformanceLlmChat routes to dedicated Gemini/OpenAI provider and logs under performance_report feature', async () => {
+  const { callPerformanceLlmChat } = require('../services/ai/groqCrmHelper');
+  const { setCachedPerformanceConfigForTesting } = require('../services/ai/groqKeyManager');
+  const { consumeTaskBudget } = require('../middleware/aiTaskBudget');
+
+  setCachedPerformanceConfigForTesting({
+    provider: 'gemini',
+    apiKey: 'AQ.Ab-dedicated-test-key',
+    model: 'gemini-2.5-flash',
+  });
+
+  let capturedUrl = '';
+  let capturedBody = null;
+  let capturedGoogKey = '';
+  try {
+    const res = await callPerformanceLlmChat({
+      messages: [
+        { role: 'system', content: 'sys prompt' },
+        { role: 'user', content: 'analyze' },
+      ],
+      axiosPostFn: async (url, body, config) => {
+        capturedUrl = url;
+        capturedBody = body;
+        capturedGoogKey = config?.headers?.['x-goog-api-key'] || '';
+        return {
+          data: {
+            candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+            usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 200, totalTokenCount: 320 },
+          },
+        };
+      },
+    });
+    assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+    assert.equal(capturedGoogKey, 'AQ.Ab-dedicated-test-key');
+    assert.equal(capturedBody.generationConfig.responseMimeType, 'application/json');
+    assert.equal(capturedBody.generationConfig.thinkingConfig.thinkingBudget, 512);
+    assert.equal(capturedBody.generationConfig.maxOutputTokens >= 4096, true);
+    assert.equal(res.provider, 'gemini');
+    assert.equal(res.dedicatedKeyUsed, true);
+    assert.equal(res.usage.total_tokens, 320);
+  } finally {
+    setCachedPerformanceConfigForTesting(null);
+  }
+
+  let capturedFilter = null;
+  const mockReq = {
+    user: { _id: 'admin-1', company: 'comp-1' },
+    _deps: {
+      AiUsage: {
+        findOneAndUpdate: async (filter) => {
+          capturedFilter = filter;
+          return { tokensUsed: 900, count: 1 };
+        },
+      },
+    },
+  };
+  await consumeTaskBudget(mockReq, 900, { feature: 'performance_report' });
+  assert.equal(capturedFilter.feature, 'performance_report');
+  assert.notEqual(capturedFilter.feature, 'task_agent');
+
+  // Verify aiPerformanceBudget never returns 429 on cacheOnly or when dedicated Gemini key is active
+  const { aiPerformanceBudget } = require('../middleware/aiTaskBudget');
+  let nextCalled = 0;
+  await aiPerformanceBudget(
+    { query: { cacheOnly: 'true', includeNarrative: 'true' } },
+    { status: () => { throw new Error('Should not block cacheOnly'); } },
+    () => { nextCalled += 1; }
+  );
+  setCachedPerformanceConfigForTesting({ provider: 'gemini', apiKey: 'AQ.Ab-active', model: 'gemini-2.5-flash' });
+  try {
+    await aiPerformanceBudget(
+      { query: { includeNarrative: 'true', refresh: 'true' } },
+      { status: () => { throw new Error('Should not block dedicated key'); } },
+      () => { nextCalled += 1; }
+    );
+  } finally {
+    setCachedPerformanceConfigForTesting(null);
+  }
+  assert.equal(nextCalled, 2);
 });

@@ -7,11 +7,62 @@ try {
 
 const keyCooldowns = new Map(); // key -> cooldownExpiryTimestamp
 
+const PERFORMANCE_PROVIDER_CONFIGS = {
+  groq: {
+    id: 'groq',
+    label: 'Groq LPU (Fast)',
+    chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
+    modelsUrl: 'https://api.groq.com/openai/v1/models',
+    defaultModel: 'qwen/qwen3.8-27b',
+    keyPrefix: 'gsk_',
+    fallbackModels: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile'],
+  },
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini (Free AI Studio)',
+    chatUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
+    defaultModel: 'gemini-2.5-flash',
+    keyPrefix: 'AIza',
+    keyPrefixes: ['AIza', 'AQ.'],
+    fallbackModels: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+  },
+  openai: {
+    id: 'openai',
+    label: 'OpenAI GPT',
+    chatUrl: 'https://api.openai.com/v1/chat/completions',
+    modelsUrl: 'https://api.openai.com/v1/models',
+    defaultModel: 'gpt-4.1-mini',
+    keyPrefix: 'sk-',
+    fallbackModels: ['gpt-4.1-mini', 'gpt-4o-mini'],
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    chatUrl: 'https://openrouter.ai/api/v1/chat/completions',
+    modelsUrl: 'https://openrouter.ai/api/v1/models',
+    defaultModel: 'deepseek/deepseek-chat-v3-0324:free',
+    keyPrefix: 'sk-or-',
+    fallbackModels: ['deepseek/deepseek-chat-v3-0324:free', 'qwen/qwen-2.5-72b-instruct:free'],
+  },
+};
+
 let cachedSettingsKeys = null;
 let cachedModel = null;
 let cachedSttModel = null;
+let cachedPerformanceConfig = null;
 let lastCacheTime = 0;
 const CACHE_TTL_MS = 30000;
+
+const inferProviderFromKey = (apiKey = '', explicitProvider = '') => {
+  const cleanProvider = String(explicitProvider || '').trim().toLowerCase();
+  if (PERFORMANCE_PROVIDER_CONFIGS[cleanProvider]) return cleanProvider;
+  const key = String(apiKey || '').trim();
+  if (key.startsWith('AIza') || key.startsWith('AQ.')) return 'gemini';
+  if (key.startsWith('sk-or-')) return 'openrouter';
+  if (key.startsWith('sk-')) return 'openai';
+  return 'groq';
+};
 
 /**
  * Refreshes active keys and models from MongoDB AiSettings.
@@ -37,6 +88,18 @@ async function refreshKeyCache() {
         }
         cachedModel = doc.selectedModel || 'qwen/qwen3.8-27b';
         cachedSttModel = doc.selectedSttModel || 'whisper-large-v3';
+        if (doc.performanceApiKey && String(doc.performanceApiKey).trim()) {
+          const perfKey = String(doc.performanceApiKey).trim();
+          const perfProvider = inferProviderFromKey(perfKey, doc.performanceProvider);
+          const providerMeta = PERFORMANCE_PROVIDER_CONFIGS[perfProvider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+          cachedPerformanceConfig = {
+            provider: perfProvider,
+            apiKey: perfKey,
+            model: String(doc.performanceModel || '').trim() || providerMeta.defaultModel,
+          };
+        } else {
+          cachedPerformanceConfig = null;
+        }
         if (keys.length > 0) {
           cachedSettingsKeys = keys;
           lastCacheTime = Date.now();
@@ -58,6 +121,38 @@ async function refreshKeyCache() {
   cachedSettingsKeys = [];
   lastCacheTime = Date.now();
   return [];
+}
+
+async function getFreshPerformanceAiConfig() {
+  try {
+    const mongoose = require('mongoose');
+    if (mongoose.connection && mongoose.connection.readyState === 1 && Date.now() - lastCacheTime > CACHE_TTL_MS) {
+      await refreshKeyCache();
+    }
+  } catch {}
+  return getPerformanceAiConfig();
+}
+
+function getPerformanceAiConfig() {
+  if (cachedPerformanceConfig?.apiKey) {
+    return { ...cachedPerformanceConfig };
+  }
+  const envKey = String(process.env.PERFORMANCE_AI_API_KEY || '').trim();
+  if (envKey) {
+    const provider = inferProviderFromKey(envKey, process.env.PERFORMANCE_AI_PROVIDER);
+    const providerMeta = PERFORMANCE_PROVIDER_CONFIGS[provider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+    return {
+      provider,
+      apiKey: envKey,
+      model: String(process.env.PERFORMANCE_AI_MODEL || '').trim() || providerMeta.defaultModel,
+    };
+  }
+  return null;
+}
+
+function setCachedPerformanceConfigForTesting(config) {
+  cachedPerformanceConfig = config && config.apiKey ? { ...config } : null;
+  lastCacheTime = Date.now();
 }
 
 function getActiveModelName() {
@@ -218,6 +313,11 @@ module.exports = {
   getOrderedKeys,
   getActiveModelName,
   getActiveSttModelName,
+  getPerformanceAiConfig,
+  getFreshPerformanceAiConfig,
+  setCachedPerformanceConfigForTesting,
+  PERFORMANCE_PROVIDER_CONFIGS,
+  inferProviderFromKey,
   refreshKeyCache,
   setCachedKeysForTesting,
   isKeyRotationError,

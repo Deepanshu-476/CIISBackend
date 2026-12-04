@@ -13,6 +13,11 @@ const keyVaultItemSchema = new mongoose.Schema(
       trim: true,
       maxlength: 80,
     },
+    provider: {
+      type: String,
+      enum: ["groq", "gemini", "openai", "openrouter"],
+      default: "groq",
+    },
     apiKey: {
       type: String,
       required: true,
@@ -64,6 +69,26 @@ const aiSettingsSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: null,
+    },
+    performanceProvider: {
+      type: String,
+      enum: ["groq", "gemini", "openai", "openrouter"],
+      default: "groq",
+    },
+    performanceApiKey: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    performanceVaultId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    performanceModel: {
+      type: String,
+      trim: true,
+      default: "",
     },
     keyVault: {
       type: [keyVaultItemSchema],

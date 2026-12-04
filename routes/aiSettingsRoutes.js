@@ -3,7 +3,11 @@ const router = express.Router();
 const mongoose = require("mongoose");
 const AiSettings = require("../models/AiSettings");
 const { protect, requirePlatformOwner } = require("../middleware/authMiddleware");
-const { refreshKeyCache } = require("../services/ai/groqKeyManager");
+const {
+  refreshKeyCache,
+  PERFORMANCE_PROVIDER_CONFIGS,
+  inferProviderFromKey,
+} = require("../services/ai/groqKeyManager");
 
 const maskApiKey = (key) => {
   if (!key || typeof key !== "string") return "";
@@ -12,64 +16,90 @@ const maskApiKey = (key) => {
   return trimmed.slice(0, 6) + "..." + trimmed.slice(-4);
 };
 
+const matchesProviderPrefix = (cleanKey = "", meta = {}) => {
+  const prefixes = Array.isArray(meta.keyPrefixes) && meta.keyPrefixes.length > 0
+    ? meta.keyPrefixes
+    : (meta.keyPrefix ? [meta.keyPrefix] : []);
+  if (prefixes.length === 0) return Boolean(cleanKey);
+  return prefixes.some((p) => cleanKey.startsWith(p));
+};
+
 /**
- * Validates a Groq API key against Groq's live /openai/v1/models endpoint
+ * Validates an API key against its provider's live models endpoint
  */
-const testGroqApiKey = async (apiKey) => {
-  if (!apiKey || typeof apiKey !== "string" || !apiKey.trim().startsWith("gsk_")) {
+const testProviderApiKey = async (apiKey, explicitProvider = "") => {
+  const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  const provider = inferProviderFromKey(cleanKey, explicitProvider);
+  const meta = PERFORMANCE_PROVIDER_CONFIGS[provider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+
+  if (!cleanKey || !matchesProviderPrefix(cleanKey, meta)) {
+    const allowedText = (meta.keyPrefixes || [meta.keyPrefix]).filter(Boolean).join("' or '");
     return {
       isValid: false,
-      message: "API Key must start with 'gsk_' and be a valid Groq API key.",
+      provider,
+      message: `${meta.label} API Key must start with '${allowedText}'.`,
     };
   }
 
   try {
-    const response = await fetch("https://api.groq.com/openai/v1/models", {
+    const testUrl = provider === "gemini"
+      ? "https://generativelanguage.googleapis.com/v1beta/models"
+      : meta.modelsUrl;
+    const headers = provider === "gemini"
+      ? { "x-goog-api-key": cleanKey }
+      : { Authorization: `Bearer ${cleanKey}` };
+
+    const response = await fetch(testUrl, {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${apiKey.trim()}`,
-      },
+      headers,
       signal: AbortSignal.timeout(8000),
     });
 
     if (response.ok) {
       const data = await response.json();
-      const models = Array.isArray(data.data) ? data.data.map((m) => m.id) : [];
+      const rawList = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []);
+      const models = rawList.map((m) => m.id || m.name).filter(Boolean);
       return {
         isValid: true,
-        message: "Connection successful! Groq API key is valid and active.",
+        provider,
+        message: `Connection successful! ${meta.label} key is valid and active.`,
         models,
       };
     }
 
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 403 || (provider === "gemini" && response.status === 400)) {
       return {
         isValid: false,
-        message: "Invalid API Key. Authentication failed with Groq.",
+        provider,
+        message: `Invalid API Key. Authentication failed with ${meta.label}.`,
       };
     }
 
     if (response.status === 429) {
       return {
         isValid: false,
-        message: "Rate limit reached for this Groq API Key.",
+        provider,
+        message: `Rate limit reached for this ${meta.label} API Key.`,
       };
     }
 
     const errorText = await response.text().catch(() => "");
     return {
       isValid: false,
-      message: `Groq error (HTTP ${response.status}): ${errorText.slice(0, 150)}`,
+      provider,
+      message: `${meta.label} error (HTTP ${response.status}): ${errorText.slice(0, 150)}`,
     };
   } catch (err) {
     if (err.name === "TimeoutError") {
       return {
         isValid: false,
-        message: "Connection timed out while connecting to Groq API.",
+        provider,
+        message: `Connection timed out while connecting to ${meta.label}.`,
       };
     }
     return {
       isValid: false,
+      provider,
       message: `Network error: ${err.message}`,
     };
   }
@@ -78,6 +108,7 @@ const testGroqApiKey = async (apiKey) => {
 const formatSettingsResponse = (settings) => {
   const activePrimaryVaultId = settings.primaryVaultId || null;
   const activeSecondaryVaultId = settings.secondaryVaultId || null;
+  const activePerformanceVaultId = settings.performanceVaultId || null;
 
   const activeVault = [];
   const deletedVault = [];
@@ -89,13 +120,18 @@ const formatSettingsResponse = (settings) => {
     const isSecondary = activeSecondaryVaultId
       ? activeSecondaryVaultId === item.id
       : Boolean(settings.secondaryApiKey && settings.secondaryApiKey === item.apiKey);
+    const isPerformance = activePerformanceVaultId
+      ? activePerformanceVaultId === item.id
+      : Boolean(settings.performanceApiKey && settings.performanceApiKey === item.apiKey);
 
     const formatted = {
       id: item.id,
       label: item.label,
+      provider: inferProviderFromKey(item.apiKey, item.provider),
       apiKeyMasked: maskApiKey(item.apiKey),
       isPrimary,
       isSecondary,
+      isPerformance,
       status: item.status,
       isDeleted: Boolean(item.isDeleted),
       deletedAt: item.deletedAt || null,
@@ -113,16 +149,27 @@ const formatSettingsResponse = (settings) => {
   const activePrimaryItem = (settings.keyVault || []).find((k) =>
     activePrimaryVaultId ? k.id === activePrimaryVaultId : k.apiKey === settings.primaryApiKey
   );
+  const activePerfItem = (settings.keyVault || []).find((k) =>
+    activePerformanceVaultId ? k.id === activePerformanceVaultId : k.apiKey === settings.performanceApiKey
+  );
+  const perfProvider = inferProviderFromKey(settings.performanceApiKey || "", settings.performanceProvider || activePerfItem?.provider);
+  const perfMeta = PERFORMANCE_PROVIDER_CONFIGS[perfProvider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
 
   return {
     _id: settings._id,
     primaryApiKeyMasked: maskApiKey(settings.primaryApiKey),
     secondaryApiKeyMasked: maskApiKey(settings.secondaryApiKey),
+    performanceApiKeyMasked: maskApiKey(settings.performanceApiKey),
     hasPrimaryApiKey: Boolean(settings.primaryApiKey),
     hasSecondaryApiKey: Boolean(settings.secondaryApiKey),
+    hasPerformanceApiKey: Boolean(settings.performanceApiKey),
     primaryVaultId: settings.primaryVaultId,
     secondaryVaultId: settings.secondaryVaultId,
+    performanceVaultId: settings.performanceVaultId || null,
     primaryLabel: activePrimaryItem ? activePrimaryItem.label : "",
+    performanceLabel: activePerfItem ? activePerfItem.label : "",
+    performanceProvider: settings.performanceApiKey ? perfProvider : "groq",
+    performanceModel: String(settings.performanceModel || "").trim() || perfMeta.defaultModel,
     keyVault: activeVault,
     deletedVault: deletedVault,
     selectedModel: settings.selectedModel || "qwen/qwen3.8-27b",
@@ -149,17 +196,30 @@ router.get("/", protect, requirePlatformOwner, async (req, res) => {
 // POST /api/ai-settings/vault/add: Add a new API key to the Vault
 router.post("/vault/add", protect, requirePlatformOwner, async (req, res) => {
   try {
-    const { label, apiKey, setAsPrimary, setAsSecondary } = req.body;
+    const { label, provider, apiKey, setAsPrimary, setAsSecondary, setAsPerformance } = req.body;
 
     if (!label || typeof label !== "string" || !label.trim()) {
       return res.status(400).json({ success: false, message: "Please provide a friendly label for this key." });
     }
-    if (!apiKey || typeof apiKey !== "string" || !apiKey.trim().startsWith("gsk_")) {
-      return res.status(400).json({ success: false, message: "API Key must start with 'gsk_' and be a valid Groq API key." });
+    const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
+    const resolvedProvider = inferProviderFromKey(cleanKey, provider);
+    const providerMeta = PERFORMANCE_PROVIDER_CONFIGS[resolvedProvider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+
+    if (!cleanKey || !matchesProviderPrefix(cleanKey, providerMeta)) {
+      const allowedText = (providerMeta.keyPrefixes || [providerMeta.keyPrefix]).filter(Boolean).join("' or '");
+      return res.status(400).json({
+        success: false,
+        message: `${providerMeta.label} API Key must start with '${allowedText}'.`,
+      });
+    }
+    if ((setAsPrimary || setAsSecondary) && resolvedProvider !== "groq") {
+      return res.status(400).json({
+        success: false,
+        message: "Only Groq keys can be set as Primary or Secondary Fallback (Chat & STT). Use 'Set for Performance' for Gemini/OpenAI/OpenRouter keys.",
+      });
     }
 
     const settings = await AiSettings.getOrCreateSettings();
-    const cleanKey = apiKey.trim();
     const cleanLabel = label.trim();
 
     // Check duplicate key
@@ -172,12 +232,13 @@ router.post("/vault/add", protect, requirePlatformOwner, async (req, res) => {
     }
 
     // Live test key
-    const testResult = await testGroqApiKey(cleanKey);
+    const testResult = await testProviderApiKey(cleanKey, resolvedProvider);
     const newId = new mongoose.Types.ObjectId().toString();
 
     const vaultItem = {
       id: newId,
       label: cleanLabel,
+      provider: resolvedProvider,
       apiKey: cleanKey,
       status: testResult.isValid ? "valid" : "invalid",
       lastTestedAt: new Date(),
@@ -206,16 +267,23 @@ router.post("/vault/add", protect, requirePlatformOwner, async (req, res) => {
       }
     }
 
+    if (setAsPerformance) {
+      settings.performanceApiKey = cleanKey;
+      settings.performanceVaultId = newId;
+      settings.performanceProvider = resolvedProvider;
+      settings.performanceModel = providerMeta.defaultModel;
+    }
+
     settings.updatedBy = req.user?._id || null;
     await settings.save();
 
-    if (setAsPrimary || setAsSecondary) {
+    if (setAsPrimary || setAsSecondary || setAsPerformance) {
       await refreshKeyCache();
     }
 
     return res.json({
       success: true,
-      message: `Key "${cleanLabel}" saved to vault successfully!`,
+      message: `Key "${cleanLabel}" (${providerMeta.label}) saved to vault successfully!`,
       settings: formatSettingsResponse(settings),
     });
   } catch (error) {
@@ -224,18 +292,26 @@ router.post("/vault/add", protect, requirePlatformOwner, async (req, res) => {
   }
 });
 
-// POST /api/ai-settings/vault/set-active: One-click switch Primary or Secondary key
+// POST /api/ai-settings/vault/set-active: One-click switch Primary, Secondary, or Performance key
 router.post("/vault/set-active", protect, requirePlatformOwner, async (req, res) => {
   try {
     const { vaultId, target } = req.body;
-    if (!vaultId || !["primary", "secondary"].includes(target)) {
-      return res.status(400).json({ success: false, message: "Invalid vaultId or target (must be 'primary' or 'secondary')." });
+    if (!vaultId || !["primary", "secondary", "performance"].includes(target)) {
+      return res.status(400).json({ success: false, message: "Invalid vaultId or target (must be 'primary', 'secondary', or 'performance')." });
     }
 
     const settings = await AiSettings.getOrCreateSettings();
     const item = (settings.keyVault || []).find((k) => k.id === vaultId);
     if (!item) {
       return res.status(404).json({ success: false, message: "Key not found in vault." });
+    }
+
+    const itemProvider = inferProviderFromKey(item.apiKey, item.provider);
+    if ((target === "primary" || target === "secondary") && itemProvider !== "groq") {
+      return res.status(400).json({
+        success: false,
+        message: "Only Groq keys can be activated for Primary / Secondary (Chat & STT). Assign this key to Performance Reports instead.",
+      });
     }
 
     if (target === "primary") {
@@ -248,7 +324,7 @@ router.post("/vault/set-active", protect, requirePlatformOwner, async (req, res)
       settings.primaryVaultId = item.id;
 
       // Retest key connectivity
-      const test = await testGroqApiKey(item.apiKey);
+      const test = await testProviderApiKey(item.apiKey, itemProvider);
       item.status = test.isValid ? "valid" : "invalid";
       item.lastTestedAt = new Date();
       settings.testStatus = item.status;
@@ -263,15 +339,33 @@ router.post("/vault/set-active", protect, requirePlatformOwner, async (req, res)
       }
       settings.secondaryApiKey = item.apiKey;
       settings.secondaryVaultId = item.id;
+    } else if (target === "performance") {
+      const providerMeta = PERFORMANCE_PROVIDER_CONFIGS[itemProvider] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+      settings.performanceApiKey = item.apiKey;
+      settings.performanceVaultId = item.id;
+      settings.performanceProvider = itemProvider;
+      const validProviderModels = providerMeta.fallbackModels || [];
+      if (!settings.performanceModel || !validProviderModels.includes(settings.performanceModel)) {
+        settings.performanceModel = providerMeta.defaultModel;
+      }
+      const test = await testProviderApiKey(item.apiKey, itemProvider);
+      item.status = test.isValid ? "valid" : "invalid";
+      item.lastTestedAt = new Date();
     }
 
     settings.updatedBy = req.user?._id || null;
     await settings.save();
     await refreshKeyCache();
 
+    const targetLabel = target === "primary"
+      ? "Active Primary"
+      : target === "secondary"
+        ? "Secondary Fallback"
+        : `Performance Report Engine (${itemProvider.toUpperCase()})`;
+
     return res.json({
       success: true,
-      message: `Key "${item.label}" is now set as ${target === "primary" ? "Active Primary" : "Secondary Fallback"}!`,
+      message: `Key "${item.label}" is now set as ${targetLabel}!`,
       settings: formatSettingsResponse(settings),
     });
   } catch (error) {
@@ -290,7 +384,8 @@ router.post("/vault/:id/test", protect, requirePlatformOwner, async (req, res) =
       return res.status(404).json({ success: false, message: "Key not found in vault." });
     }
 
-    const testResult = await testGroqApiKey(item.apiKey);
+    const itemProvider = inferProviderFromKey(item.apiKey, item.provider);
+    const testResult = await testProviderApiKey(item.apiKey, itemProvider);
     item.status = testResult.isValid ? "valid" : "invalid";
     item.lastTestedAt = new Date();
 
@@ -309,6 +404,7 @@ router.post("/vault/:id/test", protect, requirePlatformOwner, async (req, res) =
       item: {
         id: item.id,
         label: item.label,
+        provider: itemProvider,
         status: item.status,
         lastTestedAt: item.lastTestedAt,
       },
@@ -339,6 +435,12 @@ router.delete("/vault/:id", protect, requirePlatformOwner, async (req, res) => {
     if (settings.secondaryVaultId === item.id || settings.secondaryApiKey === item.apiKey) {
       settings.secondaryVaultId = null;
       settings.secondaryApiKey = "";
+    }
+
+    if (settings.performanceVaultId === item.id || settings.performanceApiKey === item.apiKey) {
+      settings.performanceVaultId = null;
+      settings.performanceApiKey = "";
+      settings.performanceModel = "";
     }
 
     // SOFT DELETE
@@ -402,7 +504,7 @@ router.post("/test", protect, requirePlatformOwner, async (req, res) => {
       });
     }
 
-    const testResult = await testGroqApiKey(apiKey);
+    const testResult = await testProviderApiKey(apiKey, req.body?.provider);
     return res.json({
       success: true,
       isValid: testResult.isValid,
@@ -423,6 +525,7 @@ router.put("/", protect, requirePlatformOwner, async (req, res) => {
       secondaryApiKey,
       selectedModel,
       selectedSttModel,
+      performanceModel,
       isEnabled,
     } = req.body;
 
@@ -480,6 +583,9 @@ router.put("/", protect, requirePlatformOwner, async (req, res) => {
     if (selectedSttModel) {
       settings.selectedSttModel = String(selectedSttModel).trim();
     }
+    if (performanceModel !== undefined) {
+      settings.performanceModel = String(performanceModel || "").trim();
+    }
     if (isEnabled !== undefined) {
       settings.isEnabled = Boolean(isEnabled);
     }
@@ -488,7 +594,7 @@ router.put("/", protect, requirePlatformOwner, async (req, res) => {
 
     // Test primary key connectivity on save if provided
     if (settings.primaryApiKey) {
-      const test = await testGroqApiKey(settings.primaryApiKey);
+      const test = await testProviderApiKey(settings.primaryApiKey, "groq");
       settings.testStatus = test.isValid ? "valid" : "invalid";
       settings.testMessage = test.message;
       settings.lastTestedAt = new Date();

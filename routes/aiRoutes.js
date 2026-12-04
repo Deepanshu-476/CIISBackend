@@ -188,7 +188,7 @@ router.get('/task-agent/entitlement', protect, async (req, res) => {
   }
 });
 router.post('/task-agent/parse', protect, aiParseLimiter, aiTaskBudget, aiController.parseTask);
-router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget, employeePerformanceController.getReport);
+router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget.aiPerformanceBudget, employeePerformanceController.getReport);
 router.post('/transcribe', protect, aiSttLimiter, aiTaskBudget.aiSttBudget, handleAudioUpload, aiController.transcribe);
 router.post('/task-agent/parse-csv', protect, aiParseLimiter, aiTaskBudget, handleCsvUpload, aiController.parseCsvTasks);
 router.post('/task-agent/bulk-create', protect, aiParseLimiter, aiTaskBudget, aiController.createBulkTasks);

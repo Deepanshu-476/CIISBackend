@@ -5,14 +5,20 @@ const PRIMARY_MODEL = 'qwen/qwen3.8-27b';
 const FALLBACK_MODEL = 'openai/gpt-oss-20b';
 
 const path = require('path');
-const { executeWithGroqFallback, getGroqApiKeys } = require('./groqKeyManager');
+const {
+  executeWithGroqFallback,
+  getGroqApiKeys,
+  getFreshPerformanceAiConfig,
+  PERFORMANCE_PROVIDER_CONFIGS,
+} = require('./groqKeyManager');
 const { consumeTaskBudget, getEmployeeTokenUsageSummary } = require('../../middleware/aiTaskBudget');
 
 async function trackGroqTokenUsage(req, tokensUsed, deps = {}) {
   if (!req?.user?._id || !(Number(tokensUsed) > 0)) return null;
   try {
+    const feature = String(deps?.feature || 'task_agent').trim() || 'task_agent';
     const consumeFn = deps.consumeTaskBudget || req?._deps?.consumeTaskBudget || consumeTaskBudget;
-    await consumeFn(req, tokensUsed);
+    await consumeFn(req, tokensUsed, { feature });
     const summaryFn = deps.getEmployeeTokenUsageSummary || getEmployeeTokenUsageSummary;
     if (typeof summaryFn === 'function') {
       return await summaryFn(req.user);
@@ -341,9 +347,144 @@ User Message: "${message}"`;
   return { targetTitle, status: safeStatus, priority: safePriority };
 }
 
+/**
+ * Call the dedicated Performance Report AI engine (Groq / Google Gemini Free / OpenAI / OpenRouter)
+ * when configured so Performance Reports never exhaust the AI Assistant's Groq quota/key.
+ * Falls back transparently to callGroqChat when no dedicated key is set.
+ */
+async function callPerformanceLlmChat({
+  messages = [],
+  maxTokens = 1750,
+  temperature = 0.22,
+  timeoutMs = 18000,
+  company = null,
+  strictDedicatedOnly = false,
+  axiosPostFn = null,
+} = {}) {
+  const isClientApiKey = company?.aiApiKeySource === 'client' && company?.customGroqApiKey && String(company.customGroqApiKey).trim();
+  if (!isClientApiKey) {
+    const perfCfg = await getFreshPerformanceAiConfig();
+    if (perfCfg?.apiKey) {
+      const providerKey = String(perfCfg.provider || 'groq').toLowerCase();
+      const meta = PERFORMANCE_PROVIDER_CONFIGS[providerKey] || PERFORMANCE_PROVIDER_CONFIGS.groq;
+      const models = [
+        perfCfg.model || meta.defaultModel,
+        ...(meta.fallbackModels || []).filter((m) => m !== perfCfg.model),
+      ].filter(Boolean);
+      const postFn = axiosPostFn || axios.post.bind(axios);
+      const headers = {
+        Authorization: `Bearer ${String(perfCfg.apiKey).trim()}`,
+        'Content-Type': 'application/json',
+        ...(providerKey === 'openrouter' ? { 'X-Title': 'CIIS Network Performance Advisor' } : {}),
+      };
+
+      for (const model of models) {
+        try {
+          if (providerKey === 'gemini') {
+            const systemParts = messages.filter((m) => m.role === 'system').map((m) => ({ text: String(m.content || '') }));
+            const nonSystemContents = messages
+              .filter((m) => m.role !== 'system')
+              .map((m) => ({
+                role: m.role === 'assistant' ? 'model' : 'user',
+                parts: [{ text: String(m.content || '') }],
+              }));
+            const isGemini25 = /^gemini-2\.5/i.test(model);
+            const nativeUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+            const nativeRes = await postFn(
+              nativeUrl,
+              {
+                ...(systemParts.length ? { systemInstruction: { parts: systemParts } } : {}),
+                contents: nonSystemContents,
+                generationConfig: {
+                  temperature,
+                  maxOutputTokens: Math.max(Number(maxTokens) || 0, 4096),
+                  responseMimeType: 'application/json',
+                  ...(isGemini25 ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
+                },
+              },
+              {
+                headers: {
+                  'x-goog-api-key': String(perfCfg.apiKey).trim(),
+                  'Content-Type': 'application/json',
+                },
+                timeout: timeoutMs,
+              }
+            );
+            const parts = nativeRes.data?.candidates?.[0]?.content?.parts || [];
+            const content = parts
+              .filter((p) => !p?.thought)
+              .map((p) => p?.text || '')
+              .join('')
+              .trim();
+            if (content) {
+              const um = nativeRes.data?.usageMetadata || {};
+              return {
+                message: { role: 'assistant', content },
+                content,
+                usage: um.totalTokenCount
+                  ? {
+                      prompt_tokens: um.promptTokenCount || 0,
+                      completion_tokens: um.candidatesTokenCount || 0,
+                      total_tokens: um.totalTokenCount,
+                    }
+                  : null,
+                model,
+                provider: providerKey,
+                dedicatedKeyUsed: true,
+              };
+            }
+          } else {
+            const res = await postFn(
+              meta.chatUrl,
+              {
+                model,
+                messages,
+                max_tokens: maxTokens,
+                temperature,
+              },
+              { headers, timeout: timeoutMs }
+            );
+            const choiceMsg = res.data?.choices?.[0]?.message;
+            const content = typeof choiceMsg?.content === 'string' ? choiceMsg.content.trim() : '';
+            if (content) {
+              return {
+                message: choiceMsg,
+                content,
+                usage: res.data?.usage || null,
+                model,
+                provider: providerKey,
+                dedicatedKeyUsed: true,
+              };
+            }
+          }
+        } catch (err) {
+          const status = err.response?.status;
+          console.warn(
+            `[groqCrmHelper] Dedicated performance provider (${providerKey}/${model}) error (${status || 'net'}):`,
+            err.response?.data?.error?.message || err.message
+          );
+          if (status === 401 || status === 403 || status === 429) {
+            break;
+          }
+        }
+      }
+      if (strictDedicatedOnly) return null;
+    }
+  }
+
+  return callGroqChat({
+    messages,
+    maxTokens,
+    temperature,
+    timeoutMs,
+    company,
+  });
+}
+
 module.exports = {
   callGroq,
   callGroqChat,
+  callPerformanceLlmChat,
   trackGroqTokenUsage,
   answerWithGroqCRM,
   parseCrmUpdateWithGroq,

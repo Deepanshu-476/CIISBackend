@@ -1,5 +1,6 @@
 const AiUsage = require('../models/AiUsage');
 const Company = require('../models/Company');
+const { getFreshPerformanceAiConfig } = require('../services/ai/groqKeyManager');
 try { require('../models/Plan'); } catch (_) {}
 const mongoose = require('mongoose');
 
@@ -450,7 +451,7 @@ const aiTaskBudget = async (req, res, next) => {
  * Exported helper: Increments the daily budget counter when and ONLY when
  * an actual LLM call is made.
  */
-const consumeTaskBudget = async (req, tokensUsed = 780) => {
+const consumeTaskBudget = async (req, tokensUsed = 780, { feature = 'task_agent' } = {}) => {
   if (mongoose.connection.readyState !== 1 && !req?._deps?.AiUsage) return null;
   if (!req?.user || !req.user.company) return null;
   const userId = req.user._id || req.user.id;
@@ -459,6 +460,7 @@ const consumeTaskBudget = async (req, tokensUsed = 780) => {
   const actualTokens = Number.isFinite(tokensUsed) && tokensUsed > 0 ? Math.round(tokensUsed) : 780;
   const companyId = req.user.company?._id || req.user.company;
   const todayIst = getTodayIstDate();
+  const safeFeature = String(feature || 'task_agent').trim() || 'task_agent';
 
   let limits = null;
   try {
@@ -467,13 +469,15 @@ const consumeTaskBudget = async (req, tokensUsed = 780) => {
     // Non-fatal
   }
   const isClientKey = limits?.aiApiKeySource === 'client';
-  const keySource = isClientKey ? 'client' : 'platform';
+  const keySource = safeFeature === 'performance_report'
+    ? (req?._performanceKeySource || (isClientKey ? 'client' : 'platform'))
+    : (isClientKey ? 'client' : 'platform');
 
   const filter = {
     company: companyId,
     user: userId,
     date: todayIst,
-    feature: 'task_agent',
+    feature: safeFeature,
   };
 
   const incFields = {
@@ -495,7 +499,7 @@ const consumeTaskBudget = async (req, tokensUsed = 780) => {
       company: companyId,
       user: userId,
       date: todayIst,
-      feature: 'task_agent',
+      feature: safeFeature,
     },
   };
 
@@ -507,9 +511,9 @@ const consumeTaskBudget = async (req, tokensUsed = 780) => {
   const AiUsageModel = req?._deps?.AiUsage || AiUsage;
   const updatedDoc = await AiUsageModel.findOneAndUpdate(filter, update, options);
 
-  // If company has extra top-up tokens/calls and user exceeded base daily quota, deduct exact delta from wallet (Platform Key only)
+  // If company has extra top-up tokens/calls and user exceeded base daily quota, deduct exact delta from wallet (Task Agent Platform Key only)
   try {
-    if (!isClientKey && limits && updatedDoc) {
+    if (!isClientKey && safeFeature === 'task_agent' && limits && updatedDoc) {
       const companyInc = {};
       if (limits.extraTokens > 0 && updatedDoc.tokensUsed > limits.tokenLimit) {
         const prevTokens = Math.max(0, (updatedDoc.tokensUsed || 0) - actualTokens);
@@ -765,12 +769,43 @@ const getEmployeeTokenUsageSummary = async (user, AiUsageOverride = null) => {
   };
 };
 
+const consumePerformanceReportBudget = (req, tokensUsed = 780) => (
+  consumeTaskBudget(req, tokensUsed, { feature: 'performance_report' })
+);
+
+/**
+ * Budget middleware for Performance Reports:
+ * - Zero-token requests (cacheOnly=true or includeNarrative !== 'true') always pass cleanly.
+ * - Requests served by a dedicated Performance AI provider/key (Gemini Free / 2nd Groq / OpenAI)
+ *   are isolated from the employee/admin `task_agent` daily chat token limit.
+ */
+const aiPerformanceBudget = async (req, res, next) => {
+  try {
+    const cacheOnly = String(req.query?.cacheOnly || '') === 'true';
+    const includeNarrative = String(req.query?.includeNarrative || '') === 'true';
+    if (cacheOnly || !includeNarrative) {
+      return next();
+    }
+
+    const perfCfg = await getFreshPerformanceAiConfig().catch(() => null);
+    if (perfCfg?.apiKey) {
+      return next();
+    }
+
+    return aiTaskBudget(req, res, next);
+  } catch {
+    return aiTaskBudget(req, res, next);
+  }
+};
+
 aiTaskBudget.getTodayIstDate = getTodayIstDate;
 aiTaskBudget.isOwnerOrAdmin = isOwnerOrAdmin;
 aiTaskBudget.getCompanyAiLimits = getCompanyAiLimits;
 aiTaskBudget.getEmployeeTokenUsageSummary = getEmployeeTokenUsageSummary;
 aiTaskBudget.getLimit = getLimit;
 aiTaskBudget.consumeTaskBudget = consumeTaskBudget;
+aiTaskBudget.consumePerformanceReportBudget = consumePerformanceReportBudget;
+aiTaskBudget.aiPerformanceBudget = aiPerformanceBudget;
 aiTaskBudget.getSttLimit = getSttLimit;
 aiTaskBudget.aiSttBudget = aiSttBudget;
 aiTaskBudget.consumeSttBudget = consumeSttBudget;
