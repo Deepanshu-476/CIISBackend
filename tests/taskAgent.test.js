@@ -12,6 +12,9 @@ const { DEFAULT_MODEL } = require('../services/ai/llm');
 const { resolveAssignee } = require('../services/ai/assigneeResolver');
 const { parseTask } = require('../controllers/aiController');
 const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle } = require('../services/ai/hinglishParser');
+const { transcribeAudio } = require('../services/ai/transcribeService');
+const { runPortalAgentTurn } = require('../services/ai/agentOrchestrator');
+const { DEVANAGARI_RE } = require('../services/ai/devanagariToHinglish');
 const Task = require('../HR-CDS/models/Task');
 
 describe('AI Task Agent Suite', () => {
@@ -400,7 +403,7 @@ describe('AI Task Agent Suite', () => {
     assert.equal(p.fields.createdBy, undefined);
   });
 
-  it('9. assignee handling: non-privileged employee falls back to self with notice', async () => {
+  it('9. assignee handling: non-privileged employee is denied without silently creating a personal task', async () => {
     const employeeReq = {
       user: {
         _id: new mongoose.Types.ObjectId(),
@@ -429,10 +432,9 @@ describe('AI Task Agent Suite', () => {
       strictPermissions: true,
     });
 
-    assert.equal(result.draft.assigneeName, null);
-    assert.equal(result.draft.assigneeId, null);
-    assert.equal(result.draft.taskFor, 'self');
-    assert.ok(result.notices.some(n => /don’t have permission|permission nahi hai/.test(n)));
+    assert.equal(result.draft, null);
+    assert.equal(result.intent.type, 'permission_denied');
+    assert.match(result.reply, /permission nahi hai|do not have permission/i);
   });
 
   it('10. multiple assignees -> needs_disambiguation with candidates for admin', async () => {
@@ -1573,6 +1575,33 @@ describe('AI Task Agent Suite', () => {
     assert.equal(res1.draft.assigneeName, 'Vansh Test');
   });
 
+  it('routes Hindi-script assignment wording through the deterministic task parser', async () => {
+    const vanshId = String(new mongoose.Types.ObjectId());
+    let groqCalls = 0;
+    const res = await parseTaskRequest({
+      req: { user: { ...mockReq.user, role: 'admin', companyRole: 'admin' } },
+      message: 'एक टास्क बनाओ, टास्क Vansh को असाइन करो, नाम टेस्टिंग ऑफ पोर्टल रखो',
+      language: 'hi',
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ ...mockScope, isOwner: true, isAdmin: true, hasAccess: true }),
+      companyUsers: [
+        { _id: mockReq.user._id, name: 'Test Admin', role: 'admin', companyCode: mockReq.user.companyCode },
+        { _id: vanshId, name: 'Vansh', role: 'employee', companyCode: mockReq.user.companyCode },
+      ],
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return { content: 'Create a personal task?', toolCalls: [] };
+      },
+      extractFn: async () => ({ title: 'Testing of portal', description: null }),
+    });
+
+    assert.equal(groqCalls, 0);
+    assert.equal(res.draft.intent, 'task_assigned_user');
+    assert.equal(res.draft.taskFor, 'others');
+    assert.equal(res.draft.assigneeId, vanshId);
+  });
+
   it('never treats typo personal-task commands like "create my personsal task" as task title and asks for title', async () => {
     assert.equal(isInvalidOrCommandTitle('Create my personsal task', 'create my personsal task'), true);
     assert.equal(isInvalidOrCommandTitle('crete my prsonal taks', 'crete my prsonal taks'), true);
@@ -1623,6 +1652,471 @@ describe('AI Task Agent Suite', () => {
     assert.equal(groqCalls, 1);
     assert.equal(resAgent.meta?.agentic, true);
     assert.match(resAgent.reply, /task title/i);
+  });
+
+  it('parses date/time follow-ups against an active draft without spending a Groq turn', async () => {
+    let groqCalls = 0;
+    const draft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      wantsOthers: false,
+      title: 'Report testing',
+      description: 'testing',
+      assigneeName: null,
+      assigneeId: null,
+      assignees: [],
+      asked: ['title', 'assignee', 'dueDateTime'],
+      skipped: [],
+      dueDateTime: null,
+      priority: 'High',
+      status: 'in-progress',
+    };
+    const result = await parseTaskRequest({
+      req: mockReq,
+      message: 'आज शाम 7 बजे',
+      language: 'hi',
+      draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return { content: 'Please provide more details.', toolCalls: [] };
+      },
+      companyUsers: [{ _id: 'vansh-1', name: 'Vansh', role: 'employee', companyCode: mockReq.user.companyCode }],
+    });
+
+    assert.equal(groqCalls, 0);
+    assert.ok(result.draft.dueDateTime, 'due date/time should be captured from the follow-up');
+    assert.equal(result.draft.title, 'Report testing');
+    assert.equal(result.draft.taskFor, 'self');
+  });
+
+  it('understands natural Hinglish mid-draft cancellation without falling into task listing', async () => {
+    const openDraft = {
+      intent: 'self_task',
+      taskFor: 'self',
+      title: 'Testing of portal',
+      asked: ['title', 'dueDateTime'],
+      lastAskedField: 'dueDateTime',
+    };
+
+    for (const msg of [
+      'cancel task mujhe task nhi banna abhi',
+      'chhodo yaar abhi ye task nahi banana hai',
+      'rehne do mujhe abhi nahi banana',
+    ]) {
+      const res = await parseTaskRequest({
+        req: mockReq,
+        message: msg,
+        language: 'hinglish',
+        draft: openDraft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => mockScope,
+      });
+      assert.equal(res.status, 'cancelled', `Expected "${msg}" to cancel draft cleanly`);
+      assert.equal(res.intent?.type, 'cancel');
+    }
+  });
+
+  it('transcribeAudio converts Devanagari Whisper transcript into clean Roman Hinglish', async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        text: 'मेरा टास्क बना दो प्रायोरिटी हाई स्टेटस पेंडिंग आज शाम ५ बजे।',
+        duration: 2.5,
+        language: 'hi',
+      }),
+    });
+
+    const result = await transcribeAudio(
+      Buffer.alloc(256, 1),
+      {
+        language: 'hi',
+        mimetype: 'audio/webm',
+        originalname: 'voice.webm',
+        company: { aiApiKeySource: 'client', customGroqApiKey: 'gsk-test-mock-key' },
+      },
+      { fetchFn: mockFetch, apiKey: 'gsk-test-mock-key' }
+    );
+
+    assert.equal(DEVANAGARI_RE.test(result.text), false, `Expected zero Devanagari in "${result.text}"`);
+    assert.match(result.text, /\btask\b/i);
+    assert.match(result.text, /\bpriority\b/i);
+    assert.match(result.text, /\bhigh\b/i);
+    assert.match(result.text, /\bstatus\b/i);
+    assert.match(result.text, /\bpending\b/i);
+    assert.match(result.text, /\b5 baje\b/i);
+  });
+
+  it('parseTaskRequest keeps visible field labels strictly in English even in Hindi/Hinglish mode', async () => {
+    const res = await parseTaskRequest({
+      req: mockReq,
+      message: 'mera task testing bug fix priority medium status pending reminder nahi',
+      language: 'hi',
+      draft: {
+        intent: 'self_task',
+        taskFor: 'self',
+        wantsOthers: false,
+        title: 'Testing bug fix',
+        asked: ['title'],
+        skipped: [],
+      },
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      companyUsers: [],
+    });
+
+    assert.equal(DEVANAGARI_RE.test(res.reply), false, `Expected zero Devanagari in reply: ${res.reply}`);
+    assert.match(res.reply, /\*\*Priority\*\*/);
+    assert.match(res.reply, /\*\*Status\*\*/);
+    assert.match(res.reply, /\*\*Reminder\*\*/);
+    assert.doesNotMatch(res.reply, /प्रायोरिटी|स्टेटस|रिमाइंडर/);
+  });
+
+  it('runPortalAgentTurn converts Devanagari LLM output into Roman Hinglish', async () => {
+    const turn = await runPortalAgentTurn({
+      message: 'aaj ke tasks dikhao',
+      req: mockReq,
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'आज के सभी टास्क कम्प्लीट हैं। • **प्रायोरिटी**: हाई',
+          toolCalls: [],
+          usage: { total_tokens: 42 },
+        }),
+      },
+    });
+
+    assert.ok(turn);
+    assert.equal(DEVANAGARI_RE.test(turn.reply), false, `Expected zero Devanagari in LLM reply: ${turn.reply}`);
+    assert.match(turn.reply, /\bpriority\b/i);
+    assert.match(turn.reply, /\bhigh\b/i);
+  });
+
+  it('extracts "assign it to Gaurav Rajput" cleanly and completes assigned task across multi-turn follow-ups (never self_task)', async () => {
+    const companyUsers = [
+      { _id: 'user-vansh', name: 'Vansh', role: 'admin', companyCode: mockReq.user.companyCode },
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode, department: 'Tech' },
+    ];
+    const adminReq = {
+      user: { ...mockReq.user, name: 'Vansh', companyRole: 'admin', role: 'admin' },
+    };
+    const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'], users: companyUsers };
+
+    // Turn 1: user's exact screenshot prompt
+    const turn1 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      language: 'en',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    assert.equal(turn1.draft.intent, 'task_assigned_user');
+    assert.equal(turn1.draft.taskFor, 'others');
+    assert.equal(turn1.draft.title, 'Testing of portal');
+    assert.equal(turn1.draft.description, 'Testing');
+    assert.equal(turn1.draft.assigneeId, 'user-gaurav');
+
+    // Turn 2: follow-up slots + skip remaining
+    const turn2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Due date today at 7 pm, priority high, status in progress, and skip remaining.',
+      language: 'en',
+      draft: turn1.draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    // Ready directly OR asks reminder -> skip remaining finishes ready
+    let finalTurn = turn2;
+    if (turn2.status !== 'ready') {
+      finalTurn = await parseTaskRequest({
+        req: adminReq,
+        message: 'Skip remaining',
+        language: 'en',
+        draft: turn2.draft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => adminScope,
+        companyUsers,
+      });
+    }
+
+    assert.equal(finalTurn.status, 'ready');
+    assert.equal(finalTurn.preview.taskFor, 'others');
+    assert.equal(finalTurn.draft.assigneeId, 'user-gaurav');
+    assert.match(finalTurn.reply, /Gaurav Rajput/i);
+    assert.doesNotMatch(finalTurn.reply, /Personal task/i);
+  });
+
+  it('runPortalAgentTurn hydratePartialTaskDraft preserves "assign it to Gaurav Rajput" so Turn 2/3 never downgrades to Personal task', async () => {
+    const companyUsers = [
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode, department: 'Tech' },
+    ];
+    const adminReq = {
+      user: { ...mockReq.user, name: 'Vansh', companyRole: 'admin', role: 'admin' },
+    };
+    const adminScope = { hasAccess: true, isOwner: true, branchIds: ['all'], departmentIds: ['all'], users: companyUsers };
+
+    const turn1 = await runPortalAgentTurn({
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      req: adminReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'Got it! I will set up the task "testing of portal" with description "testing" for Gaurav Rajput. What is the due date and time?',
+          toolCalls: [],
+          usage: { total_tokens: 55 },
+        }),
+      },
+    });
+
+    assert.ok(turn1?.draft);
+    assert.equal(turn1.draft.intent, 'task_assigned_user');
+    assert.equal(turn1.draft.taskFor, 'others');
+    assert.equal(turn1.draft.wantsOthers, true);
+    assert.equal(turn1.draft.assigneeName, 'Gaurav Rajput');
+
+    const turn2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Due date today at 7 pm, priority high, status in progress, and skip remaining.',
+      language: 'en',
+      draft: turn1.draft,
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => adminScope,
+      companyUsers,
+    });
+
+    let finalTurn = turn2;
+    if (turn2.status !== 'ready') {
+      finalTurn = await parseTaskRequest({
+        req: adminReq,
+        message: 'Skip remaining',
+        language: 'en',
+        draft: turn2.draft,
+      }, {
+        now: fixedNow,
+        getScopeInfo: async () => adminScope,
+        companyUsers,
+      });
+    }
+
+    assert.equal(finalTurn.status, 'ready');
+    assert.equal(finalTurn.preview.taskFor, 'others');
+    assert.equal(finalTurn.draft.assigneeId, 'user-gaurav');
+    assert.doesNotMatch(finalTurn.reply, /Personal task/i);
+  });
+
+  it('never downgrades an explicit "assign it to" command into a personal task when caller lacks assign permission', async () => {
+    const companyUsers = [
+      { _id: 'user-gaurav', name: 'Gaurav Rajput', role: 'employee', companyCode: mockReq.user.companyCode },
+    ];
+    const employeeReq = {
+      ...mockReq,
+      user: { ...mockReq.user, role: 'employee', companyRole: 'employee' },
+    };
+
+    const res = await parseTaskRequest({
+      req: employeeReq,
+      message: 'Create a task and assign it to Gaurav Rajput and task title testing of portal description testing.',
+      language: 'en',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => ({ hasAccess: false, isOwner: false, branchIds: [], departmentIds: [] }),
+      companyUsers,
+      strictPermissions: true,
+    });
+
+    assert.notEqual(res.preview?.taskFor, 'self');
+    assert.equal(res.intent?.type, 'permission_denied');
+    assert.match(res.reply, /permission/i);
+  });
+
+  it('retains identical title & description across turns and captures "aaj shaam 7 baje" dueDateTime without re-asking description', async () => {
+    const turn1Msg = 'mere ek parasting task riyat karodas ke naam rakho testing, description rakho, testing';
+    const slots = parseHinglishSlots(turn1Msg, fixedNow, null, null);
+    assert.equal(slots.title, 'Testing');
+    assert.equal(slots.description, 'Testing');
+
+    // Orchestrator Turn 1 hydrates draft cleanly even with Whisper STT noise
+    const t1 = await runPortalAgentTurn({
+      message: turn1Msg,
+      req: mockReq,
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: 'Sure, I have the title "Testing" and the description "Testing". What is the due date & time?',
+          toolCalls: [],
+          usage: { total_tokens: 40 },
+        }),
+      },
+    });
+    assert.equal(t1.draft.title, 'Testing');
+    assert.equal(t1.draft.description, 'Testing');
+    assert.equal(t1.draft.intent, 'self_task');
+
+    // Orchestrator Turn 2 when LLM calls create_personal_task with title="testing" & description="testing" after "aaj shaam 7 baje":
+    // TASK_DESC_REQUIRED_TOOLS must check history/draft and MUST NOT wipe description or re-ask it!
+    const t2 = await runPortalAgentTurn({
+      message: 'aaj shaam 7 baje',
+      req: mockReq,
+      currentDraft: {}, // even if draft was empty and only chat history has Turn 1
+      history: [
+        { role: 'user', content: turn1Msg },
+        { role: 'assistant', content: t1.reply },
+      ],
+      userLang: 'hinglish',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async () => ({
+          content: '',
+          toolCalls: [{
+            id: 'call_due_1',
+            function: {
+              name: 'create_personal_task',
+              arguments: JSON.stringify({
+                title: 'Testing',
+                description: 'Testing',
+                dueDateTime: '2026-10-12T19:00:00+05:30',
+                confirmed: false,
+              }),
+            },
+          }],
+          usage: { total_tokens: 45 },
+        }),
+      },
+    });
+
+    assert.equal(t2.status, 'ready');
+    assert.equal(t2.preview.title, 'Testing');
+    assert.equal(t2.preview.description, 'Testing');
+    assert.match(t2.preview.dueDateTime || '', /7:00 pm/i);
+    assert.match(t2.payload.fields.dueDateTime || '', /19:00:00\+05:30/);
+  });
+
+  it('forces get_employee_performance with lean token footprint, preserves tool in short follow-ups, and retries stalling text', async () => {
+    let seenToolNames = [];
+    let seenToolChoice = null;
+    let seenSystemPrompt = '';
+
+    const res = await runPortalAgentTurn({
+      message: 'my yesterday performance ?',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        companyUsers: [{ name: 'Kanika Rana' }, { name: 'Vansh Gupta' }],
+        callGroqChatFn: async ({ tools, toolChoice, messages }) => {
+          seenToolNames = (tools || []).map((t) => t?.function?.name);
+          seenToolChoice = toolChoice;
+          seenSystemPrompt = String(messages?.[0]?.content || '');
+          return {
+            content: 'Yesterday performance report summary ready.',
+            toolCalls: [],
+            usage: { total_tokens: 30 },
+          };
+        },
+      },
+    });
+
+    assert.ok(res);
+    assert.ok(seenToolNames.includes('get_employee_performance'), `Expected get_employee_performance in tools: ${seenToolNames.join(', ')}`);
+    assert.ok(seenToolNames.length <= 2, `Expected lean <=2 tools for pure perf query, got: ${seenToolNames.join(', ')}`);
+    assert.equal(seenToolChoice?.function?.name, 'get_employee_performance');
+    assert.equal(seenSystemPrompt.includes('Team Members:'), false, 'Expected own performance query to omit large Workspace Directory');
+
+    // Short follow-up ("yes tell me ?") after performance turn must still keep performance tools AND retry stalling text
+    let followUpTools = [];
+    let callCount = 0;
+    const followUpRes = await runPortalAgentTurn({
+      message: 'yes tell me ?',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      history: [
+        { role: 'user', content: 'my yesterday performance' },
+        { role: 'assistant', content: 'Sure, I will pull your performance details.' },
+      ],
+      deps: {
+        callGroqChatFn: async ({ tools }) => {
+          callCount += 1;
+          followUpTools = (tools || []).map((t) => t?.function?.name);
+          if (callCount === 1) {
+            return {
+              content: 'Sure, I will pull your performance details for yesterday. One moment, please...',
+              toolCalls: [],
+              usage: { total_tokens: 20 },
+            };
+          }
+          return {
+            content: 'Yesterday score: 85/100 with 2 completed tasks.',
+            toolCalls: [],
+            usage: { total_tokens: 25 },
+          };
+        },
+      },
+    });
+
+    assert.ok(followUpTools.includes('get_employee_performance'));
+    assert.equal(callCount, 2);
+    assert.match(followUpRes.reply, /Yesterday score: 85\/100/);
+
+    let attToolNames = [];
+    await runPortalAgentTurn({
+      message: 'show my yesterday attendance',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async ({ tools }) => {
+          attToolNames = (tools || []).map((t) => t?.function?.name);
+          return { content: 'Attendance checked.', toolCalls: [], usage: { total_tokens: 20 } };
+        },
+      },
+    });
+    assert.ok(attToolNames.includes('get_my_attendance'), `Expected get_my_attendance in tools: ${attToolNames.join(', ')}`);
+
+    // CRITICAL END-TO-END CHECK: parseTaskRequest (which normalizes draft={} to intent:'self_task', taskFor:'self')
+    // MUST still pass get_employee_performance with forced toolChoice for "meri kal di performance batao"
+    let e2eTools = [];
+    let e2eToolChoice = null;
+    const e2eRes = await parseTaskRequest({
+      req: mockReq,
+      message: 'meri kal di performance batao',
+      language: 'hinglish',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      companyUsers: [],
+      callGroqChatFn: async ({ tools, toolChoice }) => {
+        e2eTools = (tools || []).map((t) => t?.function?.name);
+        e2eToolChoice = toolChoice;
+        return {
+          content: 'Aapki kal ki performance score 82/100 thi.',
+          toolCalls: [],
+          usage: { total_tokens: 35 },
+        };
+      },
+    });
+    assert.ok(e2eTools.includes('get_employee_performance'), `Expected parseTaskRequest to pass get_employee_performance, got: ${e2eTools.join(', ')}`);
+    assert.equal(e2eToolChoice?.function?.name, 'get_employee_performance');
+    assert.match(e2eRes.reply, /82\/100/);
   });
 });
 

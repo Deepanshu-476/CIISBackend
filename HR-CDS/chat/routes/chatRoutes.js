@@ -129,6 +129,7 @@ router.patch("/conversation/:id/mute", updateConversationMute);
 router.patch("/conversation/:id/disappearing-messages", updateDisappearingMessages);
 router.patch("/message/:messageId/reaction", updateMessageReaction);
 router.get("/calls", async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
   try {
     const calls = await getCallHistory({
       userId: req.user._id,

@@ -10,13 +10,29 @@ const clock = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: '2-digit'
 });
 
-const breakIntervals = (records, until) => records.flatMap(record => (record.breaks || []).map(entry => ({
-  id: idOf(entry._id),
-  user: idOf(record.user),
-  start: msOf(entry.start),
-  end: Math.min(msOf(entry.end || record.outTime || (record.isClockedIn !== false ? until : null)), msOf(until)),
-  open: !entry.end && !record.outTime && record.isClockedIn !== false
-})).filter(entry => entry.end > entry.start));
+const breakIntervals = (records, until) => records.flatMap(record => {
+  const user = idOf(record.user);
+  const manual = (record.breaks || []).map(entry => ({
+    id: idOf(entry._id),
+    user,
+    reason: String(entry.reason || entry.label || 'Break').trim(),
+    start: msOf(entry.start),
+    end: Math.min(msOf(entry.end || record.outTime || (record.isClockedIn !== false ? until : null)), msOf(until)),
+    open: !entry.end && !record.outTime && record.isClockedIn !== false
+  })).filter(entry => entry.end > entry.start);
+
+  // Include fixed auto-deducted breaks only where no manual break punch already overlaps that window.
+  const auto = (record.autoBreaks || []).map(entry => ({
+    id: `auto-${msOf(entry.start)}`,
+    user,
+    reason: String(entry.label || 'Break').trim(),
+    start: msOf(entry.start),
+    end: Math.min(msOf(entry.end), msOf(until)),
+    open: false
+  })).filter(entry => entry.end > entry.start && !manual.some(m => m.start < entry.end && m.end > entry.start));
+
+  return [...manual, ...auto];
+});
 
 const subtractBreakIntervals = (intervals, breaks) => {
   const ordered = [...breaks].sort((a, b) => a.start - b.start);
@@ -41,8 +57,11 @@ const loadBreaks = async (users, companyCode, start, end) => {
   const records = await Attendance.find({
     user: { $in: users },
     companyCode: exactCode,
-    breaks: { $elemMatch: { start: { $lt: new Date(end) }, $or: [{ end: null }, { end: { $gt: new Date(start) } }] } }
-  }).select('user breaks.start breaks.end breaks._id outTime isClockedIn').lean();
+    $or: [
+      { breaks: { $elemMatch: { start: { $lt: new Date(end) }, $or: [{ end: null }, { end: { $gt: new Date(start) } }] } } },
+      { autoBreaks: { $elemMatch: { start: { $lt: new Date(end) }, end: { $gt: new Date(start) } } } }
+    ]
+  }).select('user breaks.start breaks.end breaks.reason breaks.label breaks._id autoBreaks outTime isClockedIn').lean();
   return breakIntervals(records, end);
 };
 

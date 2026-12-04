@@ -11,6 +11,8 @@ const { buildMcpAuthContext } = require('../../mcp/auth');
 const { getAvailableTools, executeTool } = require('../../mcp/tools');
 const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
 const { getModelName } = require('./llm');
+const { parseHinglishSlots, extractMultipleAssignees, hasExplicitAssignPhrase } = require('./hinglishParser');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 
 const MAX_TOOL_ITERATIONS = 4;
 const MAX_HISTORY_TURNS = 8;
@@ -86,7 +88,7 @@ function compactToolDescription(rawDesc = '') {
     .replace(/\(Keywords:[^)]+\)\s*$/i, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 95);
+    .slice(0, 160);
 }
 
 function formatToolsForGroq(mcpTools = []) {
@@ -102,17 +104,199 @@ function formatToolsForGroq(mcpTools = []) {
     }));
 }
 
+function isPersonalSelfTaskTurn(message = '', currentDraft = null) {
+  if (hasExplicitAssignPhrase(message)) {
+    return false;
+  }
+  if (extractMultipleAssignees(message).names.length > 0) {
+    return false;
+  }
+  const msgLow = String(message || '').toLowerCase();
+  const nonPersonalDomainRx = /\b(?:assign\w*|kisko|kaun|kon|team|member|staff|project|client|plan|export|attend\w*|perform\w*|workload|productivity|score|rating|reports?|present|absent|late|leaves?|holidays?|clock|check[\s-]?in)\b|प्रोजेक्ट|क्लाइंट|असाइन|हाजिरी|छुट्टी/iu;
+  if (nonPersonalDomainRx.test(msgLow)) {
+    return false;
+  }
+
+  // normalizeDraft({}) sets intent:'self_task' / taskFor:'self' even on fresh empty drafts;
+  // only treat draft as an active self-task turn when real task fields/prompts exist.
+  const hasActiveSelfDraft = Boolean(
+    currentDraft &&
+    typeof currentDraft === 'object' &&
+    (
+      currentDraft.pendingToolCall ||
+      (currentDraft.title && String(currentDraft.title).trim()) ||
+      (Array.isArray(currentDraft.asked) && currentDraft.asked.length > 0)
+    )
+  );
+  if (hasActiveSelfDraft && (currentDraft?.intent === 'self_task' || currentDraft?.taskFor === 'self')) {
+    return true;
+  }
+
+  const mentionsPersonal = /\b(?:personal|parsonal|parasting|self|mera\s+(?:ek\s+)?task|mere\s+(?:ek\s+)?(?:[a-z]+\s+)?task|mere\s+liye|apne\s+liye)\b/i.test(msgLow);
+  return mentionsPersonal;
+}
+
+/**
+ * Builds a structured partial task draft when Groq responds conversationally without a tool call,
+ * preserving extracted Title / Description / Due Date / Priority / Assignees so follow-up turns
+ * never forget Title or Assignee and never downgrade an assigned task to self_task.
+ */
+function hydratePartialTaskDraft(message = '', currentDraft = null, now = new Date(), lastMutation = null, lastExportLinks = null) {
+  if (lastMutation || lastExportLinks) return null;
+
+  const msg = String(message || '').trim();
+  const multiAssignees = extractMultipleAssignees(msg);
+  const extractedNames = Array.isArray(multiAssignees?.names) ? multiAssignees.names : [];
+  const explicitAssign = hasExplicitAssignPhrase(msg);
+
+  const hasOpenDraft = Boolean(
+    currentDraft &&
+    typeof currentDraft === 'object' &&
+    (
+      currentDraft.pendingToolCall ||
+      (currentDraft.title && String(currentDraft.title).trim()) ||
+      (currentDraft.name && String(currentDraft.name).trim()) ||
+      (currentDraft.client && String(currentDraft.client).trim()) ||
+      (Array.isArray(currentDraft.asked) && currentDraft.asked.length > 0)
+    )
+  );
+  if (hasOpenDraft) {
+    if ((explicitAssign || extractedNames.length > 0) &&
+      currentDraft.intent !== 'create_project' &&
+      currentDraft.intent !== 'create_client' &&
+      currentDraft.intent !== 'create_client_plan' &&
+      currentDraft.intent !== 'task_project') {
+      return {
+        ...currentDraft,
+        intent: 'task_assigned_user',
+        taskFor: 'others',
+        wantsOthers: true,
+        ...(extractedNames.length > 0 ? {
+          assigneeName: currentDraft.assigneeName || extractedNames[0],
+          pendingAssigneeNames: Array.from(new Set([...(currentDraft.pendingAssigneeNames || []), ...extractedNames])),
+        } : {}),
+      };
+    }
+    return currentDraft;
+  }
+
+  const looksLikeQuery = msg.includes('?') || /\b(?:kya\s+chal|kitne|how\s+many|list|show|dikhao|batao|batayein|attendance|export|sheet|pdf|workload|performance)\b/i.test(msg);
+  const isCreationStart = /\b(?:create|make|add|start|banao|bana\s*do|banayein|assign|naya|new)\b.*\b(?:task|tasks|kaam|टास्क)\b|\b(?:task|tasks|kaam|टास्क)\b.*\b(?:banao|bana\s*do|create|assign)\b/iu.test(msg) && !looksLikeQuery;
+
+  let parsedSlots = {};
+  try {
+    parsedSlots = parseHinglishSlots(msg, now, null, null) || {};
+  } catch {
+    parsedSlots = {};
+  }
+
+  const hasTaskSlotCues = !looksLikeQuery && /\b(?:task|tasks|kaam|टास्क)\b/iu.test(msg) &&
+    Boolean(parsedSlots.title || parsedSlots.description || /\b(?:naam|title|description|rakh|rakho|due|priority)\b/i.test(msg));
+
+  if (!isCreationStart && !explicitAssign && !hasTaskSlotCues) {
+    return null;
+  }
+
+  const slotNames = Array.isArray(parsedSlots.pendingAssigneeNames) && parsedSlots.pendingAssigneeNames.length > 0
+    ? parsedSlots.pendingAssigneeNames
+    : extractedNames;
+  const effectiveAssignNames = slotNames.length > 0 ? slotNames : (parsedSlots.assigneeName ? [parsedSlots.assigneeName] : []);
+
+  const nextDraft = {};
+  const isPersonal = !explicitAssign && effectiveAssignNames.length === 0 && isPersonalSelfTaskTurn(msg, nextDraft);
+  if (explicitAssign || effectiveAssignNames.length > 0) {
+    nextDraft.intent = 'task_assigned_user';
+    nextDraft.taskFor = 'others';
+    nextDraft.wantsOthers = true;
+    if (effectiveAssignNames.length > 0) {
+      nextDraft.assigneeName = effectiveAssignNames[0];
+      nextDraft.pendingAssigneeNames = effectiveAssignNames;
+    }
+  } else if (isPersonal) {
+    nextDraft.intent = 'self_task';
+    nextDraft.taskFor = 'self';
+    nextDraft.wantsOthers = false;
+  }
+  if (parsedSlots.title) nextDraft.title = parsedSlots.title;
+  if (parsedSlots.description) nextDraft.description = parsedSlots.description;
+  if (parsedSlots.dueDateTime) nextDraft.dueDateTime = parsedSlots.dueDateTime;
+  if (parsedSlots.priority) nextDraft.priority = parsedSlots.priority;
+  if (parsedSlots.status) nextDraft.status = parsedSlots.status;
+
+  if (!nextDraft.intent && !nextDraft.title) return null;
+
+  const askedSet = new Set();
+  if (nextDraft.title) askedSet.add('title');
+  if (effectiveAssignNames.length > 0) askedSet.add('assignee');
+  if (!nextDraft.title) {
+    nextDraft.lastAskedField = 'title';
+    askedSet.add('title');
+  } else if (nextDraft.intent === 'task_assigned_user' && !nextDraft.assigneeName) {
+    nextDraft.lastAskedField = 'assignee';
+    askedSet.add('assignee');
+  } else if (!nextDraft.dueDateTime) {
+    nextDraft.lastAskedField = 'dueDateTime';
+    askedSet.add('dueDateTime');
+  } else if (!nextDraft.description) {
+    nextDraft.lastAskedField = 'description';
+    askedSet.add('description');
+  }
+  nextDraft.asked = Array.from(askedSet);
+
+  return nextDraft;
+}
+
 /**
  * Selects core + domain-matched tools per turn to keep Groq token footprint small and prevent 429 ITPM throttling.
  */
-function selectToolsForTurn(mcpTools = [], message = '', currentDraft = null) {
+function selectToolsForTurn(mcpTools = [], message = '', currentDraft = null, history = []) {
   if (currentDraft?.pendingToolCall?.name) {
     const pendingName = currentDraft.pendingToolCall.name;
     const matched = mcpTools.filter(t => t.name === pendingName || ['create_personal_task', 'assign_task', 'create_project_task', 'create_client_service_task', 'list_tasks'].includes(t.name));
-    if (matched.length > 0) return matched;
+    if (matched.length > 0) return { tools: matched, forceToolName: null };
+  }
+
+  if (isPersonalSelfTaskTurn(message, currentDraft)) {
+    const personalCore = new Set(['create_personal_task', 'list_tasks', 'update_task', 'update_task_status']);
+    const matchedPersonal = mcpTools.filter(t => personalCore.has(t.name));
+    if (matchedPersonal.length > 0) return { tools: matchedPersonal, forceToolName: null };
   }
 
   const msg = String(message || '').toLowerCase();
+  const recentHistoryText = Array.isArray(history)
+    ? history.slice(-3).map(h => String(h?.content || '')).join(' ').toLowerCase()
+    : '';
+  const isShortFollowUp = msg.split(/\s+/).filter(Boolean).length <= 6 && !/\b(?:create|make|add|banao|assign|client|project|export)\b/i.test(msg);
+  const contextMsg = isShortFollowUp ? `${msg} ${recentHistoryText}` : msg;
+
+  const wantsTaskAction = /\b(?:create|make|add|banao|bana\s*do|assign|update|change|chaneg|status|delete|edit|tasks?|pending|completed|overdue|project|client)\b/i.test(msg);
+  const wantsTeam = /\b(?:members?|team|staff|employees?|assign\w*|kisko|kaun|kon|director|list)\b|कौन|मेंबर/iu.test(contextMsg);
+  const wantsClient = /\b(?:clients?|plans?|services?|subscriptions?|meta|seo|web|price|package)\b|क्लाइंट/iu.test(contextMsg);
+  const wantsAttendance = /\b(?:attend\w*|present|absent|late|leaves?|half[\s-]?day|clock(?:\s*in|\s*out)?|check[\s-]?in|holidays?)\b|हाजिरी|छुट्टी/iu.test(contextMsg);
+  const wantsPerf = /\b(?:perform\w*|workload|load|busy|free|productivity|reports?|scores?|ratings?|kpis?|efficiency|summary)\b/iu.test(contextMsg);
+  const wantsExport = /\b(?:export\w*|excel|pdf|csv|download|sheet)\b/iu.test(contextMsg);
+
+  // Pure performance query -> send ONLY performance tools (saves ~60-70% tokens + forces immediate tool execution)
+  if (wantsPerf && !wantsTaskAction && !wantsExport && !wantsClient) {
+    const perfTools = mcpTools.filter(t => ['get_employee_performance', 'get_team_workload'].includes(t.name));
+    if (perfTools.length > 0) {
+      const asksWorkloadOnly = /\b(?:workload|team\s+load|busy|free)\b/i.test(contextMsg) && !/\b(?:perform\w*|score|report|productivity|rating)\b/i.test(contextMsg);
+      const hasPerfTool = perfTools.some(t => t.name === 'get_employee_performance');
+      return {
+        tools: perfTools,
+        forceToolName: (!asksWorkloadOnly && hasPerfTool) ? 'get_employee_performance' : null,
+      };
+    }
+  }
+
+  // Pure attendance query -> send ONLY attendance tools (saves ~60% tokens)
+  if (wantsAttendance && !wantsTaskAction && !wantsPerf && !wantsExport && !wantsClient) {
+    const attTools = mcpTools.filter(t => ['get_my_attendance', 'get_attendance_summary', 'get_employee_attendance'].includes(t.name));
+    if (attTools.length > 0) {
+      return { tools: attTools, forceToolName: null };
+    }
+  }
+
   const alwaysCore = new Set([
     'create_personal_task',
     'assign_task',
@@ -123,13 +307,8 @@ function selectToolsForTurn(mcpTools = [], message = '', currentDraft = null) {
     'update_task_status',
     'update_task',
   ]);
-  const wantsTeam = /\b(?:member|team|staff|employee|assign|kisko|kaun|kon|director|list)\b|कौन|मेंबर/iu.test(msg);
-  const wantsClient = /\b(?:client|plan|service|subscription|meta|seo|web|price|package|क्लाइंट)\b/iu.test(msg);
-  const wantsAttendance = /\b(?:attend|present|absent|late|leave|half|clock|checkin|check-in|holiday)\b|हाजिरी|छुट्टी/iu.test(msg);
-  const wantsPerf = /\b(?:perform|workload|load|busy|free|productivity|report|score|rating)\b/iu.test(msg);
-  const wantsExport = /\b(?:export|excel|pdf|csv|download|sheet)\b/iu.test(msg);
 
-  return mcpTools.filter(t => {
+  const filtered = mcpTools.filter(t => {
     if (t.name === 'preview_task' || t.name === 'attach_file_to_task') return false;
     if (alwaysCore.has(t.name)) return true;
     if (wantsTeam && t.name === 'list_team_members') return true;
@@ -139,9 +318,23 @@ function selectToolsForTurn(mcpTools = [], message = '', currentDraft = null) {
     if (wantsExport && t.name === 'export_portal_report') return true;
     return false;
   });
+
+  return { tools: filtered, forceToolName: null };
 }
 
-function buildWorkspaceDirectoryHint(deps = {}) {
+function buildWorkspaceDirectoryHint(deps = {}, message = '', currentDraft = null, turnTools = []) {
+  if (isPersonalSelfTaskTurn(message, currentDraft)) {
+    return '';
+  }
+  // Skip large team/project/client directory lists when querying own performance/attendance to save tokens
+  const msg = String(message || '').toLowerCase();
+  const isPerfOrAttOnly = Array.isArray(turnTools) && turnTools.length > 0 &&
+    turnTools.every(t => ['get_employee_performance', 'get_team_workload', 'get_my_attendance', 'get_attendance_summary', 'get_employee_attendance'].includes(t.name));
+  const asksSelfOnly = /\b(?:my|mera|meri|mujhe|apna|apni|khud)\b/i.test(msg);
+  if (isPerfOrAttOnly && asksSelfOnly) {
+    return '';
+  }
+
   const parts = [];
   if (Array.isArray(deps.companyUsers) && deps.companyUsers.length > 0) {
     const names = deps.companyUsers.slice(0, 25).map(u => u.name || u.userName).filter(Boolean);
@@ -164,6 +357,35 @@ function buildWorkspaceDirectoryHint(deps = {}) {
 function compactToolOutputForLlm(toolName, toolOutput) {
   if (typeof toolOutput === 'string') return toolOutput.slice(0, 2200);
   if (!toolOutput || typeof toolOutput !== 'object') return JSON.stringify(toolOutput);
+
+  if (toolName === 'get_employee_performance') {
+    const cur = toolOutput.current || {};
+    const signals = Array.isArray(cur.taskSignals) ? cur.taskSignals : [];
+    const trimmedSignals = signals.slice(0, 8).map(s => ({
+      title: String(s.title || '').slice(0, 80),
+      description: String(s.description || '').slice(0, 100),
+      status: s.status,
+      priority: s.priority,
+      activeHours: s.activeTrackedHours ?? 0,
+      elapsedHours: s.elapsedTurnaroundHours ?? 0,
+      expectedHours: s.expectedRangeHours || null,
+      metDeadline: s.metDeadline,
+      reviewOutcome: s.reviewOutcome || null,
+    }));
+    return JSON.stringify({
+      period: toolOutput.period,
+      compositeScore: cur.compositeScore,
+      previousScore: toolOutput.previous?.compositeScore ?? null,
+      status: cur.status,
+      pillars: cur.pillars,
+      attendance: cur.attendance,
+      coverage: toolOutput.coverage,
+      comparison: toolOutput.comparison,
+      evidence: Array.isArray(toolOutput.evidence) ? toolOutput.evidence.slice(0, 5) : [],
+      taskPacingHints: Array.isArray(toolOutput.taskPacingHints) ? toolOutput.taskPacingHints.slice(0, 6) : [],
+      taskSignals: trimmedSignals,
+    });
+  }
 
   if (Array.isArray(toolOutput.tasks)) {
     const trimmed = toolOutput.tasks.slice(0, 15).map(t => ({
@@ -194,7 +416,7 @@ function compactToolOutputForLlm(toolName, toolOutput) {
     });
   }
   const serialized = JSON.stringify(toolOutput);
-  return serialized.length > 2600 ? serialized.slice(0, 2600) + '..."}' : serialized;
+  return serialized.length > 2600 ? JSON.stringify({ truncated: true, preview: serialized.slice(0, 2400) }) : serialized;
 }
 
 function getCurrentIstContext(now = new Date()) {
@@ -451,7 +673,7 @@ async function buildPreviewBridge(toolName, rawArgs = {}, toolResult = {}, req =
     intent,
     taskFor: isProjTask ? 'project' : (isSelf ? 'self' : 'others'),
     title: rawArgs.title,
-    description: rawArgs.description || rawArgs.title,
+    description: rawArgs.description || '',
     priority: capPriority(rawArgs.priority),
     status: rawArgs.status || 'pending',
     dueDateTime: formatDueDateDisplay(rawArgs.dueDateTime) || rawArgs.dueDateTime || null,
@@ -523,8 +745,11 @@ async function runPortalAgentTurn({
   }
   if (!agentCtx) return null;
 
+  const rawHistory = Array.isArray(history) && history.length > 0
+    ? history
+    : (Array.isArray(currentDraft?.history) ? currentDraft.history : []);
   const allowedMcpTools = getAvailableTools(agentCtx);
-  const turnTools = selectToolsForTurn(allowedMcpTools, message, currentDraft);
+  const { tools: turnTools, forceToolName } = selectToolsForTurn(allowedMcpTools, message, currentDraft, rawHistory);
   const groqTools = formatToolsForGroq(turnTools);
   if (groqTools.length === 0) return null;
 
@@ -533,7 +758,7 @@ async function runPortalAgentTurn({
   const isEn = userLang === 'en';
   const istNow = getCurrentIstContext(now);
   const draftSummary = summarizeDraftForPrompt(currentDraft);
-  const directoryHint = buildWorkspaceDirectoryHint(deps);
+  const directoryHint = buildWorkspaceDirectoryHint(deps, message, currentDraft, turnTools);
 
   const systemPrompt = `You are the CIIS AI Portal Assistant chatting naturally like ChatGPT with "${userName}" (Role: ${agentCtx.permissions.role}, Company: ${agentCtx.companyCode}).
 Current IST Date/Time: ${istNow}
@@ -541,20 +766,26 @@ Current Open State: ${draftSummary}${directoryHint}
 
 Core Instructions:
 1. Understand ANY Hinglish, Hindi, or English phrasing — including typos like "kr do", "add kr do isko", "bna do", "ta", "chaneg", "cmpltd", "ho gya".
-2. Always use the provided tools for portal facts and actions. Never invent tasks, clients, projects, attendance, or status updates. Never use the word "CRM" in replies; say "portal".
+2. Always use the provided tools for portal facts and actions. Never invent tasks, clients, projects, attendance, or status updates. NEVER reply with stalling text like "One moment, please...", "Let me pull that", or "Sure, I'll check" — call the tool immediately in the same turn. Never use the word "CRM" in replies; say "portal".
 3. Creation & Preview Card Rules:
-   - When creating a task, project task, client task, client, or plan, ALWAYS call the create tool with confirmed: false FIRST so the user sees the Preview Card.
+   - Understand natural voice/Hindi/English label phrasing: "task name, X" / "task name is X" / "iska naam X" / "name X" means title = X (never set title literally to "task name" or "naam").
+   - CRITICAL ASSIGNMENT RULE: Whenever the user mentions assigning to another person (e.g. "assign it to <Name>", "assign to <Name>", "delegate to <Name>", "<Name> ko assign"), ALWAYS treat it as an assigned task (assign_task with assigneeNameOrEmail) and NEVER downgrade it to a personal task (create_personal_task). Acknowledge both the assignee name AND captured fields when asking for missing details.
+   - REQUIRED task fields (NEVER skip these, and NEVER offer "skip" for Description!): (a) Title, (b) Description (must be a real description provided by the user — never copy title into description), and (c) Due Date & Time (unless user explicitly asks to use default for due date).
+   - OPTIONAL task fields (skippable via "skip" or "baaki sab default"): Priority (Low/Medium/High), Status, Reminder, Checkpoints.
+   - Before calling create_personal_task, assign_task, or create_project_task, if Description or Due Date & Time is missing, do NOT call the create tool yet! Acknowledge the captured fields (e.g. Title) and ask for the missing required details cleanly.
+   - Once required fields are provided, ALWAYS call the create tool with confirmed: false FIRST so the user sees the Preview Card (or re-call with confirmed: false if user edits fields on an awaiting preview).
    - If Current Open State is AWAITING_PREVIEW_CONFIRMATION and the user confirms in ANY natural phrasing ("add kr do isko", "create kr do", "haan bana do", "yes do it", "ok save"), immediately call that SAME tool with confirmed: true using the pending args!
    - If Current Open State has a pending/completed task and the user asks to create ANOTHER or NEW task ("bna do task ek or new", "add one more task", "create another task"), treat it as a BRAND-NEW request (ignore the old title/details and start fresh or ask only for the new task's details).
-   - If the user asks to edit something on an awaiting preview ("isko high kar do", "date kal kar do"), call the create tool again with confirmed: false and the updated fields.
 4. Status updates & queries (like "chat GPT testing ta status completed kardo", "aaj ke tasks batao", "Neha client ke tasks dikhao", "team workload dikhao", "export tasks excel"):
    - For direct follow-up questions about the chat ("kya task ban gaya?", "what happened just now?"), check the recent conversation history first and answer directly without dumping a long list unless the user asks for a list.
    - For listing tasks/clients/projects, pass concise filters (e.g. search/limit: 10) instead of fetching everything, then answer cleanly matching ONLY what the user asked.
-   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Hinglish'} with clean bullet points.`;
+   - Reply concisely in ${isEn ? 'clear English' : 'friendly conversational Roman Hinglish (Latin alphabet ONLY — NEVER output Devanagari/Hindi script)'} with clean bullet points. Always keep all portal/task field labels strictly in English (e.g. Title, Description, Priority, Status, Due Date, Assignee, Reminder, Checkpoints, Project).
+5. Employee performance questions:
+   - Always call get_employee_performance (it returns score, attendance, previous period comparison, AND current.taskSignals with every task's title, description, activeTrackedHours, elapsedTurnaroundHours, checkpoints, and deadline status).
+   - Use YOUR FULL ANALYTICAL BRAIN — never give generic robotic bullets! Read each task's title + description to judge its real complexity and typical completion time, then compare against how much time the employee actually took (activeTrackedHours / elapsedTurnaroundHours), the full-day task flow, and attendance (present/late/halfDay/absent, excluding approved leaves/holidays/week-offs).
+   - Explicitly praise specific named tasks completed fast or well before deadline.
+   - For any task taking noticeably longer than normal OR still in-progress/overdue, give crisp, senior-level practical coaching naming that task: e.g. mention roughly what that kind of task normally takes vs time already spent, suggest logging extra mid-task additions as Checkpoints or splitting them into a New Task so performance isn't penalized, and suggest taking a quick push/help from a senior if stuck on an issue. Keep suggestions tight, specific, and grounded strictly in returned metrics.`;
 
-  const rawHistory = Array.isArray(history) && history.length > 0
-    ? history
-    : (Array.isArray(currentDraft?.history) ? currentDraft.history : []);
   const historyMessages = [];
   for (const h of rawHistory.slice(-MAX_HISTORY_TURNS)) {
     if (!h || !h.content) continue;
@@ -581,12 +812,17 @@ Core Instructions:
   let usedModel = getModelName ? getModelName() : 'qwen/qwen3.8-27b';
   let lastMutation = null;
   let lastExportLinks = null;
+  let retriedStall = false;
 
   for (let step = 0; step < MAX_TOOL_ITERATIONS; step++) {
+    const stepToolChoice = (step === 0 && forceToolName && groqTools.some(t => t?.function?.name === forceToolName))
+      ? { type: 'function', function: { name: forceToolName } }
+      : 'auto';
+
     const llmRes = await callChatFn({
       messages,
       tools: groqTools,
-      toolChoice: 'auto',
+      toolChoice: stepToolChoice,
       maxTokens: 650,
       temperature: 0.15,
       company: companyObj,
@@ -600,25 +836,45 @@ Core Instructions:
 
     const toolCalls = Array.isArray(llmRes.toolCalls) ? llmRes.toolCalls : [];
     if (toolCalls.length === 0) {
-      const replyText = String(llmRes.content || '').trim();
-      if (!replyText) return null;
+      const rawReplyText = String(llmRes.content || '').trim();
+      if (!rawReplyText) return null;
+
+      // Never return useless stalling replies ("One moment, please...") when tools are available
+      if (
+        !retriedStall &&
+        groqTools.length > 0 &&
+        /\b(?:one\s+moment|just\s+a\s+(?:moment|sec|second)|i(?:'ll|\s+will)\s+(?:pull|fetch|check|get|retrieve)|let\s+me\s+(?:pull|fetch|check|get|retrieve))\b/i.test(rawReplyText)
+      ) {
+        retriedStall = true;
+        messages.push({ role: 'assistant', content: rawReplyText });
+        messages.push({ role: 'user', content: 'Do not stall — call the required tool right now and return the real result.' });
+        continue;
+      }
+
+      const replyText = transliterateDevanagariToHinglish(rawReplyText);
 
       const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
       const updatedTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
         ? await trackGroqTokenUsage(req, totalTokensUsed, deps)
         : null;
 
+      const preservedDraft = hydratePartialTaskDraft(message, currentDraft, now, lastMutation, lastExportLinks);
+
       return {
         success: true,
         status: 'open',
-        field: 'welcome',
+        field: lastMutation ? 'welcome' : (currentDraft?.lastAskedField || preservedDraft?.lastAskedField || 'welcome'),
         reply: replyText,
         speech: replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
         speakText: replyText,
         speakTextHi: isEn ? null : replyText.split('\n')[0].replace(/[*_`#]/g, '').slice(0, 220),
         language: userLang,
-        draft: null,
-        chips: [{ label: 'Main menu', action: { type: 'reset' } }],
+        // Preserve active or newly started structured draft so Turn 2 never forgets Title
+        // and routes deterministic slot follow-ups cleanly with 0 extra Groq tokens.
+        draft: preservedDraft,
+        chips: preservedDraft && !lastMutation
+          ? []
+          : [{ label: 'Main menu', action: { type: 'reset' } }],
         candidates: [],
         notices: [],
         ...(lastMutation || {}),
@@ -644,6 +900,67 @@ Core Instructions:
           : (rawArgsStr || {});
       } catch {
         parsedArgs = {};
+      }
+
+      // Mandatory Description server guard: prevent Preview Card creation if task description is missing.
+      // IMPORTANT: Allow identical title & description if user explicitly gave a description in this turn,
+      // saved draft, or earlier conversation history (e.g. Turn 1: "title testing, description testing", Turn 2: "aaj shaam 7 baje").
+      const TASK_DESC_REQUIRED_TOOLS = new Set(['create_personal_task', 'assign_task', 'create_project_task']);
+      const rawDesc = String(parsedArgs.description || '').trim();
+      const rawTitleStr = String(parsedArgs.title || '').trim();
+      const hasUserDescriptionInTurnOrHistory =
+        /\b(?:description|desc|detail|details|vivaran)\b|डिस्क्रिप्शन|विवरण/iu.test(message) ||
+        Boolean(currentDraft?.description && String(currentDraft.description).trim()) ||
+        historyMessages.some((h) => h.role === 'user' && /\b(?:description|desc|detail|details|vivaran)\b|डिस्क्रिप्शन|विवरण/iu.test(String(h.content || '')));
+      if (
+        TASK_DESC_REQUIRED_TOOLS.has(toolName) &&
+        parsedArgs.confirmed !== true &&
+        (!rawDesc || (rawTitleStr && rawDesc.toLowerCase() === rawTitleStr.toLowerCase() && !hasUserDescriptionInTurnOrHistory))
+      ) {
+        const isSelf = toolName === 'create_personal_task';
+        const isProj = toolName === 'create_project_task';
+        const pendingDraft = {
+          ...(currentDraft && typeof currentDraft === 'object' ? currentDraft : {}),
+          intent: isProj ? 'task_project' : (isSelf ? 'self_task' : 'task_assigned_user'),
+          taskFor: isProj ? 'project' : (isSelf ? 'self' : 'others'),
+          wantsOthers: !isSelf,
+          title: rawTitleStr || currentDraft?.title || null,
+          description: null,
+          dueDateTime: parsedArgs.dueDateTime || currentDraft?.dueDateTime || null,
+          priority: parsedArgs.priority ? String(parsedArgs.priority).toLowerCase() : (currentDraft?.priority || null),
+          status: parsedArgs.status || currentDraft?.status || null,
+          assigneeName: parsedArgs.assigneeNameOrEmail || currentDraft?.assigneeName || null,
+          pendingAssigneeNames: parsedArgs.assigneeNameOrEmail
+            ? Array.from(new Set([...(currentDraft?.pendingAssigneeNames || []), parsedArgs.assigneeNameOrEmail]))
+            : (currentDraft?.pendingAssigneeNames || []),
+          projectName: parsedArgs.projectNameOrId || currentDraft?.projectName || null,
+          asked: Array.from(new Set([...(Array.isArray(currentDraft?.asked) ? currentDraft.asked : []), 'title', 'description'])),
+          lastAskedField: 'description',
+        };
+        const askDescReply = isEn
+          ? `Got it${pendingDraft.title ? ` — title "${pendingDraft.title}"` : ''}. Task description is required and cannot be skipped. Please share a brief description${pendingDraft.dueDateTime ? '' : ' and due date & time'}:`
+          : `Samajh gaya${pendingDraft.title ? ` — title "${pendingDraft.title}" note kar liya hai` : ''}. Task ka description zaroori hai (skip nahi kar sakte). Kripya description${pendingDraft.dueDateTime ? '' : ' aur due date & time'} batayein:`;
+        const canRecordBudget = !deps.callGroqChatFn || typeof deps.consumeTaskBudget === 'function';
+        const descTokenUsage = (totalTokensUsed > 0 && canRecordBudget)
+          ? await trackGroqTokenUsage(req, totalTokensUsed, deps)
+          : null;
+        return {
+          success: true,
+          status: 'needs_input',
+          field: 'description',
+          reply: askDescReply,
+          speech: askDescReply,
+          speakText: askDescReply,
+          speakTextHi: isEn ? null : askDescReply,
+          language: userLang,
+          draft: pendingDraft,
+          missing: ['description'],
+          chips: [],
+          candidates: [],
+          notices: [],
+          ...(descTokenUsage ? { tokenUsage: descTokenUsage } : {}),
+          meta: { model: usedModel, agentic: true, totalTokens: totalTokensUsed },
+        };
       }
 
       let toolOutput;

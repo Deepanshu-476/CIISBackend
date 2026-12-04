@@ -104,11 +104,13 @@ const { resolveAssignee, escapeRegex } = require('./assigneeResolver');
 const { getModelName } = require('./llm');
 const { answerWithGroqCRM, parseCrmUpdateWithGroq } = require('./groqCrmHelper');
 const { runPortalAgentTurn, buildPortalAgentContext } = require('./agentOrchestrator');
+const { findApprovedPhraseRule } = require('./aiAssistantAnalytics');
 const { executeTool } = require('../../mcp/tools');
 const { isExportQuery, handleExportRequest } = require('./aiExportReportHandler');
 const { TASK_FIELDS, TASK_FIELD_ORDER, resolveRecurrenceEndDate } = require('./taskFields');
-const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays } = require('./hinglishParser');
+const { parseHinglishSlots, isSkip, isSkipAll, isSelfPhrase, isFillerPhrase, extractAssigneeMention, extractMultipleAssignees, isInvalidOrCommandTitle, cleanAssigneeName, isValidAssigneeCandidate, detectPersonInActionTitle, parseCheckpointItems, parsePriorityDays, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { detectUserIntent, normalizeTranscript } = require('./sttNormalizer');
+const { transliterateDevanagariToHinglish } = require('./devanagariToHinglish');
 const User = require('../../models/User');
 const Department = require('../../models/Department');
 const SidebarConfig = require('../../models/SidebarConfig');
@@ -279,6 +281,7 @@ function detectMessageLanguage(text, fallback = 'hinglish') {
 const CHIT_CHAT_GREETINGS = [
   /^(?:gud|good)?\s*(?:morning|afternoon|evening|night)\b/i,
   /^(?:hi+|he+y+|hello+|namaste+|namaskar+|pranam+|salaam+|wassup|sup)\b/i,
+  /^hlo+\s+(?:kasi|kaisi|kaise|kesi|kese)\s+ho\b/i,
   /\b(?:how\s+(?:are|r)\s+u|how\s+are\s+you|how\s+is\s+it\s+going|how's\s+it\s+going|how\s+do\s+you\s+do)\b/i,
   /\b(?:kaise\s+ho|kya\s+haal\s+hai|kaisa\s+hai|sab\s+theek\s+hai|sab\s+kaisa\s+hai)\b/i,
   /\b(?:who\s+are\s+you|tum\s+kaun\s+ho|aap\s+kaun\s+hai[n]?|tumhara\s+naam\s+kya\s+hai|aapka\s+naam\s+kya\s+hai)\b/i,
@@ -1125,6 +1128,7 @@ function isCrmQuery(text) {
   );
   if (hasCreationCommand) return false;
   if (isCrmTaskUpdate(clean)) return false;
+  if (detectUserIntent(clean)?.type === 'cancel') return false;
 
   const isMemberOrDetailQuery = /(?:team\s*members?|members?|details?|info|tasks?|टास्क|लोग|मेंबर्स).*(?:kitne|kitna|kon|kaun|kaunsi|konsi|which|what|list|dikhao|batao|tell|show|hai|hain|check|\?)/iu.test(clean) ||
     /(?:kitne|kitna|how\s+many|kon|kaun|konsi|kaunsi|which|what|list|dikhao|batao|tell|show|check).*(?:team\s*members?|members?|details?|info|tasks?|टास्क|लोग|मेंबर्स)/iu.test(clean) ||
@@ -3822,6 +3826,84 @@ function getPermissionDeniedReply(intent, allowedIntents = ['self_task'], user =
 const tenantMetaCache = new Map();
 const TENANT_CACHE_TTL_MS = 60 * 1000;
 
+function isTaskCreationStatusQuery(message = '') {
+  const text = String(message || '').trim().toLowerCase().replace(/[?!।]+$/g, '').replace(/\s+/g, ' ');
+  if (!text || text.length > 180) return false;
+  return /^(?:kya\s+)?(?:maine\s+)?(?:task|kaam)\s+(?:ban\s+gaya|bana\s+diya|create\s+ho\s+gaya|created\s+ho\s+gaya|ban\s+chuka|create\s+kar\s+diya)(?:\s+(?:hai|tha|kya|na))?$/.test(text) ||
+    /^(?:task|kaam)\s+(?:banaya|bana|ho\s+gaya|create\s+kiya|save\s+hua)(?:\s+(?:hai|tha|kya|na))?$/.test(text) ||
+    /^(?:did\s+you|have\s+you)\s+(?:create|make)\s+(?:the\s+)?(?:task|work)(?:\s+(?:already|yet))?$/.test(text) ||
+    /^(?:is|was|did)\s+(?:the\s+)?(?:task|work)\s+(?:created|made|saved)(?:\s+already)?$/.test(text) ||
+    /^(?:क्या\s*)?(?:टास्क|काम)\s+(?:बन\s+गया|बना\s+दिया|बन\s+चुका|बनाया|बनाया\s+गया|क्रिएट\s+किया)(?:\s+है)?$/.test(text);
+}
+
+async function verifyCreatedTaskReceipt(receipt, req, deps = {}) {
+  const userId = req?.user?._id || req?.user?.id;
+  const companyCode = String(req?.user?.companyCode || req?.user?.company?.companyCode || '').trim().toUpperCase();
+  const id = String(receipt?.id || '').trim();
+  if (!userId || !companyCode || !mongoose.Types.ObjectId.isValid(id)) return null;
+  const taskType = ['task', 'project_task', 'client_task'].includes(receipt?.taskType) ? receipt.taskType : null;
+  if (!taskType) return null;
+
+  try {
+    if (taskType === 'task') {
+      const TaskModel = deps.Task || mongoose.models.Task || require('../../HR-CDS/models/Task');
+      return await TaskModel.findOne({ _id: id, companyCode, createdBy: userId })
+        .select('title overallStatus status')
+        .lean();
+    }
+    if (taskType === 'project_task') {
+      const ProjectModel = deps.Project || mongoose.models.Project || DefaultProjectModel;
+      const userScope = { $or: [
+        { createdBy: userId }, { managers: userId }, { users: userId },
+        { 'tasks.createdBy': userId }, { 'tasks.assignedTo': userId }, { 'tasks.assignedUsers': userId },
+      ] };
+      const project = await ProjectModel.findOne({ companyCode, 'tasks._id': id, ...userScope })
+        .select('tasks')
+        .lean();
+      return project?.tasks?.find(task => String(task?._id) === id) || null;
+    }
+
+    const ClientTaskModel = deps.ClientTask || mongoose.models.ClientTask || ClientTask;
+    const task = await ClientTaskModel.findOne({
+      _id: id,
+      $or: [
+        { assigneeId: userId },
+        { activityLogs: { $elemMatch: { action: 'created', user: userId } } },
+      ],
+    }).select('name status clientId').lean();
+    if (!task?.clientId) return null;
+    const ClientModel = deps.Client || mongoose.models.Client || Client;
+    const client = await ClientModel.findOne({ _id: task.clientId, companyCode }).select('_id').lean();
+    return client ? task : null;
+  } catch (error) {
+    console.warn('[AI] Could not verify task receipt:', error?.message || error);
+    return null;
+  }
+}
+
+async function answerTaskCreationStatus(receipt, req, message, language, deps = {}) {
+  const task = receipt ? await verifyCreatedTaskReceipt(receipt, req, deps) : null;
+  const isEn = language === 'en' || (!language && /^(did|is|was)\b/i.test(String(message || '').trim()));
+  const title = String(task?.title || task?.name || receipt?.title || 'task').slice(0, 200);
+  const status = task?.overallStatus || task?.status || 'pending';
+  const reply = task
+    ? (isEn ? `Yes, “${title}” was created successfully. Current status: ${status}.` : `Haan, “${title}” task ban gaya hai. Abhi status: ${status}.`)
+    : (isEn ? 'I could not verify the last task for this chat, so I have not created anything new. Please check Task Management.' : 'Is chat ka pichhla task verify nahi ho paya, isliye maine koi naya task create nahi kiya. Task Management mein check karein.');
+  return {
+    success: true,
+    status: 'open',
+    field: 'task_creation_status',
+    reply,
+    speech: reply,
+    speakText: reply,
+    draft: null,
+    chips: [],
+    taskUpdated: false,
+    language: isEn ? 'en' : 'hinglish',
+    meta: { model: 'local', agentic: false, verifiedTask: Boolean(task) },
+  };
+}
+
 function getCachedTenantMeta(key) {
   const entry = tenantMetaCache.get(key);
   if (entry && (Date.now() - entry.ts < TENANT_CACHE_TTL_MS)) {
@@ -3847,6 +3929,7 @@ async function parseTaskRequest({
   draft = {},
   pick = null,
   action = null,
+  lastCreatedTask = null,
 }, deps = {}) {
   const reqUser = req?.user;
   const isPrivileged = reqUser && (
@@ -3866,6 +3949,10 @@ async function parseTaskRequest({
       draft: null,
       chips: [],
     };
+  }
+
+  if (!action && !pick && isTaskCreationStatusQuery(message)) {
+    return answerTaskCreationStatus(lastCreatedTask, req, message, language || draft?.language, deps);
   }
 
   const now = deps.now instanceof Date ? deps.now : new Date();
@@ -6488,7 +6575,7 @@ const lastAskedField = currentDraft.asked.length > 0
 
   const rawMessage = typeof message === 'string' ? message.trim() : '';
   const trimmedMessage = rawMessage ? normalizeTranscript(rawMessage) : '';
-  const isExplicitAssignCommand = /(?:assign\s+to|kisi\s+aur\s+ko|others?\s+ko|(?:ko|को|ke\s+liye|के\s+लिए)\s+(?:task\s+|टास्क\s+)?assign(?:\s+(?:karo|kardo|kar\s*do|karna|करो|कर\s*दो))?|assign\s+(?:karo|kardo|kar\s*do|करो|कर\s*दो)\s+.+)/iu.test(trimmedMessage);
+  const isExplicitAssignCommand = hasExplicitAssignPhrase(trimmedMessage);
   const detectedIntent = trimmedMessage ? detectUserIntent(trimmedMessage) : null;
   const isDraftInProgress = Boolean(
     currentDraft.pendingToolCall ||
@@ -6497,6 +6584,11 @@ const lastAskedField = currentDraft.asked.length > 0
     (currentDraft.client && String(currentDraft.client).trim()) ||
     (Array.isArray(currentDraft.asked) && currentDraft.asked.length > 0)
   );
+  const approvedPhraseRule = !isDraftInProgress && trimmedMessage
+    ? await findApprovedPhraseRule(trimmedMessage)
+    : null;
+  const isPendingToolConfirmationTurn = Boolean(draft?.pendingToolCall?.name) &&
+    /^(?:yes|yeah|yep|ok(?:ay)?|confirm|save|create|do it|go ahead|haan|han|ha|theek(?: hai)?|kar do|kardo|bana do|bana dijiye|add kr do isko|add kar do isko|create kr do|create kar do|haan bana do|yes do it)[.!\s]*$/iu.test(trimmedMessage);
 
   const explicitLang = (language && language !== 'auto') ? language : null;
   const uidLangKey = reqUser?._id || reqUser?.id ? String(reqUser._id || reqUser.id) : null;
@@ -6638,6 +6730,13 @@ const lastAskedField = currentDraft.asked.length > 0
     !actionHandled &&
     !action &&
     !pick &&
+    !isChitChatOrGreeting(trimmedMessage) &&
+    // Explicit assignment wording is parsed locally so Groq cannot downgrade it to self-task.
+    !isExplicitAssignCommand &&
+    !approvedPhraseRule &&
+    // Resolve follow-up answers against the current structured draft first.
+    // In particular, short date/time replies must not be treated as new chat.
+    (!isDraftInProgress || isPendingToolConfirmationTurn) &&
     Boolean(trimmedMessage) &&
     deps.useAgenticOrchestrator !== false &&
     lastAskedField !== 'attachments' &&
@@ -6649,7 +6748,7 @@ const lastAskedField = currentDraft.asked.length > 0
       const agentResult = await runPortalAgentTurn({
         message: trimmedMessage,
         req,
-        currentDraft,
+        currentDraft: isDraftInProgress ? currentDraft : null,
         history: Array.isArray(req?.body?.history) ? req.body.history : currentDraft?.history,
         userLang,
         now,
@@ -6883,12 +6982,22 @@ const lastAskedField = currentDraft.asked.length > 0
     };
   }
 
-  const detectedIntentResult = detectIntent({
+  let detectedIntentResult = detectIntent({
     message: trimmedMessage,
     draft: currentDraft,
     canAssignOthers,
     accessibleProjects,
   });
+  if (approvedPhraseRule && !isDraftInProgress) {
+    detectedIntentResult = {
+      ...detectedIntentResult,
+      intent: approvedPhraseRule.intent,
+      isSupported: true,
+      isExplicit: true,
+      isAmbiguous: false,
+      reason: 'superadmin_approved_phrase_rule',
+    };
+  }
 
   // Typo-heavy update fallback: allow Groq LLM inside handleCrmUpdate to rescue natural/misspelled mutations
   if (!actionHandled && !isDraftInProgress && trimmedMessage && !isActionOrCreationCommand(trimmedMessage) && !isCrmTaskUpdate(trimmedMessage) && !isCrmQuery(trimmedMessage) && /\b(?:done|cmpltd|khtm|khatam|ho\s*gya|hogaya|stts|status|priority|prio|update|udpate|chaneg|chnage|krdo|kar\s*do|kr\s*de|kardo)\b/i.test(trimmedMessage)) {
@@ -7993,22 +8102,29 @@ const lastAskedField = currentDraft.asked.length > 0
     currentDraft.intent = 'create_client_plan';
   }
 
-  // Permission enforcement: if user cannot assign others, force to self_task
+  // Permission enforcement: never silently change an assignment request into
+  // a personal task. The user must explicitly choose a permitted alternative.
   const requestsPersonalTaskAssignment = currentDraft.intent === 'self_task' && !actionHandled && !isDraftInProgress && isExplicitAssignCommand;
   if (!canAssignOthers && (currentDraft.taskFor === 'others' || currentDraft.intent === 'task_assigned_user' || requestsPersonalTaskAssignment) && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_project') {
-    currentDraft.taskFor = 'self';
-    currentDraft.wantsOthers = false;
-    currentDraft.intent = 'self_task';
-    currentDraft.assigneeName = null;
-    currentDraft.assigneeId = null;
-    currentDraft.assigneeLabel = null;
-    currentDraft.assignees = [];
-    currentDraft.assignedUsers = [];
-    currentDraft.pendingAssigneeNames = [];
-    currentDraft.assigneeLedger = [];
-    notices.push(userLang === 'en'
-      ? 'You don’t have permission to assign tasks to others. This draft is for a personal task.'
-      : 'Aapko dusron ko task assign karne ki permission nahi hai, isliye ye draft personal task ke liye hai.');
+    const denial = userLang === 'en'
+      ? 'You do not have permission to assign tasks to other people. I have not created or changed any task. You can ask an administrator for access, or explicitly request a personal task.'
+      : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya. Access ke liye administrator se baat karein, ya personal task explicitly maangein.';
+    return {
+      success: true,
+      status: 'needs_input',
+      field: 'intent',
+      reply: denial,
+      speech: denial,
+      speakText: denial,
+      speakTextHi: userLang === 'en' ? null : denial,
+      draft: null,
+      chips: [],
+      notices: [],
+      canAssignOthers,
+      language: userLang,
+      intent: { type: 'permission_denied' },
+      meta: { model: modelName },
+    };
   }
 
   // -------------------------------------------------------------
@@ -8612,7 +8728,7 @@ const lastAskedField = currentDraft.asked.length > 0
       }
     } else if (mentionedNames && mentionedNames.length > 0 && canAssignOthers && currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan') {
       const isAnsweringOtherSlot = lastAskedField && lastAskedField !== 'assignee' && lastAskedField !== 'welcome';
-      if (!isAnsweringOtherSlot) {
+      if (!isAnsweringOtherSlot || isExplicitAssignCommand) {
         currentDraft.assigneeLedger = mergeIntoLedger(currentDraft.assigneeLedger, mentionedNames);
         syncAssigneeLedgerDerivedFields(currentDraft);
         if (currentDraft.intent !== 'task_project') {
@@ -10171,6 +10287,18 @@ const lastAskedField = currentDraft.asked.length > 0
       ? (labels.length === 2 ? `${labels[0]} and ${labels[1]}` : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`)
       : (labels.length === 2 ? `${labels[0]} aur ${labels[1]}` : `${labels.slice(0, -1).join(', ')} aur ${labels[labels.length - 1]}`);
 
+    const englishLabelMap = {
+      project: 'Project',
+      naam: 'Title',
+      description: 'Description',
+      priority: 'Priority',
+      status: 'Status',
+      'due date': 'Due date',
+      assignee: 'Assignee',
+      reminder: 'Reminder',
+      checkpoints: 'Checkpoints',
+    };
+
     const hindiLabelMap = {
       project: 'प्रोजेक्ट',
       naam: 'नाम',
@@ -10183,18 +10311,18 @@ const lastAskedField = currentDraft.asked.length > 0
       checkpoints: 'चेकपॉइंट्स',
     };
 
+    const formatEnglishSummaryLines = () => newlyExtracted.map((item) => {
+      const lbl = englishLabelMap[item.label] || (item.label.charAt(0).toUpperCase() + item.label.slice(1));
+      const cleanDisplay = transliterateDevanagariToHinglish(String(item.display || ''));
+      return `• **${lbl}**: ${cleanDisplay}`;
+    }).join('\n');
+
     if (isEnUser) {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = item.label === 'naam' ? 'Title' : (item.label.charAt(0).toUpperCase() + item.label.slice(1));
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Got it! I have noted the details:\n${summaryLines}\n\n`;
       speechPrefix = `Got it! Noted ${joinedLabels}. `;
     } else {
-      const summaryLines = newlyExtracted.map((item) => {
-        const lbl = hindiLabelMap[item.label] || item.label;
-        return `• **${lbl}**: ${item.display}`;
-      }).join('\n');
+      const summaryLines = formatEnglishSummaryLines();
       ackPrefix = `Samajh gaya! Maine ye details note kar li hain:\n${summaryLines}\n\n`;
       const speechLabels = newlyExtracted.map((item) => hindiLabelMap[item.label] || item.label);
       const joinedSpeechLabels = speechLabels.length === 2
@@ -10545,23 +10673,36 @@ const lastAskedField = currentDraft.asked.length > 0
 
     if (wantsAssignee) {
       if (!canAssignOthers && currentDraft.intent !== 'create_project' && currentDraft.intent !== 'create_client' && currentDraft.intent !== 'create_client_plan' && currentDraft.intent !== 'create_client') {
-        currentDraft.taskFor = 'self';
-        currentDraft.wantsOthers = false;
-        currentDraft.intent = 'self_task';
-        currentDraft.assigneeName = null;
-        currentDraft.assigneeId = null;
-        currentDraft.assigneeLabel = null;
-        currentDraft.assignees = [];
-        currentDraft.assignedUsers = [];
-        currentDraft.pendingAssigneeNames = [];
-        currentDraft.assigneeLedger = [];
-        notices.push('Aapko dusron ko task assign karne ki permission nahi hai, isliye ye aapke liye banaunga.');
+        const denial = userLang === 'en'
+          ? 'You do not have permission to assign tasks to other people. I have not created or changed any task. You can ask an administrator for access, or explicitly request a personal task.'
+          : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya. Access ke liye administrator se baat karein, ya personal task explicitly maangein.';
+        return {
+          success: true,
+          status: 'needs_input',
+          field: 'intent',
+          reply: denial,
+          speech: denial,
+          speakText: denial,
+          speakTextHi: userLang === 'en' ? null : denial,
+          draft: null,
+          chips: [],
+          notices: [],
+          canAssignOthers,
+          language: userLang,
+          intent: { type: 'permission_denied' },
+          meta: { model: modelName },
+        };
       } else {
         if (!Array.isArray(currentDraft.assigneeLedger) || currentDraft.assigneeLedger.length === 0) {
+          const pendingNames = Array.isArray(currentDraft.pendingAssigneeNames)
+            ? currentDraft.pendingAssigneeNames.filter(Boolean)
+            : [];
           const rawName = currentDraft.assigneeName || currentDraft.assigneeLabel;
-          if (rawName) {
-            const multi = extractMultipleAssignees(rawName);
-            const names = multi.names && multi.names.length > 0 ? multi.names : [rawName];
+          if (pendingNames.length > 0 || rawName) {
+            const multi = rawName ? extractMultipleAssignees(rawName) : { names: [] };
+            const names = pendingNames.length > 0
+              ? Array.from(new Set([...pendingNames, ...(multi.names || [])]))
+              : (multi.names && multi.names.length > 0 ? multi.names : [rawName]);
             currentDraft.assigneeLedger = createLedger(names);
             if (currentDraft.assigneeId) {
               updateLedgerWithPick(currentDraft, {
@@ -12293,6 +12434,73 @@ const lastAskedField = currentDraft.asked.length > 0
     (currentDraft.assigneeId || (Array.isArray(currentDraft.assignedUsers) && currentDraft.assignedUsers.length > 0)) &&
     currentDraft.taskFor === 'others'
   );
+  const requiresTeamAssignee = Boolean(
+    currentDraft.intent === 'task_assigned_user' ||
+    currentDraft.taskFor === 'others' ||
+    currentDraft.wantsOthers
+  ) && !['task_project', 'create_project', 'create_client', 'create_client_plan', 'create_client_task'].includes(currentDraft.intent);
+
+  // Guard: NEVER silently downgrade an assigned-task draft into a Personal/Self task if assignee was not resolved
+  if (requiresTeamAssignee && !isFinalOthers) {
+    if (!canAssignOthers) {
+      const denial = userLang === 'en'
+        ? 'You do not have permission to assign tasks to other people. I have not created or changed any task.'
+        : 'Aapko dusre logon ko task assign karne ki permission nahi hai. Maine koi task create ya change nahi kiya.';
+      return {
+        success: true,
+        status: 'needs_input',
+        field: 'intent',
+        reply: denial,
+        speech: denial,
+        speakText: denial,
+        speakTextHi: userLang === 'en' ? null : denial,
+        language: userLang,
+        draft: null,
+        chips: [],
+        candidates: [],
+        notices,
+        canAssignOthers,
+        meta: { model: modelName },
+      };
+    }
+
+    currentDraft.intent = 'task_assigned_user';
+    currentDraft.taskFor = 'others';
+    currentDraft.wantsOthers = true;
+    currentDraft.lastAskedField = 'assignee';
+    if (!currentDraft.asked.includes('assignee')) currentDraft.asked.push('assignee');
+
+    const askAssigneeReply = userLang === 'en'
+      ? 'Who should this task be assigned to? Please select a team member or enter their full name:'
+      : 'Task kisse assign karna hai? Kripya team member chunein ya poora naam batayein:';
+    const assigneeChips = buildChips('task_assigned_user', 'assignee', {
+      ...deps,
+      companyUsers,
+      draft: currentDraft,
+      memberPage: currentDraft.memberPage || 0,
+    });
+    return {
+      success: true,
+      status: 'needs_input',
+      field: 'assignee',
+      reply: askAssigneeReply,
+      speech: askAssigneeReply,
+      speakText: askAssigneeReply,
+      speakTextHi: userLang === 'en' ? null : 'Task किसे assign करना है? कृपया team member चुनें या पूरा नाम बताएं:',
+      language: userLang,
+      draft: currentDraft,
+      missing: ['assigneeId'],
+      chips: assigneeChips,
+      candidates: [],
+      notices,
+      canAssignOthers,
+      progress: { done: 5, total: 6 },
+      payload: null,
+      preview: null,
+      intent: detectedIntent ? { type: detectedIntent.type, field: detectedIntent.field } : null,
+      meta: { model: modelName },
+    };
+  }
   const taskFor = currentDraft.intent === 'task_project' ? 'project' : (isFinalOthers ? 'others' : 'self');
 
   let payload;
@@ -12712,7 +12920,7 @@ const lastAskedField = currentDraft.asked.length > 0
     success: true,
     status: 'ready',
     field: 'ready',
-    reply: finalReply,
+    reply: transliterateDevanagariToHinglish(finalReply),
     speech: finalSpeech,
     speakText: finalReply ? finalReply.split('\n')[0] : (userLang === 'en' ? 'Draft is ready.' : 'Draft taiyar hai.'),
     speakTextHi: userLang === 'en' ? null : (currentDraft.intent === 'create_client' ? `Client "${currentDraft.client}" का Draft तैयार है। क्या मैं create कर दूं?` : (finalSpeech || 'Draft तैयार है।')),
@@ -12733,6 +12941,8 @@ const lastAskedField = currentDraft.asked.length > 0
 
 module.exports = {
   parseTaskRequest,
+  isTaskCreationStatusQuery,
+  verifyCreatedTaskReceipt,
   parseProjectStatusChange,
   formatHumanIstDate,
   formatAssigneeLabel,

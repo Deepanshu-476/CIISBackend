@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const taskController = require('../controllers/taskController');
+const performanceTaskReviewController = require('../controllers/performanceTaskReviewController');
 const { protect } = require('../../middleware/authMiddleware'); 
 const upload = require('../../utils/multer'); 
 const { uploadRemarkImage } = require('../middlewares/uploadMiddleware');
@@ -40,6 +41,7 @@ router.delete('/:taskId', protect, taskController.deleteTask);
 router.patch('/:taskId/status', protect, taskController.updateStatus);
 router.patch('/:taskId/quick-status', protect, taskController.quickStatusUpdate);
 router.patch('/:taskId/creator-status', protect, taskController.updateCreatorStatus);
+router.patch('/:taskId/performance-review', protect, performanceTaskReviewController.submitReview);
 
 
 router.post('/:taskId/remarks', protect, uploadRemarkImage, taskController.addRemark);

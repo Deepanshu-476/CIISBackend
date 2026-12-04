@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 
 const { parseTaskRequest } = require('../services/ai/taskAgentService');
-const { buildPortalAgentContext, formatToolsForGroq } = require('../services/ai/agentOrchestrator');
+const { buildPortalAgentContext, formatToolsForGroq, runPortalAgentTurn } = require('../services/ai/agentOrchestrator');
 const { getAvailableTools, executeTool } = require('../mcp/tools');
 
 describe('Agentic Tool-Calling Orchestrator', () => {
@@ -44,6 +44,30 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.ok(adminTools.includes('create_client_plan'));
     assert.ok(adminTools.includes('get_attendance_summary'));
     assert.ok(!adminTools.includes('preview_task'));
+  });
+
+  it('preserves an active structured draft when Groq replies without a tool call', async () => {
+    const activeDraft = {
+      intent: 'task_assigned_user',
+      title: 'Report testing',
+      taskFor: 'others',
+      assigneeName: 'Vansh',
+      asked: ['title', 'assignee', 'dueDateTime'],
+      lastAskedField: 'dueDateTime',
+    };
+    const result = await runPortalAgentTurn({
+      message: 'आज शाम 7 बजे',
+      req: adminReq,
+      currentDraft: activeDraft,
+      userLang: 'hinglish',
+      deps: {
+        callGroqChatFn: async () => ({ content: 'Got it.', toolCalls: [] }),
+      },
+    });
+
+    assert.equal(result.draft, activeDraft);
+    assert.equal(result.field, 'dueDateTime');
+    assert.equal(result.draft.assigneeName, 'Vansh');
   });
 
   it('returns Preview Card from tool call, confirms on "add kr do isko", and starts fresh on "bna do task ek or new"', async () => {
@@ -247,7 +271,7 @@ describe('Agentic Tool-Calling Orchestrator', () => {
           id: 'call_p1',
           function: {
             name: 'create_personal_task',
-            arguments: JSON.stringify({ title: 'Review Docs', confirmed: false }),
+            arguments: JSON.stringify({ title: 'Review Docs', description: 'Review all pending docs', confirmed: false }),
           },
         }],
         usage: { total_tokens: 420 },
@@ -291,37 +315,39 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     let seenSystemPrompt = '';
     let seenToolNames = [];
 
-    const res = await parseTaskRequest({
+    const res = await runPortalAgentTurn({
       req: adminReq,
       message: 'एक task बनाओ वो task Vansh test को assign करो',
-    }, {
-      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
-      companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
-      accessibleProjects: [{ _id: 'p1', projectName: 'Portal Rebuild' }],
-      accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
-      callGroqChatFn: async ({ messages, tools }) => {
-        seenSystemPrompt = messages[0].content;
-        seenToolNames = tools.map(t => t.function.name);
-        return {
-          content: '',
-          toolCalls: [{
-            id: 'call_assign_direct',
-            function: {
-              name: 'assign_task',
-              arguments: JSON.stringify({
-                title: 'Checking task',
-                assigneeNameOrEmail: 'Vansh Test',
-                confirmed: false,
-              }),
-            },
-          }],
-        };
+      deps: {
+        getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+        companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
+        accessibleProjects: [{ _id: 'p1', projectName: 'Portal Rebuild' }],
+        accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
+        callGroqChatFn: async ({ messages, tools }) => {
+          seenSystemPrompt = messages[0].content;
+          seenToolNames = tools.map(t => t.function.name);
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_assign_direct',
+              function: {
+                name: 'assign_task',
+                arguments: JSON.stringify({
+                  title: 'Checking task',
+                  description: 'Check portal tasks',
+                  assigneeNameOrEmail: 'Vansh Test',
+                  confirmed: false,
+                }),
+              },
+            }],
+          };
+        },
+        executeToolFn: async (_name, args) => ({
+          requiresConfirmation: true,
+          previewCard: 'Preview',
+          taskData: { ...args, confirmed: true },
+        }),
       },
-      executeToolFn: async (_name, args) => ({
-        requiresConfirmation: true,
-        previewCard: 'Preview',
-        taskData: { ...args, confirmed: true },
-      }),
     });
 
     assert.match(seenSystemPrompt, /Team Members: Vansh Test/);
@@ -330,5 +356,94 @@ describe('Agentic Tool-Calling Orchestrator', () => {
     assert.ok(!seenToolNames.includes('export_portal_report'));
     assert.equal(res.status, 'ready');
     assert.equal(res.preview.assigneeLabel, 'Vansh Test');
+  });
+
+  it('enforces mandatory Description server-side when tool call omits description and prunes personal task context', async () => {
+    let seenSystemPrompt = '';
+    let seenToolNames = [];
+    const res = await runPortalAgentTurn({
+      req: adminReq,
+      message: 'Create personal task, task name, testing of portal',
+      deps: {
+        getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+        companyUsers: [{ _id: 'v1', name: 'Vansh Test' }],
+        accessibleProjects: [{ _id: 'p1', projectName: 'Bugs & Whiteboard' }],
+        accessibleClients: [{ _id: 'c1', client: 'Bloom and Blush' }],
+        callGroqChatFn: async ({ messages, tools }) => {
+          seenSystemPrompt = messages[0].content;
+          seenToolNames = tools.map(t => t.function.name);
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_preview_only_title',
+              function: {
+                name: 'create_personal_task',
+                arguments: JSON.stringify({
+                  title: 'testing of portal',
+                  confirmed: false,
+                }),
+              },
+            }],
+          };
+        },
+        executeToolFn: async (_name, args) => ({
+          requiresConfirmation: true,
+          previewCard: 'Preview',
+          taskData: { ...args, confirmed: true },
+        }),
+      },
+    });
+
+    assert.match(seenSystemPrompt, /do NOT call the create tool yet/i);
+    assert.match(seenSystemPrompt, /"task name, X"/i);
+    assert.ok(!seenSystemPrompt.includes('Workspace Directory'), 'Personal task must omit workspace directory bloat');
+    assert.ok(!seenToolNames.includes('create_project'), 'Personal task must prune unrelated project creation tools');
+    assert.equal(res.status, 'needs_input');
+    assert.equal(res.field, 'description');
+    assert.equal(res.draft.title, 'testing of portal');
+    assert.equal(res.preview, undefined);
+  });
+
+  it('retains Turn 1 title in draft and resolves Turn 2 follow-up deterministically with 0 extra Groq calls', async () => {
+    let groqCalls = 0;
+    const t1 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Create personal task, task name, testing of portal.',
+      language: 'hinglish',
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return {
+          content: 'Title "testing of portal" note kar liya hai. Kripya description aur due date & time batayein.',
+          toolCalls: [],
+          usage: { total_tokens: 720 },
+        };
+      },
+    });
+
+    assert.equal(groqCalls, 1);
+    assert.equal(t1.draft?.title, 'Testing of portal');
+    assert.equal(t1.draft?.intent, 'self_task');
+
+    const t2 = await parseTaskRequest({
+      req: adminReq,
+      message: 'Description, testing, due date, aaj shaam 7 baje, Priority High, Status in Progress',
+      language: 'hinglish',
+      draft: t1.draft,
+    }, {
+      getScopeInfo: async () => ({ isOwner: false, isAdmin: true, hasAccess: true }),
+      callGroqChatFn: async () => {
+        groqCalls += 1;
+        return { content: 'Should not run LLM on structured follow-up', toolCalls: [] };
+      },
+    });
+
+    assert.equal(groqCalls, 1, 'Structured Turn 2 follow-up must spend 0 extra Groq tokens');
+    assert.equal(t2.draft.title, 'Testing of portal');
+    assert.equal(t2.draft.description, 'Testing');
+    assert.equal(t2.draft.priority, 'high');
+    assert.equal(t2.draft.status, 'in-progress');
+    assert.ok(t2.draft.dueDateTime);
   });
 });

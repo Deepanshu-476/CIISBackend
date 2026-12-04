@@ -79,6 +79,11 @@ const serializeSession = (doc) => ({
   status: doc.status || doc.result?.status || 'open',
   language: doc.language || 'en',
   entityContext: doc.entityContext || null,
+  lastCreatedTask: doc.lastCreatedTask?.id && doc.lastCreatedTask?.taskType ? {
+    id: String(doc.lastCreatedTask.id),
+    taskType: doc.lastCreatedTask.taskType,
+    ...(doc.lastCreatedTask.title ? { title: String(doc.lastCreatedTask.title).slice(0, 200) } : {}),
+  } : null,
 });
 
 exports.listSessions = async (req, res) => {
@@ -141,6 +146,16 @@ exports.upsertSession = async (req, res) => {
     const status = String(req.body?.status || result?.status || 'open').trim().slice(0, 64) || 'open';
     const language = String(req.body?.language || 'en').trim().slice(0, 16) || 'en';
     const entityContext = req.body?.entityContext !== undefined ? sanitizeJsonValue(req.body.entityContext) : null;
+    const rawReceipt = req.body?.lastCreatedTask;
+    const lastCreatedTask = rawReceipt && typeof rawReceipt === 'object' &&
+      mongoose.Types.ObjectId.isValid(String(rawReceipt.id || '')) &&
+      ['task', 'project_task', 'client_task'].includes(rawReceipt.taskType)
+      ? {
+        id: String(rawReceipt.id),
+        taskType: rawReceipt.taskType,
+        ...(typeof rawReceipt.title === 'string' ? { title: rawReceipt.title.trim().slice(0, 200) } : {}),
+      }
+      : null;
 
     const saved = await AiChatSession.findOneAndUpdate(
       { user: userId, sessionId },
@@ -156,6 +171,7 @@ exports.upsertSession = async (req, res) => {
           status,
           language,
           entityContext,
+          lastCreatedTask,
         },
         $setOnInsert: { user: userId, sessionId },
       },

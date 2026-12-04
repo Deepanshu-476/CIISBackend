@@ -62,6 +62,11 @@ const aiChatSessionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: null,
     },
+    lastCreatedTask: {
+      id: { type: String, trim: true, maxlength: 64 },
+      taskType: { type: String, enum: ['task', 'project_task', 'client_task'] },
+      title: { type: String, trim: true, maxlength: 200 },
+    },
   },
   {
     timestamps: true,

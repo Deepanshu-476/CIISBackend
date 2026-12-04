@@ -486,30 +486,51 @@ exports.createExtensionRequest = async (req, res) => {
       status: 'pending',
     });
 
-    const approverIds = await resolveCompanyApproverUserIds({
+    const companyApproverIds = await resolveCompanyApproverUserIds({
       companyId: target.company,
       companyCode: target.companyCode,
       excludeUserId: userId,
     });
+    // Project managers hear about requests on their own project too. They get a link to the
+    // project page: they may not have Company All Task access, and that link would show them 403.
+    const projectManagerIds = (entityType === 'project' || entityType === 'project_task') && target.doc
+      ? [...new Set([...(target.doc.managers || []).map(normalizeId), normalizeId(target.doc.createdBy)])]
+          .filter((id) => id && id !== userId && !companyApproverIds.includes(id))
+      : [];
 
-    if (approverIds.length) {
-      const itemLabel = entityType === 'project' ? `project "${target.title}"` : `"${target.title}"`;
+    const itemLabel = entityType === 'project' ? `project "${target.title}"` : `"${target.title}"`;
+    const baseNotification = {
+      type: 'extension_request_created',
+      title: 'Date extension requested',
+      message: `${req.user?.name || 'An employee'} asked to extend ${itemLabel} by ${dueChoice.extraDays} day${dueChoice.extraDays === 1 ? '' : 's'}`,
+      actor: userId,
+      company: target.company,
+      priority: 'medium',
+    };
+    const baseData = {
+      extensionRequestId: requestDoc._id,
+      entityType,
+      taskId: target.taskId,
+      projectId: target.projectId,
+    };
+
+    if (companyApproverIds.length) {
+      const approverPath = '/ciisUser/company-all-task?tab=extension-requests';
       notifyDirectUsers({
-        userIds: approverIds,
-        targetPath: '/ciisUser/company-all-task?tab=extension-requests',
-        type: 'extension_request_created',
-        title: 'Date extension requested',
-        message: `${req.user?.name || 'An employee'} asked to extend ${itemLabel} by ${dueChoice.extraDays} day${dueChoice.extraDays === 1 ? '' : 's'}`,
-        actor: userId,
-        company: target.company,
-        data: {
-          extensionRequestId: requestDoc._id,
-          entityType,
-          taskId: target.taskId,
-          projectId: target.projectId,
-          targetPath: '/ciisUser/company-all-task?tab=extension-requests',
-        },
-        priority: 'medium',
+        ...baseNotification,
+        userIds: companyApproverIds,
+        targetPath: approverPath,
+        data: { ...baseData, targetPath: approverPath },
+      }).catch((err) => console.error('Extension notification error:', err.message));
+    }
+
+    if (projectManagerIds.length && target.projectId) {
+      const projectPath = `/ciisUser/project/${target.projectId}`;
+      notifyDirectUsers({
+        ...baseNotification,
+        userIds: projectManagerIds,
+        targetPath: projectPath,
+        data: { ...baseData, targetPath: projectPath },
       }).catch((err) => console.error('Extension notification error:', err.message));
     }
 
@@ -875,19 +896,51 @@ exports.decideExtensionRequest = async (req, res) => {
     }
 
     const actorId = normalizeId(req.user?._id || req.user?.id);
-    requestDoc.status = approve ? 'approved' : 'rejected';
+    const decidedAt = new Date();
+    // Claim the request atomically: if two approvers click at the same time, only one wins.
+    const claimed = await ExtensionRequest.findOneAndUpdate(
+      { _id: requestDoc._id, status: 'pending' },
+      {
+        $set: {
+          status: approve ? 'approved' : 'rejected',
+          decidedBy: actorId,
+          decidedAt,
+          decisionNote,
+          approvedDueDate: approve ? finalDueDate : null,
+        },
+      },
+      { new: true }
+    );
+    if (!claimed) {
+      return res.status(409).json({ success: false, message: 'This extension request has already been decided.' });
+    }
+    requestDoc.status = claimed.status;
     requestDoc.decidedBy = actorId;
-    requestDoc.decidedAt = new Date();
+    requestDoc.decidedAt = decidedAt;
     requestDoc.decisionNote = decisionNote;
-    requestDoc.approvedDueDate = approve ? finalDueDate : null;
+    requestDoc.approvedDueDate = claimed.approvedDueDate;
 
     let targetPath = requestDoc.entityType === 'project' || requestDoc.entityType === 'project_task'
       ? `/ciisUser/project/${requestDoc.projectId}`
       : '/ciisUser/task-management';
 
     if (approve) {
-      const outcome = await applyApprovedDueDateToTarget(requestDoc, finalDueDate, req.user);
+      let outcome;
+      try {
+        outcome = await applyApprovedDueDateToTarget(requestDoc, finalDueDate, req.user);
+      } catch (applyErr) {
+        await ExtensionRequest.updateOne(
+          { _id: requestDoc._id },
+          { $set: { status: 'pending', decidedBy: null, decidedAt: null, decisionNote: '', approvedDueDate: null } }
+        );
+        throw applyErr;
+      }
       if (outcome.missing) {
+        // The task/project is gone: put the request back so it isn't shown as approved.
+        await ExtensionRequest.updateOne(
+          { _id: requestDoc._id },
+          { $set: { status: 'pending', decidedBy: null, decidedAt: null, decisionNote: '', approvedDueDate: null } }
+        );
         return res.status(404).json({ success: false, message: outcome.missing });
       }
       if (outcome.targetPath) targetPath = outcome.targetPath;
@@ -910,8 +963,6 @@ exports.decideExtensionRequest = async (req, res) => {
         await project.save();
       }
     }
-
-    await requestDoc.save();
 
     const requesterId = normalizeId(requestDoc.requestedBy);
     if (requesterId && requesterId !== actorId) {

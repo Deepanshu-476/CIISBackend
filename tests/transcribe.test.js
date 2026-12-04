@@ -443,4 +443,10 @@ describe('Groq Whisper Transcription Suite', () => {
     const safeNormal = repairTranscriptEntities('task pending hai status completed kardo', ['Vansh Test']);
     assert.equal(safeNormal, 'task pending hai status completed kardo');
   });
+
+  it('15. Repairs common Hinglish spoken time mishears like Aasham Satpriji -> aaj shaam 7 baje', () => {
+    const { sanitizeTranscript } = require('../services/ai/transcribeService');
+    const fixedTime = sanitizeTranscript('Description, testing, due date, Aasham Satpriji, Priority High');
+    assert.equal(fixedTime, 'Description, testing, due date, aaj shaam 7 baje, Priority High');
+  });
 });

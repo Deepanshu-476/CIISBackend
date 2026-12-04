@@ -35,6 +35,7 @@ const {
   toValidDate,
 } = require('../utils/taskRecurrence');
 const { normalizeTaskReminderSettings } = require('../utils/taskReminderSettings');
+const { requireEffortSize, normalizeEffortSize } = require('../utils/taskEffort');
 const {
   generateRecurringOccurrences,
 } = require('../cron/recurringTasks');
@@ -424,9 +425,9 @@ const getTaskStatusEvents = (task, userId) => {
     const hasMultipleWorkers = task.statusByUser?.length > 1;
     return task.statusHistory.filter(entry => !hasMultipleWorkers || entry.changedByType === 'system' ||
       normalizeId(entry.changedBy) === String(userId)).map(entry => ({
-      status: entry.status,
-      at: entry.changedAt || entry.createdAt || entry.updatedAt
-    }));
+        status: entry.status,
+        at: entry.changedAt || entry.createdAt || entry.updatedAt
+      }));
   }
 
   const logs = Array.isArray(task.activityLogs) ? task.activityLogs : [];
@@ -478,15 +479,19 @@ const calculateTaskWork = (task, workWindow, range, userId) => {
     if (started) sessions.push({ start: started, end: windowEnd });
   }
 
-  let intervals = sessions
+  const rawIntervals = sessions
     .flatMap(session => workWindow.intervals.map(window => getClippedInterval(
       session.start, session.end, window.start, window.end
     )))
     .filter(Boolean);
+  const grossSeconds = getMergedIntervalSeconds(rawIntervals);
+  let intervals = rawIntervals;
   if (intervals.length && workWindow.breaks.length) {
     intervals = subtractBreakIntervals(intervals, workWindow.breaks);
   }
-  return { seconds: getMergedIntervalSeconds(intervals), intervals };
+  const netSeconds = getMergedIntervalSeconds(intervals);
+  const breakDeductedSeconds = Math.max(0, grossSeconds - netSeconds);
+  return { seconds: netSeconds, breakDeductedSeconds, intervals };
 };
 
 const getUserWorkWindow = async (userId, query, companyCode = '') => {
@@ -513,7 +518,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       { createdAt: { $gte: searchStart, $lte: searchEnd } },
       { updatedAt: { $gte: searchStart, $lte: searchEnd } }
     ]
-  }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
+  }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
 
   let attendance = pickBestAttendanceRecord(attendanceCandidates, requestedDateKey);
 
@@ -543,7 +548,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
           }
         }
       ]
-    }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
+    }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
 
     attendance = pickBestAttendanceRecord(nearbyAttendance, requestedDateKey);
   }
@@ -554,7 +559,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       user: userQuery,
       ...(attendanceCompanyCode ? { companyCode: buildExactCompanyCodeFilter(attendanceCompanyCode) } : {}),
       isClockedIn: true
-    }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1 }).lean();
+    }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1 }).lean();
   }
 
   // Aggregate one attendance interval per India calendar day. Earlier code
@@ -586,11 +591,14 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
   const start = intervals[0]?.start || clockIn;
   const end = intervals[intervals.length - 1]?.end || rawClockOut;
 
+  const breaks = breakIntervals([...byDay.values()], now);
+  const totalBreakSeconds = getMergedIntervalSeconds(breaks);
+
   return {
     start,
     end,
     intervals,
-    breaks: breakIntervals([...byDay.values()], now),
+    breaks,
     attendance,
     summary: {
       hasAttendance: Boolean(attendance),
@@ -598,7 +606,9 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       clockOut: rawClockOut,
       isClockedIn: Boolean(attendance?.isClockedIn),
       totalClockedSeconds: totalSeconds,
-      totalClockedLabel: secondsToDurationLabel(totalSeconds)
+      totalClockedLabel: secondsToDurationLabel(totalSeconds),
+      totalBreakSeconds,
+      totalBreakMinutes: Math.round(totalBreakSeconds / 60),
     }
   };
 };
@@ -1191,6 +1201,8 @@ const fetchAssignedClientTaskList = async (req, { lightweight = false } = {}) =>
       completed: t.completed,
       status,
       priority: (t.priority || 'Medium').toLowerCase(),
+      effortSize: t.effortSize || null,
+      qualityReviews: Array.isArray(t.qualityReviews) ? t.qualityReviews : [],
       clientName: t.clientId?.client || t.clientId?.name || clientNames.get(String(t.clientId)) || 'Unknown Client',
       clientId: t.clientId,
       files: t.files || [],
@@ -1246,6 +1258,8 @@ const fetchAssignedProjectTaskList = async (req) => {
         dueDate: task.dueDate,
         dueDateTime: task.dueDate,
         priority: String(task.priority || 'medium').toLowerCase(),
+        effortSize: task.effortSize || null,
+        qualityReviews: Array.isArray(task.qualityReviews) ? task.qualityReviews : [],
         status,
         userStatus: status,
         assignedTo: task.assignedTo,
@@ -1291,7 +1305,7 @@ const fetchPersonalTaskStatsList = async (req) => {
     taskFor: 'self',
     isActive: true
   })
-    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
+    .select('title description priority effortSize qualityReviews dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
     .lean();
 
   return tasks.map(t => ({
@@ -1321,7 +1335,7 @@ const fetchAssignedToMeTaskStatsList = async (req) => {
       { assignedGroups: { $in: groupIds } }
     ]
   })
-    .select('title description priority dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
+    .select('title description priority effortSize qualityReviews dueDate dueDateTime createdAt updatedAt overallStatus statusByUser completedAt completionDate isRecurring repeatPattern recurringPattern repeatDays nextRecurringDate recurrenceEndDate recurrenceStoppedAt recurrenceSourceId recurrenceOccurrenceKey taskFor createdBy assignedUsers assignedGroups')
     .lean();
 
   return tasks.map(t => {
@@ -1390,18 +1404,22 @@ const fetchAssignedProjectTaskStatsList = async (req) => {
   // Only this user's tasks and only the fields counting needs.
   const projects = await Project.aggregate([
     { $match: { 'tasks.assignedTo': userObjectId } },
-    { $project: {
-      description: 1, createdAt: 1, updatedAt: 1,
-      tasks: { $map: {
-        input: { $filter: { input: '$tasks', as: 'task', cond: { $eq: ['$$task.assignedTo', userObjectId] } } },
-        as: 'task',
-        in: {
-          _id: '$$task._id', title: '$$task.title', description: '$$task.description', dueDate: '$$task.dueDate',
-          priority: '$$task.priority', status: '$$task.status', createdAt: '$$task.createdAt', updatedAt: '$$task.updatedAt',
-          completionDate: '$$task.completionDate', statusChangedAt: '$$task.statusChangedAt'
+    {
+      $project: {
+        description: 1, createdAt: 1, updatedAt: 1,
+        tasks: {
+          $map: {
+            input: { $filter: { input: '$tasks', as: 'task', cond: { $eq: ['$$task.assignedTo', userObjectId] } } },
+            as: 'task',
+            in: {
+              _id: '$$task._id', title: '$$task.title', description: '$$task.description', dueDate: '$$task.dueDate',
+              priority: '$$task.priority', status: '$$task.status', createdAt: '$$task.createdAt', updatedAt: '$$task.updatedAt',
+              completionDate: '$$task.completionDate', statusChangedAt: '$$task.statusChangedAt'
+            }
+          }
         }
-      } }
-    } }
+      }
+    }
   ]);
   const tasks = [];
 
@@ -1450,17 +1468,17 @@ const hydratePagedTaskItems = async (req, pagedTasks = []) => {
   const [taskDocs, clientTaskDocs] = await Promise.all([
     taskIds.length
       ? Task.find({ _id: { $in: taskIds } })
-          .select('-remarks -statusHistory')
-          .populate('assignedUsers', TASK_USER_POPULATE_FIELDS)
-          .populate('assignedGroups', TASK_GROUP_POPULATE_FIELDS)
-          .populate('createdBy', TASK_CREATOR_POPULATE_FIELDS)
-          .lean()
+        .select('-remarks -statusHistory')
+        .populate('assignedUsers', TASK_USER_POPULATE_FIELDS)
+        .populate('assignedGroups', TASK_GROUP_POPULATE_FIELDS)
+        .populate('createdBy', TASK_CREATOR_POPULATE_FIELDS)
+        .lean()
       : [],
     clientTaskIds.length
       ? ClientTask.find({ _id: { $in: clientTaskIds } })
-          .select('-remarks -activityLogs')
-          .populate('clientId', 'client name email company phone companyCode')
-          .lean()
+        .select('-remarks -activityLogs')
+        .populate('clientId', 'client name email company phone companyCode')
+        .lean()
       : []
   ]);
 
@@ -1692,11 +1710,11 @@ exports.getAllMyTaskViews = async (req, res) => {
       : requestedView;
     const list = view === 'all'
       ? (await Promise.all([
-          fetchPersonalTaskList(req, { lightweight: true }),
-          fetchAssignedToMeTaskList(req, { lightweight: true }),
-          fetchAssignedClientTaskList(req, { lightweight: true }),
-          fetchAssignedProjectTaskList(req)
-        ])).flat()
+        fetchPersonalTaskList(req, { lightweight: true }),
+        fetchAssignedToMeTaskList(req, { lightweight: true }),
+        fetchAssignedClientTaskList(req, { lightweight: true }),
+        fetchAssignedProjectTaskList(req)
+      ])).flat()
       : await viewLoaders[view](req);
 
     const listWithPreviews = expandRecurringTaskPreviews(list, req);
@@ -1764,11 +1782,11 @@ exports.getAllMyTaskStats = async (req, res) => {
       : requestedView;
     const list = view === 'all'
       ? (await Promise.all([
-          fetchPersonalTaskStatsList(req),
-          fetchAssignedToMeTaskStatsList(req),
-          fetchAssignedClientTaskStatsList(req),
-          fetchAssignedProjectTaskStatsList(req)
-        ])).flat()
+        fetchPersonalTaskStatsList(req),
+        fetchAssignedToMeTaskStatsList(req),
+        fetchAssignedClientTaskStatsList(req),
+        fetchAssignedProjectTaskStatsList(req)
+      ])).flat()
       : await viewLoaders[view](req);
 
     const filteredList = applyCleanListFilters(expandRecurringTaskPreviews(list, req), req);
@@ -2059,6 +2077,7 @@ const handleTaskCreation = async (req, res, isSelf) => {
   if (!companyCode) {
     return failTaskCreation(400, 'Company code is missing. Please login again.');
   }
+  const effortSize = normalizeEffortSize(req.body.effortSize) || null;
 
   if (branchId && !mongoose.Types.ObjectId.isValid(branchId)) {
     return failTaskCreation(400, 'Invalid branch selected');
@@ -2174,6 +2193,7 @@ const handleTaskCreation = async (req, res, isSelf) => {
     whatsappNumber,
     priorityDays,
     priority: priority || 'medium',
+    effortSize,
     companyCode,
     branch: branchId || null,
     assignedUsers: parsedUsers,
@@ -2295,9 +2315,9 @@ exports.updateTask = async (req, res) => {
     if (task.createdBy.toString() !== req.user._id.toString() && !allowCompanyAllEdit) return res.status(403).json({ success: false, error: 'Not authorized' });
 
     if (req.body.status && req.body.status !== 'null' && !isOverdueStatus(req.body.status) &&
-        (isOverdueStatus(task.overallStatus) ||
-          isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) &&
-        !isCompanyTaskWrite(req, task)) {
+      (isOverdueStatus(task.overallStatus) ||
+        isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) &&
+      !isCompanyTaskWrite(req, task)) {
       return res.status(409).json({ success: false, error: OVERDUE_STATUS_MESSAGE });
     }
 
@@ -2325,6 +2345,10 @@ exports.updateTask = async (req, res) => {
     fields.forEach(f => {
       if (req.body[f] !== undefined && req.body[f] !== 'null') task[f] = req.body[f];
     });
+    if (req.body.effortSize !== undefined) {
+      const effortSize = normalizeEffortSize(req.body.effortSize);
+      if (effortSize) task.effortSize = effortSize;
+    }
     const hasRecurringUpdate = ['repeatPattern', 'repeatDays', 'isRecurring', 'recurringPattern', 'recurrenceEndDate', 'repeatEndDate', 'endDate']
       .some(field => Object.prototype.hasOwnProperty.call(req.body, field));
     if (hasRecurringUpdate) {
@@ -2539,9 +2563,9 @@ exports.updateStatus = async (req, res) => {
 
     const isResumedFromHold = isOnHoldStatus(oldStatus) && normalizedStatus === 'in-progress';
     if (normalizedStatus !== 'overdue' &&
-        (isOverdueStatus(task.overallStatus) || isOverdueStatus(oldStatus) ||
-          isTaskOverdueForStatus(task.dueDateTime || task.dueDate, oldStatus, task)) &&
-        !isCompanyTaskWrite(req, task)) {
+      (isOverdueStatus(task.overallStatus) || isOverdueStatus(oldStatus) ||
+        isTaskOverdueForStatus(task.dueDateTime || task.dueDate, oldStatus, task)) &&
+      !isCompanyTaskWrite(req, task)) {
       return res.status(409).json({ success: false, error: OVERDUE_STATUS_MESSAGE });
     }
 
@@ -3930,12 +3954,15 @@ exports.getUserAllTasksPaginated = async (req, res) => {
 
     const allTasksWithWorkTime = allTasks.map(task => {
       const work = calculateTaskWork(task, workWindow, range, userId);
+      const breakDeductedSeconds = Number(work.breakDeductedSeconds || 0);
       return {
         ...task,
         trackingUserId: userId,
         workTime: {
           seconds: work.seconds,
-          label: secondsToDurationLabel(work.seconds)
+          label: secondsToDurationLabel(work.seconds),
+          breakDeductedSeconds,
+          breakDeductedMinutes: Math.round(breakDeductedSeconds / 60)
         },
         __workIntervals: work.intervals
       };
@@ -4210,7 +4237,7 @@ exports.getOverdueSummary = async (req, res) => {
       summary: {
         total: tasks.length,
         alreadyOverdue: tasks.length,
-        potentialOverdue: 0,  
+        potentialOverdue: 0,
         byPriority: {
           high: tasks.filter(t => t.priority === 'high').length,
           medium: tasks.filter(t => t.priority === 'medium').length,
@@ -4265,7 +4292,7 @@ exports.updateCreatorStatus = async (req, res) => {
     }
 
     if (isOverdueStatus(task.overallStatus) || task.statusByUser?.some(entry => isOverdueStatus(entry.status)) ||
-        isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) {
+      isTaskOverdueForStatus(task.dueDateTime || task.dueDate, task.overallStatus, task)) {
       return res.status(409).json({ success: false, error: OVERDUE_STATUS_MESSAGE });
     }
 

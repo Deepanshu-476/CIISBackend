@@ -1,10 +1,11 @@
+const { createHash } = require('node:crypto');
 const { parse } = require('csv-parse/sync');
 const mongoose = require('mongoose');
 const Task = require('../../HR-CDS/models/Task');
 const User = require('../../models/User');
 const { parseTaskCheckpoints, createActivityLog, getRequestCompanyCode } = require('../../HR-CDS/controllers/taskHelper');
-const { normalizeTaskRecurrenceFields, validateRecurrenceSettings } = require('../../HR-CDS/utils/taskRecurrence');
 const { generateRecurringOccurrences } = require('../../HR-CDS/cron/recurringTasks');
+const { getScopeInfo, isAssigneeInScope } = require('./taskScope');
 
 /**
  * Normalizes column header strings for resilient matching.
@@ -358,22 +359,64 @@ async function parseBulkTasksCsv(input, taskType = 'self', companyId = null, com
   };
 }
 
-/**
- * Creates valid tasks in batch in MongoDB, applies recurring rules,
- * emits real-time socket events, and creates activity logs.
- */
-async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskType = 'self', req = null }) {
+function invalidBulkTask(index, message) {
+  return Object.assign(new Error(`Task ${index + 1}: ${message}`), { code: 'INVALID_BULK_TASK' });
+}
+
+const normalizeAssignee = value => String(value || '').trim().toLowerCase();
+
+async function resolveBulkAssignees({ companyId, tasks, req }) {
+  const [scope, employees] = await Promise.all([
+    getScopeInfo(req),
+    User.find({ company: companyId, isActive: true, companyRole: { $not: /^client$/i } })
+      .select('_id name email').lean(),
+  ]);
+  const byId = new Map(employees.map(employee => [String(employee._id), employee]));
+  const checked = new Map();
+  return Promise.all(tasks.map(async (task, index) => {
+    const supplied = task?.assignee || {};
+    const requested = normalizeAssignee(supplied.name || supplied.email);
+    const original = byId.get(String(supplied.id));
+    const matches = employee => [employee.name, employee.email].some(value => normalizeAssignee(value) === requested);
+    const candidates = requested ? employees.filter(matches) : [];
+    const employee = original && (!requested || matches(original)) ? original : candidates.length === 1 ? candidates[0] : null;
+    if (!employee) throw invalidBulkTask(index, 'Choose an active assignee by unique company name or email.');
+    const id = String(employee._id);
+    if (!checked.has(id)) checked.set(id, isAssigneeInScope(req, scope, id));
+    if (!await checked.get(id)) throw invalidBulkTask(index, 'Assignee is outside your assignment scope.');
+    return employee._id;
+  }));
+}
+
+/** Save the import as a batch before publishing new tasks or creating recurring occurrences. */
+async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskType = 'self', importId, req = null }) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return { success: true, count: 0, tasks: [] };
   }
 
-  const createdDocs = [];
+  const digest = importId && createHash('sha256')
+    .update(JSON.stringify([companyId, createdBy, importId, taskType, tasks])).digest('hex');
+  const importTaskIds = digest ? tasks.map((_, index) => new mongoose.Types.ObjectId(
+    createHash('sha256').update(digest + ':' + index).digest('hex').slice(0, 24)
+  )) : [];
+  const findSavedImport = async () => {
+    if (!importTaskIds.length) return null;
+    const existing = await Task.find({ _id: { $in: importTaskIds }, companyCode, createdBy });
+    if (existing.length !== importTaskIds.length) return null;
+    const byId = new Map(existing.map(task => [String(task._id), task]));
+    return { success: true, count: existing.length, tasks: importTaskIds.map(id => byId.get(String(id))) };
+  };
 
-  for (const t of tasks) {
+  const saved = await findSavedImport();
+  if (saved) return saved;
+
+  const assignees = taskType === 'assigned' ? await resolveBulkAssignees({ companyId, tasks, req }) : [];
+  const payloads = tasks.map((t, index) => {
+    if (typeof t?.title !== 'string' || !t.title.trim() || typeof t.description !== 'string' || !t.description.trim()) {
+      throw invalidBulkTask(index, 'Title and description are required.');
+    }
     const safeStatus = 'pending';
-    const assignedUserIds = taskType === 'assigned' && t.assignee?.id
-      ? [t.assignee.id]
-      : [createdBy];
+    const assignedUserIds = [taskType === 'assigned' ? assignees[index] : createdBy];
 
     const statusByUser = assignedUserIds.map(uid => ({
       user: uid,
@@ -382,8 +425,9 @@ async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskT
     }));
 
     const taskPayload = {
-      title: String(t.title).trim(),
-      description: String(t.description || '').trim(),
+      ...(importTaskIds[index] ? { _id: importTaskIds[index] } : {}),
+      title: t.title.trim(),
+      description: t.description.trim(),
       startDateTime: new Date(),
       dueDateTime: t.dueDateTime || new Date(),
       priority: t.priority || 'medium',
@@ -420,7 +464,25 @@ async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskT
       }];
     }
 
-    const doc = await Task.create(taskPayload);
+    return new Task(taskPayload);
+  });
+  await Promise.all(payloads.map(task => task.validate()));
+
+  try {
+    await mongoose.connection.transaction(async session => {
+      for (const doc of payloads) {
+        await doc.save({ session });
+      }
+    });
+  } catch (error) {
+    const committed = await findSavedImport();
+    if (committed) return committed;
+    throw error;
+  }
+
+  for (const doc of payloads) {
+    doc.$session(null);
+    const assignedUserIds = doc.assignedUsers;
 
     if (doc.isRecurring) {
       try {
@@ -435,8 +497,6 @@ async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskT
         });
       } catch (_) {}
     }
-
-    createdDocs.push(doc);
   }
 
   try {
@@ -444,10 +504,10 @@ async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskT
       await createActivityLog(
         req.user,
         taskType === 'assigned' ? 'assigned_tasks_bulk_created' : 'self_tasks_bulk_created',
-        createdDocs[0]?._id,
-        `Bulk CSV import created ${createdDocs.length} tasks`,
+        payloads[0]?._id,
+        `Bulk CSV import created ${payloads.length} tasks`,
         null,
-        { count: createdDocs.length },
+        { count: payloads.length },
         req
       );
     }
@@ -455,8 +515,8 @@ async function createBulkTasks({ companyCode, companyId, createdBy, tasks, taskT
 
   return {
     success: true,
-    count: createdDocs.length,
-    tasks: createdDocs,
+    count: payloads.length,
+    tasks: payloads,
   };
 }
 

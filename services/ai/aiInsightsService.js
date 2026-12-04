@@ -1,5 +1,6 @@
 const { z } = require('zod');
 const { getModel, getModelName } = require('./llm');
+const { callGroqChat, trackGroqTokenUsage } = require('./groqCrmHelper');
 
 const employeeSchema = z.object({
     headline: z.string().default(''),
@@ -121,13 +122,41 @@ function fallbackExecutive(m) {
 }
 
 async function generateEmployeeInsight(metrics, opts = {}) {
+    let model;
+    let tokenUsage;
     try {
-        const out = await callLlmJson(EMPLOYEE_PROMPT, metrics, employeeSchema, opts);
-        if (out) return { insight: { ...out, learningLinks: buildLearningLinks(out.learningTopics) }, model: getModelName() };
+        let out;
+        if (opts.request) {
+            const company = opts.request.user.company;
+            const useClientKey = opts.request.aiTaskUsage?.isClientApiKey || company?.aiApiKeySource === 'client';
+            const result = await callGroqChat({
+                messages: [
+                    { role: 'system', content: EMPLOYEE_PROMPT },
+                    { role: 'user', content: 'METRICS:\n' + JSON.stringify(metrics) },
+                ],
+                company: useClientKey
+                    ? { aiApiKeySource: 'client', customGroqApiKey: company?.customGroqApiKey }
+                    : company,
+                temperature: 0.3,
+                maxTokens: 900,
+            });
+            if (result) {
+                tokenUsage = await trackGroqTokenUsage(opts.request, result.usage?.total_tokens);
+                const parsed = employeeSchema.safeParse(parseJson(result.content));
+                if (parsed.success) {
+                    out = parsed.data;
+                    model = result.model;
+                }
+            }
+        } else {
+            out = await callLlmJson(EMPLOYEE_PROMPT, metrics, employeeSchema, opts);
+            if (out) model = getModelName();
+        }
+        if (out) return { insight: { ...out, learningLinks: buildLearningLinks(out.learningTopics) }, model, tokenUsage };
     } catch (err) {
         console.error('[ai-insights] employee LLM failed:', err?.message || err);
     }
-    return { insight: { ...fallbackEmployee(metrics), learningLinks: [] }, model: null };
+    return { insight: { ...fallbackEmployee(metrics), learningLinks: [] }, model: null, tokenUsage };
 }
 
 async function generateExecutiveInsight(metrics, opts = {}) {
