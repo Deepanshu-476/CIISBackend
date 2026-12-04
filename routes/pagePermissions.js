@@ -537,13 +537,17 @@ router.get('/pages', async (req, res) => {
       // includes all three: a plan or permission change on either server gives a new key at once.
       // Sidebar changes clear it on this server; otherwise it lives PAGE_ACCESS_CACHE_MS.
       const configsVersion = configs.reduce((max, c) => Math.max(max, c.updatedAt ? new Date(c.updatedAt).getTime() : 0), 0);
+      const entitlementVersion = JSON.stringify({
+        plan: [...entitlements.plan].sort(),
+        company: entitlements.company ? [...entitlements.company].sort() : null,
+      });
       const accessCacheKey = [
         PAGE_ACCESS_CACHE_PREFIX + companyId,
         req.user?._id || req.user?.id,
         req.user?.companyRole || req.user?.role || '',
         req.user?.updatedAt ? new Date(req.user.updatedAt).getTime() : '',
         configs.length, configsVersion,
-        crypto.createHash('sha1').update(JSON.stringify(entitlements ?? null)).digest('hex'),
+        crypto.createHash('sha1').update(entitlementVersion).digest('hex'),
       ].join('|');
       const cachedAccess = getCached(accessCacheKey);
       if (cachedAccess) return res.json(cachedAccess);
