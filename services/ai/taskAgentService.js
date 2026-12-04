@@ -6748,7 +6748,7 @@ const lastAskedField = currentDraft.asked.length > 0
       const agentResult = await runPortalAgentTurn({
         message: trimmedMessage,
         req,
-        currentDraft,
+        currentDraft: isDraftInProgress ? currentDraft : null,
         history: Array.isArray(req?.body?.history) ? req.body.history : currentDraft?.history,
         userLang,
         now,

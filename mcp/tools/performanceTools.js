@@ -13,13 +13,13 @@ const canUsePerformanceTool = (ctx, args = {}) => {
 const performanceTools = [
   {
     name: 'get_employee_performance',
-    description: 'Returns evidence-based employee task performance for today, week, month or a custom period, compared with the previous equivalent period. Uses the same company-scoped reporting data as Employee Details > Performance. Employees can request only themselves; HR/managers/admins can request permitted company employees.',
+    description: 'Returns evidence-based employee task performance for today, yesterday, week, month, sixMonths or a custom period, compared with the previous equivalent period. Uses the same company-scoped reporting data as Employee Details > Performance. Employees can request only themselves; HR/managers/admins can request permitted company employees.',
     parameters: {
       type: 'object',
       properties: {
         employeeNameOrEmail: { type: 'string', description: 'Name or email of the employee' },
         employeeId: { type: 'string', description: 'Employee ID. Employees may only use their own ID.' },
-        period: { type: 'string', enum: ['today', 'week', 'month', 'custom'], description: 'Report window. Default: month.' },
+        period: { type: 'string', enum: ['today', 'yesterday', 'week', 'month', 'sixMonths', 'custom'], description: 'Report window. Default: month.' },
         fromDate: { type: 'string', description: 'Custom range start date YYYY-MM-DD.' },
         toDate: { type: 'string', description: 'Custom range end date YYYY-MM-DD.' }
       },

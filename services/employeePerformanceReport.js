@@ -102,9 +102,12 @@ const median = values => {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 };
 
-function summarizeTaskWindow(tasks, workSummary, window) {
+function summarizeTaskWindow(tasks, workSummary, window, now = new Date()) {
   const rangeStart = dateValue(`${window.from}T00:00:00.000+05:30`);
   const rangeEnd = dateOnlyEnd(window.to);
+  const currentNow = dateValue(now) || new Date();
+  const overdueCutoff = rangeEnd && currentNow < rangeEnd ? currentNow : rangeEnd;
+  const overdueDayStart = overdueCutoff ? dateValue(`${getIstDateKey(overdueCutoff)}T00:00:00.000+05:30`) : null;
   const eligible = Array.isArray(tasks) ? tasks : [];
   let completed = 0;
   let pending = 0;
@@ -267,7 +270,15 @@ function summarizeTaskWindow(tasks, workSummary, window) {
     if (taskReviewedInWindow && isDone(status)) {
       reviewedCompletedTasks += 1;
     }
-    const taskIsOverdue = Boolean(!isDone(status) && dueAt && rangeEnd && dueAt <= rangeEnd);
+    // Ongoing in-progress work due today or later must not be marked overdue; only count past-due items as overdue.
+    const dueBeforeTodayStart = Boolean(dueAt && overdueDayStart && dueAt < overdueDayStart);
+    const taskIsOverdue = Boolean(
+      !isDone(status)
+      && dueAt
+      && overdueCutoff
+      && dueAt <= overdueCutoff
+      && (status !== 'in-progress' || dueBeforeTodayStart)
+    );
     if (taskIsOverdue) {
       overdue += 1;
       sourceBucket.overdue += 1;
@@ -278,19 +289,33 @@ function summarizeTaskWindow(tasks, workSummary, window) {
       const activeSeconds = Number(task.workTime?.seconds || task.timeTracking?.totalSeconds || task.timeSpent || 0);
       const activeTrackedMinutes = Math.round(activeSeconds / 60);
       const activeTrackedHours = Number((activeSeconds / 3600).toFixed(2));
+      const breakDeductedSeconds = Number(task.workTime?.breakDeductedSeconds || 0);
+      const breakDeductedMinutes = Number(task.workTime?.breakDeductedMinutes ?? Math.round(breakDeductedSeconds / 60));
       const complexityBand = resolvedTier === 'large' ? 'complex' : (resolvedTier === 'small' ? 'quick' : 'standard');
       const expectedHoursRange = complexityBand === 'complex' ? '3-8h' : (complexityBand === 'quick' ? '0.25-1h' : '1-3h');
+      const checkpointTitles = checkpointsList
+        .slice(0, 5)
+        .map(cp => `${cp?.completed ? '[done] ' : ''}${String(cp?.title || cp?.name || '').trim()}`)
+        .filter(Boolean);
+      const recentRemarks = (Array.isArray(task.remarks) ? task.remarks : [])
+        .slice(-3)
+        .map(r => String(r?.text || r?.remark || r?.message || '').replace(/\s+/g, ' ').trim().slice(0, 100))
+        .filter(Boolean);
       taskSignals.push({
         title: String(task.title || task.name || 'Untitled Task').trim().slice(0, 120),
         description: String(task.description || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        projectName: String(task.projectName || '').trim().slice(0, 80) || null,
         priority: String(task.priority || 'medium').toLowerCase(),
         status,
         source: sourceKey === 'personalAndAssigned' ? (sourceRaw || 'task') : sourceKey,
         activeTrackedMinutes,
         activeTrackedHours,
+        breakDeductedMinutes,
         elapsedTurnaroundHours,
         checkpointsTotal: checkpointsList.length,
         checkpointsDone: checkpointsList.filter(cp => Boolean(cp?.completed)).length,
+        checkpointTitles,
+        recentRemarks,
         dueAt: dueAt ? dueAt.toISOString() : null,
         metDeadline: completedInWindow && dueAt ? finishedAt <= dueAt : null,
         isOverdue: taskIsOverdue,
@@ -406,7 +431,7 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
   const [freshEmployee, records, holidays, approvedLeaves, swaps] = await Promise.all([
     User.findOne({ _id: userId, companyCode }).select('_id weekOffDays department company').populate('department', 'workingDays workingDayHistory').lean(),
     Attendance.find({ user: userId, companyCode, date: { $gte: start, $lte: end } })
-      .select('date inTime outTime status lateBy earlyLeave totalTime shiftWindow isClockedIn').lean(),
+      .select('date inTime outTime status lateBy earlyLeave totalTime shiftWindow isClockedIn breaks autoBreaks breakMinutes').lean(),
     Holiday.find({ companyCode, isActive: true, date: { $gte: start, $lte: end } }).select('date').lean(),
     Leave.find({ user: userId, status: 'Approved', startDate: { $lte: end }, endDate: { $gte: start } }).select('startDate endDate days').lean(),
     WeekOffRequest.find({ user: userId, companyCode, status: 'Approved', weekStartKey: { $gte: addDays(window.from, -7), $lte: window.to } }).select('weekStartKey fromDateKey toDateKey status').lean(),
@@ -447,6 +472,8 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
   let lateMinutes = 0;
   let earlyLeaveMinutes = 0;
   let recordedWorkMinutes = 0;
+  let totalBreakMinutes = 0;
+  const breakReasons = {};
   let scoredPoints = 0;
   let date = window.from;
   while (date <= window.to) {
@@ -489,6 +516,27 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     }
     earlyLeaveMinutes += parseDurationMinutes(record.earlyLeave);
     recordedWorkMinutes += parseDurationMinutes(record.totalTime);
+    const punchedBreaks = Array.isArray(record.breaks) ? record.breaks : [];
+    const fixedBreaks = Array.isArray(record.autoBreaks) ? record.autoBreaks : [];
+    let dayBreakMins = 0;
+    punchedBreaks.forEach(entry => {
+      if (!entry?.start) return;
+      const startMs = new Date(entry.start).getTime();
+      const endMs = entry.end ? new Date(entry.end).getTime() : Math.min(now.getTime(), currentDayEnd?.getTime() || now.getTime());
+      const mins = Number(entry.minutes) > 0 ? Number(entry.minutes) : Math.max(0, Math.round((endMs - startMs) / 60000));
+      if (mins <= 0) return;
+      dayBreakMins += mins;
+      const reason = String(entry.reason || entry.label || 'Break').trim();
+      breakReasons[reason] = (breakReasons[reason] || 0) + mins;
+    });
+    fixedBreaks.forEach(entry => {
+      const mins = Number(entry?.minutes || 0);
+      if (mins <= 0) return;
+      dayBreakMins += mins;
+      const reason = String(entry.label || 'Scheduled Break').trim();
+      breakReasons[reason] = (breakReasons[reason] || 0) + mins;
+    });
+    totalBreakMinutes += Math.max(dayBreakMins, Number(record.breakMinutes || 0));
     date = addDays(date, 1);
   }
   const score = scheduledDays ? Math.round((scoredPoints / scheduledDays) * 100) : null;
@@ -505,6 +553,8 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     earlyLeaveMinutes,
     recordedWorkMinutes,
     recordedWorkHours: Number((recordedWorkMinutes / 60).toFixed(1)),
+    totalBreakMinutes,
+    breakReasons,
     score,
     scoreRules: { present: 1, late: 0.7, halfDay: 0.5, absent: 0 },
     excluded: { approvedLeaveDays: leaveKeys.size, holidays: holidayKeys.size, weeklyOffs: offDays.size },
@@ -555,7 +605,7 @@ function buildPerformanceScore(taskSummary, attendance) {
   };
 }
 
-async function invokeTaskPageReport(req, employeeId, window) {
+async function invokeTaskPageReport(req, employeeId, window, now = new Date()) {
   let statusCode = 200;
   let body = null;
   const internalReq = {
@@ -582,7 +632,7 @@ async function invokeTaskPageReport(req, employeeId, window) {
   await taskController.getUserAllTasksPaginated(internalReq, response);
   if (statusCode >= 400 || !body?.success) throw new Error(body?.error || body?.message || 'Could not load employee tasks.');
   return {
-    summary: summarizeTaskWindow(body.tasks || [], body.workSummary, window),
+    summary: summarizeTaskWindow(body.tasks || [], body.workSummary, window, now),
     truncated: Number(body.pagination?.total || 0) > (body.tasks || []).length,
     totalAvailable: Number(body.pagination?.total || (body.tasks || []).length),
   };
@@ -647,8 +697,8 @@ async function getEmployeePerformanceReport({ req, employeeId, employeeNameOrEma
     query: {},
   };
   const [currentResult, previousResult, currentAttendance, previousAttendance] = await Promise.all([
-    invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.current),
-    invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.previous),
+    invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.current, now),
+    invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.previous, now),
     summarizeAttendanceWindow({ employee: targetUser, companyCode, window: windows.current, now }),
     summarizeAttendanceWindow({ employee: targetUser, companyCode, window: windows.previous, now }),
   ]);
@@ -745,7 +795,6 @@ function buildEvidenceInsights(report) {
   if (comparison.attendancePoints !== null && comparison.attendancePoints > 0) positives.push({ key: 'attendance_up', metric: comparison.attendancePoints, evidence: `Scheduled-day attendance score increased by ${comparison.attendancePoints} percentage point(s) compared with the previous period.` });
   if (comparison.attendancePoints !== null && comparison.attendancePoints < 0) improvements.push({ key: 'attendance_down', metric: Math.abs(comparison.attendancePoints), evidence: `Scheduled-day attendance score decreased by ${Math.abs(comparison.attendancePoints)} percentage point(s) compared with the previous period.` });
   if (current.onTimeRate !== null && current.completedWithDeadline > 0 && current.onTimeRate < 80) improvements.push({ key: 'on_time_rate', metric: current.onTimeRate, sample: current.completedWithDeadline, evidence: `${current.onTimeRate}% of ${current.completedWithDeadline} deadline-tracked completed tasks were on time.` });
-  if (comparison.completedInPeriod !== null && comparison.completedInPeriod < 0) improvements.push({ key: 'fewer_completed', metric: Math.abs(comparison.completedInPeriod), evidence: `${Math.abs(comparison.completedInPeriod)} fewer task(s) were completed than in the comparison period.` });
   if (comparison.completionRatePoints !== null && comparison.completionRatePoints < 0) improvements.push({ key: 'completion_rate_down', metric: Math.abs(comparison.completionRatePoints), evidence: `Completion rate decreased by ${Math.abs(comparison.completionRatePoints)} percentage point(s) compared with the previous period.` });
   if (comparison.averageTurnaroundHours !== null && comparison.averageTurnaroundHours > 0 && current.turnaroundSampleCount > 0 && previous.turnaroundSampleCount > 0) improvements.push({ key: 'turnaround_up', metric: comparison.averageTurnaroundHours, evidence: `Average completion turnaround increased by ${comparison.averageTurnaroundHours} hour(s) versus the previous period.` });
 

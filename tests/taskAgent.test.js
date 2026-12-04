@@ -2008,5 +2008,115 @@ describe('AI Task Agent Suite', () => {
     assert.match(t2.preview.dueDateTime || '', /7:00 pm/i);
     assert.match(t2.payload.fields.dueDateTime || '', /19:00:00\+05:30/);
   });
+
+  it('forces get_employee_performance with lean token footprint, preserves tool in short follow-ups, and retries stalling text', async () => {
+    let seenToolNames = [];
+    let seenToolChoice = null;
+    let seenSystemPrompt = '';
+
+    const res = await runPortalAgentTurn({
+      message: 'my yesterday performance ?',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        companyUsers: [{ name: 'Kanika Rana' }, { name: 'Vansh Gupta' }],
+        callGroqChatFn: async ({ tools, toolChoice, messages }) => {
+          seenToolNames = (tools || []).map((t) => t?.function?.name);
+          seenToolChoice = toolChoice;
+          seenSystemPrompt = String(messages?.[0]?.content || '');
+          return {
+            content: 'Yesterday performance report summary ready.',
+            toolCalls: [],
+            usage: { total_tokens: 30 },
+          };
+        },
+      },
+    });
+
+    assert.ok(res);
+    assert.ok(seenToolNames.includes('get_employee_performance'), `Expected get_employee_performance in tools: ${seenToolNames.join(', ')}`);
+    assert.ok(seenToolNames.length <= 2, `Expected lean <=2 tools for pure perf query, got: ${seenToolNames.join(', ')}`);
+    assert.equal(seenToolChoice?.function?.name, 'get_employee_performance');
+    assert.equal(seenSystemPrompt.includes('Team Members:'), false, 'Expected own performance query to omit large Workspace Directory');
+
+    // Short follow-up ("yes tell me ?") after performance turn must still keep performance tools AND retry stalling text
+    let followUpTools = [];
+    let callCount = 0;
+    const followUpRes = await runPortalAgentTurn({
+      message: 'yes tell me ?',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      history: [
+        { role: 'user', content: 'my yesterday performance' },
+        { role: 'assistant', content: 'Sure, I will pull your performance details.' },
+      ],
+      deps: {
+        callGroqChatFn: async ({ tools }) => {
+          callCount += 1;
+          followUpTools = (tools || []).map((t) => t?.function?.name);
+          if (callCount === 1) {
+            return {
+              content: 'Sure, I will pull your performance details for yesterday. One moment, please...',
+              toolCalls: [],
+              usage: { total_tokens: 20 },
+            };
+          }
+          return {
+            content: 'Yesterday score: 85/100 with 2 completed tasks.',
+            toolCalls: [],
+            usage: { total_tokens: 25 },
+          };
+        },
+      },
+    });
+
+    assert.ok(followUpTools.includes('get_employee_performance'));
+    assert.equal(callCount, 2);
+    assert.match(followUpRes.reply, /Yesterday score: 85\/100/);
+
+    let attToolNames = [];
+    await runPortalAgentTurn({
+      message: 'show my yesterday attendance',
+      req: mockReq,
+      userLang: 'en',
+      now: fixedNow,
+      deps: {
+        callGroqChatFn: async ({ tools }) => {
+          attToolNames = (tools || []).map((t) => t?.function?.name);
+          return { content: 'Attendance checked.', toolCalls: [], usage: { total_tokens: 20 } };
+        },
+      },
+    });
+    assert.ok(attToolNames.includes('get_my_attendance'), `Expected get_my_attendance in tools: ${attToolNames.join(', ')}`);
+
+    // CRITICAL END-TO-END CHECK: parseTaskRequest (which normalizes draft={} to intent:'self_task', taskFor:'self')
+    // MUST still pass get_employee_performance with forced toolChoice for "meri kal di performance batao"
+    let e2eTools = [];
+    let e2eToolChoice = null;
+    const e2eRes = await parseTaskRequest({
+      req: mockReq,
+      message: 'meri kal di performance batao',
+      language: 'hinglish',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      companyUsers: [],
+      callGroqChatFn: async ({ tools, toolChoice }) => {
+        e2eTools = (tools || []).map((t) => t?.function?.name);
+        e2eToolChoice = toolChoice;
+        return {
+          content: 'Aapki kal ki performance score 82/100 thi.',
+          toolCalls: [],
+          usage: { total_tokens: 35 },
+        };
+      },
+    });
+    assert.ok(e2eTools.includes('get_employee_performance'), `Expected parseTaskRequest to pass get_employee_performance, got: ${e2eTools.join(', ')}`);
+    assert.equal(e2eToolChoice?.function?.name, 'get_employee_performance');
+    assert.match(e2eRes.reply, /82\/100/);
+  });
 });
 
