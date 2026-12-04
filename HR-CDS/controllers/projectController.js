@@ -239,7 +239,8 @@ const isOpenSummaryTask = (task = {}) => OPEN_TASK_STATUSES.includes(normalizeTa
 const isLateSummaryTask = (task = {}, now = new Date()) => {
   const status = normalizeTaskStatus(task.status || "pending");
   if (status === "overdue") return true;
-  return status === "pending" && Boolean(task.dueDate) && new Date(task.dueDate) < now;
+  const due = task.dueDateTime || task.dueDate;
+  return status === "pending" && Boolean(due) && new Date(due) < now;
 };
 
 const syncTaskStatusWithDueDate = (task) => {
@@ -1226,7 +1227,8 @@ exports.getProjectById = async (req, res) => {
                   assignedTo: "$$t.assignedTo",
                   assignedUsers: "$$t.assignedUsers",
                   status: "$$t.status",
-                  dueDate: "$$t.dueDate"
+                  dueDate: "$$t.dueDate",
+                  dueDateTime: "$$t.dueDateTime"
                 }
               }
             },
@@ -2208,6 +2210,7 @@ exports.updateTask = async (req, res) => {
           throw new Error("Invalid task due date");
         }
         task.dueDate = nextDueDate;
+        task.dueDateTime = nextDueDate;
         return;
       }
 
@@ -2244,7 +2247,7 @@ exports.updateTask = async (req, res) => {
 
       task[key] = updateData[key];
     });
-    if (!wasOverdue || companyWrite) syncTaskStatusWithDueDate(task);
+    if (!wasOverdue || lateTaskWrite) syncTaskStatusWithDueDate(task);
     task.updatedAt = new Date();
     project.markModified("tasks");
 
@@ -3171,7 +3174,8 @@ exports.requestTaskExtension = async (req, res) => {
     }
 
     const requestedDueDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-    task.extensionRequests.push({ requestedBy: req.user.id, days, reason, requestedDueDate });
+    const subId = new mongoose.Types.ObjectId();
+    task.extensionRequests.push({ _id: subId, requestedBy: req.user.id, days, reason, requestedDueDate });
     task.activityLogs.push({
       type: "update",
       description: `Asked for ${days} more day${days === 1 ? "" : "s"}`,
@@ -3180,6 +3184,31 @@ exports.requestTaskExtension = async (req, res) => {
     });
     project.markModified("tasks");
     await project.save();
+
+    try {
+      const { ExtensionRequest } = require('../models/ExtensionRequest');
+      await ExtensionRequest.create({
+        company: project.company || req.user?.company || null,
+        companyCode: String(project.companyCode || req.user?.companyCode || '').trim().toUpperCase(),
+        branch: project.branch || req.user?.branch || null,
+        entityType: 'project_task',
+        taskId: task._id,
+        projectId: project._id,
+        legacySubRequestId: subId,
+        title: task.title || 'Project Task',
+        projectName: project.projectName || '',
+        currentStatus: normalizeTaskStatus(task.status),
+        requestedBy: req.user.id,
+        ownerUserIds: [...new Set([normalizeId(task.assignedTo), ...(task.assignedUsers || []).map(normalizeId)].filter(Boolean))],
+        currentDueDate: task.dueDateTime || task.dueDate || null,
+        requestedDueDate,
+        extraDays: days,
+        reason,
+        status: 'pending',
+      });
+    } catch (syncErr) {
+      console.error("Could not mirror project extension request:", syncErr.message);
+    }
 
     const managerIds = getProjectManagerIds(project).filter(id => id !== String(req.user.id));
     if (managerIds.length) {
@@ -3253,6 +3282,28 @@ exports.decideTaskExtension = async (req, res) => {
     task.updatedAt = new Date();
     project.markModified("tasks");
     await project.save();
+
+    try {
+      const { ExtensionRequest } = require('../models/ExtensionRequest');
+      await ExtensionRequest.updateMany(
+        {
+          entityType: 'project_task',
+          projectId: project._id,
+          taskId: task._id,
+          status: 'pending',
+        },
+        {
+          $set: {
+            status: approve ? 'approved' : 'rejected',
+            decidedBy: req.user.id,
+            decidedAt: new Date(),
+            approvedDueDate: approve ? request.requestedDueDate : null,
+          },
+        }
+      );
+    } catch (syncErr) {
+      console.error("Could not sync decided project extension request:", syncErr.message);
+    }
 
     await notifyDirectUsers({
       userIds: [normalizeId(request.requestedBy)].filter(id => id && id !== String(req.user.id)),

@@ -189,6 +189,28 @@ const shouldNotifyAdmin = (policy, breakType) => {
 const breakSpanEnd = (entry, now) => (entry?.end ? timeOf(entry.end) : timeOf(now));
 
 /**
+ * Close any unclosed break entries when an attendance record ends (manual, admin, or auto clock-out).
+ */
+const closeOpenBreaks = (breaks = [], endedAt = new Date()) => {
+  const endMs = timeOf(endedAt) || Date.now();
+  let closedCount = 0;
+  const closedEntries = [];
+  const nextBreaks = (Array.isArray(breaks) ? breaks : []).map(rawEntry => {
+    const entry = rawEntry && typeof rawEntry.toObject === 'function' ? rawEntry.toObject() : { ...rawEntry };
+    if (entry?.start && !entry.end) {
+      const startMs = timeOf(entry.start) || endMs;
+      const clampedEndMs = Math.max(startMs, endMs);
+      entry.end = new Date(clampedEndMs);
+      entry.minutes = Math.max(0, Math.round((clampedEndMs - startMs) / MINUTE_MS));
+      closedCount += 1;
+      closedEntries.push(entry);
+    }
+    return entry;
+  });
+  return { breaks: nextBreaks, closedCount, closedEntries };
+};
+
+/**
  * All the break time for one attendance day.
  *
  * Manual punches always count. On top of that, a fixed window is deducted on its own for the part
@@ -198,6 +220,7 @@ const breakSpanEnd = (entry, now) => (entry?.end ? timeOf(entry.end) : timeOf(no
 const breakTotalsFor = ({ policy, breaks = [], inTime, outTime = null, now = new Date() } = {}) => {
   const start = timeOf(inTime);
   const end = outTime ? timeOf(outTime) : timeOf(now);
+  const effectiveNow = outTime ? end : timeOf(now);
   const entries = Array.isArray(breaks) ? breaks.filter(entry => entry?.start) : [];
 
   let manualMs = 0;
@@ -205,10 +228,10 @@ const breakTotalsFor = ({ policy, breaks = [], inTime, outTime = null, now = new
   const byReason = {};
   entries.forEach(entry => {
     const entryStart = timeOf(entry.start);
-    const entryEnd = breakSpanEnd(entry, now);
+    const entryEnd = breakSpanEnd(entry, effectiveNow);
     const span = Math.max(0, entryEnd - entryStart);
     manualMs += span;
-    if (!entry.end) runningMs += span;
+    if (!outTime && !entry.end) runningMs += span;
     const reason = String(entry.reason || entry.label || 'Break');
     byReason[reason] = (byReason[reason] || 0) + Math.round(span / MINUTE_MS);
   });
@@ -219,7 +242,7 @@ const breakTotalsFor = ({ policy, breaks = [], inTime, outTime = null, now = new
   windows.forEach(window => {
     if (!window.autoDeduct) return;
     const punched = entries.some(entry => (
-      overlapMs(timeOf(entry.start), breakSpanEnd(entry, now), window.startTime, window.endTime) > 0
+      overlapMs(timeOf(entry.start), breakSpanEnd(entry, effectiveNow), window.startTime, window.endTime) > 0
     ));
     if (punched) return;   // their own punch already covers this window
     if (!start) return;
@@ -246,7 +269,7 @@ const breakTotalsFor = ({ policy, breaks = [], inTime, outTime = null, now = new
     manualMs,
     autoMs,
     totalMs,
-    onBreak: entries.some(entry => !entry.end),
+    onBreak: !outTime && entries.some(entry => !entry.end),
     count: entries.length,
     byReason,
   };
@@ -351,6 +374,7 @@ module.exports = {
   fixedWindowsFor,
   classifyBreak,
   shouldNotifyAdmin,
+  closeOpenBreaks,
   breakTotalsFor,
   overstayFor,
   netWorkedMs,

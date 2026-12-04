@@ -2,6 +2,7 @@ const User = require("../../../models/User");
 const {sendPushToUsers} = require("../../utils/firebasePushService");
 const callHistory = require("../utils/callHistory");
 const callTaskService = require("../utils/callTaskService");
+const callPushAvatar = require("../utils/callPushAvatar");
 const { isUserOnline } = require("../../socket/presence");
 const callStore = require("./callStore");
 const Conversation = require("../models/Conversation");
@@ -33,7 +34,7 @@ const getPublicUser = (user) => {
         profileImage: avatar,
     };
 };
-const normalizeCallerUser = (socket, data = {}) => {
+const normalizeCallerUser = async (socket, data = {}) => {
     const socketUser = getPublicUser(socket.user) || {};
     const clientUser = data.callerUser && typeof data.callerUser === "object"
         ? getPublicUser(data.callerUser) || {}
@@ -42,7 +43,9 @@ const normalizeCallerUser = (socket, data = {}) => {
     const finalName = (clientUser.name && clientUser.name !== "User")
         ? clientUser.name
         : (socketUser.name && socketUser.name !== "User" ? socketUser.name : (clientUser.name || socketUser.name || "User"));
-    const finalAvatar = clientUser.avatar || clientUser.profileImage || socketUser.avatar || socketUser.profileImage || "";
+    const avatar = clientUser.avatar || clientUser.profileImage || socketUser.avatar || socketUser.profileImage || "";
+    // Large legacy data URIs cannot be passed in Android activity intents.
+    const finalAvatar = avatar.length > 200000 ? await callPushAvatar(avatar) : avatar;
     return {
         ...socketUser,
         ...clientUser,
@@ -102,6 +105,10 @@ const pushSafeUser = (user = {}) => {
         : "";
     return { _id: user._id, id: user.id || user._id, name: user.name, avatar, profileImage: avatar };
 };
+const sendIncomingCallPush = async (user, options) => {
+    const fromUser = { _id: user._id, id: user.id || user._id, name: user.name, avatar: await callPushAvatar(user.avatar) };
+    return sendPushToUsers({...options, data: {...options.data, fromUser}});
+};
 const clearCallPush = (userIds, callId) => {
     if (!userIds || !userIds.length) return;
     sendPushToUsers({userIds, data: {type: "call:cancelled", callId}}).catch(() => {});
@@ -139,7 +146,8 @@ const getIo = (ioInstance) => ioInstance || (typeof io !== "undefined" ? io : (g
 // (WhatsApp-style "join" in the chat). Removed people cannot.
 const REJOINABLE_STATUSES = new Set(["ended", "missed", "rejected", "declined", "left", "busy"]);
 const joinedCountOf = room => Object.values(room?.participants || {}).filter(p => p.status === "joined").length;
-const rejoinInfo = room => ({
+const isJoinableGroupCall = room => room?.isGroupCall && !room.finishedAt && joinedCountOf(room) > 0;
+const ongoingCallInfo = room => ({
     active: true,
     callId: room.callId,
     callType: room.callType,
@@ -148,13 +156,20 @@ const rejoinInfo = room => ({
     startedAt: room.startedAt,
     answeredAt: room.answeredAt,
     participantsCount: joinedCountOf(room),
+    conversationId: room.conversationId,
+});
+const rejoinInfo = room => ({
+    ...ongoingCallInfo(room),
     participantNames: Object.values(room.participants || {})
         .filter(p => p.status === "joined")
         .map(p => p.user?.name)
         .filter(Boolean)
         .slice(0, 3),
-    conversationId: room.conversationId,
 });
+const broadcastOngoingGroupCall = (io, room) => {
+    if (!room.conversationId || !isJoinableGroupCall(room)) return;
+    io.to(`conversation:${room.conversationId}`).emit("call:ongoing-status", ongoingCallInfo(room));
+};
 
 const closeCallRoom = async (callId, ioInstance = null) => {
     const room = await callStore.get(callId);
@@ -166,7 +181,7 @@ const closeCallRoom = async (callId, ioInstance = null) => {
     }
     if (!room.finishedAt) {
         room.finishedAt = Date.now();
-        callHistory.recordCallFinished(room);
+        callHistory.recordCallFinished(room, socketIo);
     }
     await callStore.remove(callId, Object.keys(room.participants || {}));
     Object.keys(room.participants || {}).forEach(userId => {
@@ -198,6 +213,7 @@ const rosterOf = (room) => Object.entries(room?.participants || {}).map(([userId
     userId,
     status: participant.status,
     muted: participant.status === "joined" ? participant.muted : undefined,
+    cameraOff: participant.status === "joined" ? participant.cameraOff : undefined,
     user: participant.user || participant.invitedUser || { _id: userId, name: "Participant" },
     addedBy: participant.addedBy || null,
     addedByName: participant.addedByName || "",
@@ -347,7 +363,7 @@ const callSocket = (io, socket) => {
                 emitCallUnavailable(socket, data, "Invalid or duplicate call");
                 return;
             }
-            const callerUser = normalizeCallerUser(socket, data);
+            const callerUser = await normalizeCallerUser(socket, data);
             const isGroupCall = Boolean(data.isGroupCall || participantIds.length > 1);
             const callTitle = isGroupCall
                 ? (data.groupTitle || data.title || "Channel call")
@@ -390,18 +406,7 @@ const callSocket = (io, socket) => {
                 };
             });
             await callStore.save(room);
-            if (room.conversationId) {
-                io.to(`conversation:${room.conversationId}`).emit("call:ongoing-status", {
-                    conversationId: room.conversationId,
-                    active: true,
-                    callId: room.callId,
-                    callType: room.callType,
-                    title: room.title,
-                    isGroupCall: room.isGroupCall,
-                    startedAt: room.startedAt,
-                    participantsCount: 1,
-                });
-            }
+            broadcastOngoingGroupCall(io, room);
             if (isGroupCall) {
                 targetParticipantIds.forEach(userId => scheduleInviteTimeout(io, callId, userId, room.expiresAt));
             }
@@ -439,25 +444,22 @@ const callSocket = (io, socket) => {
                 });
             });
             // Trigger push notifications to wake devices if in background/locked
-            try {
-                sendPushToUsers({
-                    userIds: targetParticipantIds,
-                    title: `Incoming ${callType === "video" ? "Video" : "Voice"} Call`,
-                    body: `${callerUser.name || "A team member"} is calling you...`,
-                    data: {
-                        type: "call:incoming",
-                        callId,
-                        callType,
-                        fromUserId: socket.userId,
-                        title: callTitle,
-                        fromUser: pushSafeUser(callerUser),
-                        conversationId: data.conversationId,
-                        participantIds: [socket.userId, ...targetParticipantIds],
-                        isGroupCall,
-                        expiresAt: room.expiresAt,
-                    },
-                }).catch(() => {});
-            } catch (_) {}
+            sendIncomingCallPush(callerUser, {
+                userIds: targetParticipantIds,
+                title: `Incoming ${callType === "video" ? "Video" : "Voice"} Call`,
+                body: `${callerUser.name || "A team member"} is calling you...`,
+                data: {
+                    type: "call:incoming",
+                    callId,
+                    callType,
+                    fromUserId: socket.userId,
+                    title: callTitle,
+                    conversationId: data.conversationId,
+                    participantIds: [socket.userId, ...targetParticipantIds],
+                    isGroupCall,
+                    expiresAt: room.expiresAt,
+                },
+            }).catch(() => {});
             socket.emit("call:ringing", {
                 callId,
                 toUserIds: targetParticipantIds,
@@ -515,6 +517,7 @@ const callSocket = (io, socket) => {
             const nowMs = Date.now();
             const isFirstAnswer = !room.answeredAt;
             if (isFirstAnswer) room.answeredAt = nowMs;
+            room.answeredBy = [...new Set([...(room.answeredBy || []), socket.userId])];
             await callStore.save(room);
             callHistory.recordCallAnswered(callId, socket.userId, new Date(nowMs));
             if (room.createTask) {
@@ -609,7 +612,7 @@ const callSocket = (io, socket) => {
                 emitCallUnavailable(socket, data, "Selected call recipients are unavailable");
                 return;
             }
-            const inviterUser = normalizeCallerUser(socket, data);
+            const inviterUser = await normalizeCallerUser(socket, data);
             const joinedIds = Object.entries(room.participants)
                 .filter(([, participant]) => participant.status === "joined")
                 .map(([userId]) => userId);
@@ -631,6 +634,7 @@ const callSocket = (io, socket) => {
                 };
             });
             await callStore.save(room);
+            broadcastOngoingGroupCall(io, room);
             targetParticipantIds.forEach(userId => scheduleInviteTimeout(io, callId, userId, inviteExpiresAt));
             broadcastRoster(io, room);
             emitCallNotice(io, room, {
@@ -653,25 +657,22 @@ const callSocket = (io, socket) => {
                     expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
                 });
             });
-            try {
-                sendPushToUsers({
-                    userIds: targetParticipantIds,
-                    title: `Incoming ${room.callType === "video" ? "Video" : "Voice"} Call`,
-                    body: `${inviterUser.name || "A team member"} added you to a call...`,
-                    data: {
-                        type: "call:incoming",
-                        callId,
-                        callType: room.callType,
-                        fromUserId: socket.userId,
-                        title: callTitle,
-                        fromUser: pushSafeUser(inviterUser),
-                        conversationId: room.conversationId,
-                        participantIds: [...joinedIds, ...targetParticipantIds],
-                        isGroupCall: true,
-                        expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
-                    },
-                }).catch(() => {});
-            } catch (_) {}
+            sendIncomingCallPush(inviterUser, {
+                userIds: targetParticipantIds,
+                title: `Incoming ${room.callType === "video" ? "Video" : "Voice"} Call`,
+                body: `${inviterUser.name || "A team member"} added you to a call...`,
+                data: {
+                    type: "call:incoming",
+                    callId,
+                    callType: room.callType,
+                    fromUserId: socket.userId,
+                    title: callTitle,
+                    conversationId: room.conversationId,
+                    participantIds: [...joinedIds, ...targetParticipantIds],
+                    isGroupCall: true,
+                    expiresAt: Date.now() + CALL_RING_TIMEOUT_MS,
+                },
+            }).catch(() => {});
             socket.emit("call:ringing", {
                 callId,
                 toUserIds: targetParticipantIds,
@@ -687,20 +688,11 @@ const callSocket = (io, socket) => {
         if (!callId) return;
         await callStore.withCallLock(callId, async () => {
             const room = await callStore.get(callId);
-            if (!room?.participants?.[socket.userId]) return;
-            const myParticipant = room.participants[socket.userId];
-            // If joined with another socket, ignore stale device rejection
-            if (myParticipant.status === "joined" && myParticipant.socketId && myParticipant.socketId !== socket.id) {
-                return;
-            }
+            const myParticipant = room?.participants?.[socket.userId];
+            if (myParticipant?.status !== "invited") return;
             clearCallPush([socket.userId], callId);
-            // If declined while still invited, decline on user's other devices as well
-            if (myParticipant.status === "invited") {
-                socket.to(`user:${socket.userId}`).emit("call:rejected", {
-                    callId,
-                    fromUserId: socket.userId,
-                });
-            }
+            const rejection = { callId, fromUserId: socket.userId };
+            socket.to(`user:${socket.userId}`).emit("call:rejected", rejection);
             await callStore.releaseAnswer(callId, socket.userId);
             room.participants[socket.userId] = {
                 ...myParticipant,
@@ -708,21 +700,16 @@ const callSocket = (io, socket) => {
                 user: getPublicUser(socket.user),
             };
             await callStore.save(room);
-            emitToJoinedParticipants(io, room, "call:rejected", {
-                callId,
-                fromUserId: socket.userId,
-            }, socket.userId);
-            clearTimeout(invitedTimers.get(`${callId}:${socket.userId}`));
+            emitToJoinedParticipants(io, room, "call:rejected", rejection, socket.userId);
+            if (!room.isGroupCall) {
+                await closeCallRoom(callId, io);
+                return;
+            }
+            const timerKey = `${callId}:${socket.userId}`;
+            clearTimeout(invitedTimers.get(timerKey));
+            invitedTimers.delete(timerKey);
             broadcastRoster(io, room);
-            if (room.isGroupCall) {
-                emitCallNotice(io, room, { type: "declined", targetUserId: socket.userId, text: `${getPublicUser(socket.user)?.name || "Someone"} declined the call` });
-            }
-            if (data.toUserId) {
-                emitToParticipant(io, room, data.toUserId?.toString(), "call:rejected", {
-                    callId,
-                    fromUserId: socket.userId,
-                });
-            }
+            emitCallNotice(io, room, { type: "declined", targetUserId: socket.userId, text: `${getPublicUser(socket.user)?.name || "Someone"} declined the call` });
             await maybeCloseRoom(callId, io);
         });
     });
@@ -772,6 +759,44 @@ const callSocket = (io, socket) => {
     };
     socket.on("call:mic-state", (data = {}) => updateParticipantSocket(data));
     socket.on("call:rebind", (data = {}) => updateParticipantSocket(data, true));
+    socket.on("call:camera-state", (data = {}) => {
+        const callId = data.callId?.toString();
+        if (!callId || typeof data.cameraOff !== "boolean") return;
+        participantUpdates = participantUpdates.then(() => callStore.withCallLock(callId, async () => {
+            const room = await callStore.get(callId);
+            const participant = room?.participants?.[socket.userId];
+            if (participant?.status !== "joined" || participant.socketId !== socket.id) return;
+            participant.cameraOff = data.cameraOff;
+            await callStore.save(room);
+            broadcastRoster(io, room);
+        })).catch(error => console.error("Unable to update camera state", error));
+    });
+    socket.on("call:mute-participant", async (data = {}, callback) => {
+        const reply = result => { if (typeof callback === "function") callback(result); };
+        const callId = data.callId?.toString();
+        const targetUserId = getUserId(data.userId);
+        if (!callId || !targetUserId || targetUserId === String(socket.userId)) {
+            return reply({ success: false, reason: "Invalid participant" });
+        }
+        try {
+            await callStore.withCallLock(callId, async () => {
+                const room = await callStore.get(callId);
+                const requester = room?.participants?.[socket.userId];
+                const target = room?.participants?.[targetUserId];
+                if (requester?.status !== "joined" || requester.socketId !== socket.id ||
+                    target?.status !== "joined" || !target.socketId) {
+                    return reply({ success: false, reason: "Participant is no longer in this call" });
+                }
+                emitToParticipant(io, room, targetUserId, "call:mute-requested", {
+                    callId, byUserId: String(socket.userId), byName: getPublicUser(socket.user)?.name || "Someone",
+                });
+                reply({ success: true });
+            });
+        } catch (error) {
+            console.error("Unable to mute call participant", error);
+            reply({ success: false, reason: "Unable to mute participant" });
+        }
+    });
     socket.on("call:offer", async (data = {}) => {
         const room = await callStore.get(data.callId?.toString());
         emitToParticipant(io, room, data.toUserId?.toString(), "call:offer", {
@@ -865,18 +890,7 @@ const callSocket = (io, socket) => {
             } else {
                 io.to(`user:${socket.userId}`).emit("call:rejoin-available", rejoinInfo(room));
             }
-            if (remainingJoined.length && room.conversationId) {
-                io.to(`conversation:${room.conversationId}`).emit("call:ongoing-status", {
-                    conversationId: room.conversationId,
-                    active: true,
-                    callId: room.callId,
-                    callType: room.callType,
-                    title: room.title,
-                    isGroupCall: room.isGroupCall,
-                    startedAt: room.startedAt,
-                    participantsCount: remainingJoined.length,
-                });
-            }
+            broadcastOngoingGroupCall(io, room);
         });
     });
     // Anyone in a call can end another participant's call (or stop someone's ringing); everyone
@@ -952,34 +966,18 @@ const callSocket = (io, socket) => {
         if (!conversationId) {
             // My calls that are still going on and that I left, missed or declined.
             const rooms = (await callStore.listAll()).filter(r =>
-                !r.finishedAt &&
+                isJoinableGroupCall(r) &&
                 (!socket.companyId || !r.companyId || String(r.companyId) === String(socket.companyId)) &&
-                REJOINABLE_STATUSES.has(r.participants?.[socket.userId]?.status) &&
-                joinedCountOf(r) > 0
+                REJOINABLE_STATUSES.has(r.participants?.[socket.userId]?.status)
             );
             return callback({ active: rooms.length > 0, calls: rooms.map(rejoinInfo) });
         }
         const allRooms = await callStore.listAll();
-        const activeRoom = allRooms.find(r => 
+        const activeRoom = allRooms.find(r =>
             String(r.conversationId) === conversationId &&
-            !r.finishedAt &&
-            Object.values(r.participants || {}).some(p => p.status === "joined")
+            isJoinableGroupCall(r)
         );
-        if (!activeRoom) {
-            return callback({ active: false });
-        }
-        const joinedCount = Object.values(activeRoom.participants || {}).filter(p => p.status === "joined").length;
-        return callback({
-            active: true,
-            callId: activeRoom.callId,
-            callType: activeRoom.callType,
-            title: activeRoom.title,
-            isGroupCall: Boolean(activeRoom.isGroupCall),
-            startedAt: activeRoom.startedAt,
-            answeredAt: activeRoom.answeredAt,
-            participantsCount: joinedCount,
-            conversationId: activeRoom.conversationId,
-        });
+        return callback(activeRoom ? ongoingCallInfo(activeRoom) : { active: false });
     });
     socket.on("call:rejoin", async (data = {}, callback) => {
         const callId = data.callId?.toString();
@@ -989,7 +987,9 @@ const callSocket = (io, socket) => {
         }
         await callStore.withCallLock(callId, async () => {
             const room = await callStore.get(callId);
-            if (!room || room.finishedAt) {
+            if (!isJoinableGroupCall(room) || !Object.entries(room.participants || {}).some(
+                ([userId, participant]) => userId !== socket.userId && participant.status === "joined"
+            )) {
                 if (typeof callback === "function") callback({ success: false, message: "Call has ended" });
                 return;
             }
@@ -1025,6 +1025,9 @@ const callSocket = (io, socket) => {
             };
             const rejoinNow = Date.now();
             if (!room.answeredAt) room.answeredAt = rejoinNow;
+            if (socket.userId !== room.hostUserId) {
+                room.answeredBy = [...new Set([...(room.answeredBy || []), socket.userId])];
+            }
             await callStore.save(room);
             if (room.createTask) {
                 await callTaskService.onParticipantJoinedCall({
@@ -1063,18 +1066,7 @@ const callSocket = (io, socket) => {
                     text: `${participantUser.name || "Someone"} rejoined the call`,
                 });
             }
-            if (room.conversationId) {
-                io.to(`conversation:${room.conversationId}`).emit("call:ongoing-status", {
-                    conversationId: room.conversationId,
-                    active: true,
-                    callId: room.callId,
-                    callType: room.callType,
-                    title: room.title,
-                    isGroupCall: room.isGroupCall,
-                    startedAt: room.startedAt,
-                    participantsCount: existingJoinedParticipants.length + 1,
-                });
-            }
+            broadcastOngoingGroupCall(io, room);
         });
     });
     socket.on("disconnect", () => {

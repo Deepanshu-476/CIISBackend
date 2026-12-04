@@ -336,6 +336,7 @@ exports.getAvailableAssets = async (req, res) => {
       $or: [
         { status: 'Available' },
         { status: 'available' },
+        { status: { $regex: /^assigned$/i } },
         { status: { $exists: false } },
         { status: null },
         { status: '' }
@@ -347,7 +348,7 @@ exports.getAvailableAssets = async (req, res) => {
     }
     
     let assets = await CompanyAsset.find(query)
-      .select('name description status companyCode branch quantity serialNumber model category type')
+      .select('name description status companyCode branch quantity assignedTo serialNumber model category type')
       .sort({ name: 1 })
       .lean();
 
@@ -356,17 +357,37 @@ exports.getAvailableAssets = async (req, res) => {
         $or: [
           { status: 'Available' },
           { status: 'available' },
+          { status: { $regex: /^assigned$/i } },
           { status: { $exists: false } },
           { status: null },
           { status: '' }
         ]
       })
-        .select('name description status companyCode branch quantity serialNumber model category type')
+        .select('name description status companyCode branch quantity assignedTo serialNumber model category type')
         .sort({ name: 1 })
         .lean();
 
       assets = assets.filter(a => String(a.companyCode || '').trim().toLowerCase() === companyCode.toLowerCase());
     }
+
+    const assetIds = assets.map(asset => asset._id);
+    const assignments = await AssetRequest.find({
+      asset: { $in: assetIds },
+      status: { $in: ['approved', 'return_requested', 'pending_verification'] },
+    }).select('asset user').lean();
+    const assignedUsers = new Map();
+    assignments.forEach(entry => {
+      const key = normalizeId(entry.asset);
+      if (!assignedUsers.has(key)) assignedUsers.set(key, new Set());
+      assignedUsers.get(key).add(normalizeId(entry.user));
+    });
+    assets = assets.map(asset => {
+      const users = assignedUsers.get(normalizeId(asset._id)) || new Set();
+      if (asset.assignedTo) users.add(normalizeId(asset.assignedTo));
+      const availableQuantity = Math.max(0, Number(asset.quantity || 0) - users.size);
+      const { assignedTo, ...visibleAsset } = asset;
+      return { ...visibleAsset, availableQuantity };
+    });
     
     return res.status(200).json({
       success: true,
@@ -680,6 +701,7 @@ exports.getAllRequests = async (req, res) => {
   try {
     const { status, department, assetId } = req.query;
     const branch = req.query.branch || req.query.branchId;
+    const requesterBranch = req.query.requesterBranchId;
     const { page, limit, skip } = getPaginationOptions(req.query, { limit: 50, maxLimit: 500 });
     const companyCodeFilter = buildCompanyCodeFilter(req.user.companyCode || req.user.company?.companyCode);
     const filter = companyCodeFilter ? { companyCode: companyCodeFilter } : {};
@@ -706,7 +728,10 @@ exports.getAllRequests = async (req, res) => {
       filter.asset = assetId;
     }
     // Branch-limited viewers (not owner/admin) see only requests of people in their branches.
-    const branchUserIds = await scopedUserIds(req.user);
+    if (requesterBranch && !mongoose.Types.ObjectId.isValid(requesterBranch)) {
+      return res.status(400).json({ success: false, error: 'Invalid branch.' });
+    }
+    const branchUserIds = await scopedUserIds(req.user, requesterBranch || '');
     if (branchUserIds) filter.user = { $in: branchUserIds };
     if (branch && mongoose.Types.ObjectId.isValid(branch)) {
       const branchAssetIds = await CompanyAsset.find({

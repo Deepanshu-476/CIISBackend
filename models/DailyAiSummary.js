@@ -7,7 +7,7 @@ const dailyAiSummarySchema = new mongoose.Schema(
         companyCode: { type: String, required: true, index: true },
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
         date: { type: String, required: true, index: true }, // YYYY-MM-DD (Asia/Kolkata)
-        kind: { type: String, enum: ['employee_daily', 'executive'], default: 'employee_daily', index: true },
+        kind: { type: String, enum: ['employee_daily', 'employee_performance', 'executive'], default: 'employee_daily', index: true },
         metrics: {
             type: mongoose.Schema.Types.Mixed,
             default: {},

@@ -5,8 +5,8 @@ const User = require('../../models/User');
 const JobRole = require('../../models/JobRole');
 const { notifyDirectUsers } = require('../utils/systemNotificationService');
 const { isOvertimeApprovedForUserDate } = require('../controllers/overtimeController');
-const { buildCompanyPolicyResolver } = require('../controllers/breakController');
-const { breakTotalsFor, netWorkedMs } = require('../utils/breaks');
+const { buildCompanyPolicyResolver, broadcastBreakPresence } = require('../controllers/breakController');
+const { breakTotalsFor, closeOpenBreaks, netWorkedMs } = require('../utils/breaks');
 
 const ATTENDANCE_TIME_ZONE = 'Asia/Kolkata';
 const INDIA_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -369,11 +369,7 @@ const runAutoClockOutSweep = async () => {
         }
         const policies = await companyPolicies.get(companyKey);
         const policy = policies?.policyFor(recordUser);
-        const breaks = (record.breaks || []).map(entry => entry.start && !entry.end ? {
-          ...entry,
-          end: new Date(Math.max(new Date(entry.start).getTime(), effectiveOutTime.getTime())),
-          minutes: Math.max(0, Math.round((effectiveOutTime - new Date(entry.start)) / 60000)),
-        } : entry);
+        const { breaks, closedCount } = closeOpenBreaks(record.breaks || [], effectiveOutTime);
         const totals = breakTotalsFor({ policy, breaks, inTime: record.inTime, outTime: effectiveOutTime });
         const grossMs = Math.max(0, effectiveOutTime - new Date(record.inTime));
 
@@ -421,6 +417,15 @@ const runAutoClockOutSweep = async () => {
         if (!updatedRecord) {
           // Already finalized by a concurrent sweep
           continue;
+        }
+
+        if (closedCount > 0) {
+          broadcastBreakPresence({
+            user: recordUser,
+            companyId: recordUser.company?._id || recordUser.company || null,
+            onBreak: false,
+            entry: null,
+          });
         }
 
         updated++;

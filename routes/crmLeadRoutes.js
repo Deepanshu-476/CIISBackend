@@ -37,6 +37,8 @@ router.put('/:id/assign', context(['all-leads', 'assignments', 'transferred-call
   '/ciisUser/crm/admin/scheduled-calls'
 ], 'edit'), controller.assign);
 router.get('/', context('all-leads'), requireCrmPagePermission('/ciisUser/crm/admin/all-leads'), controller.list);
+router.get('/edit-options', context('all-leads'), requireCrmPagePermission('/ciisUser/crm/admin/all-leads'), controller.options);
+router.put('/:id', context('all-leads'), requireCrmPagePermission('/ciisUser/crm/admin/all-leads', 'edit'), controller.update);
 
 // Pipeline board, campaigns and custom fields (All Leads / Add Lead pages).
 const pipeline = require('../controllers/crmPipelineController');
@@ -49,4 +51,6 @@ router.delete('/campaigns/:campaignId', context('all-leads'), requireCrmPagePerm
 router.post('/campaigns/:campaignId/leads', context('all-leads'), requireCrmPagePermission(allLeads, 'edit'), pipeline.setCampaignLeads);
 router.get('/field-config', context(['add-lead', 'all-leads']), requireCrmPagePermission(['/ciisUser/crm/admin/add-lead', allLeads]), pipeline.getFieldConfig);
 router.put('/field-config', context('add-lead'), requireCrmPagePermission('/ciisUser/crm/admin/add-lead', 'edit'), pipeline.saveFieldConfig);
+router.get('/:id/activity', context('all-leads'), requireCrmPagePermission(allLeads), controller.activity);
+router.get('/:id', context('all-leads'), requireCrmPagePermission(allLeads), controller.getOne);
 module.exports = router;

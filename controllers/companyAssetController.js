@@ -1,6 +1,7 @@
 const CompanyAsset = require('../models/CompanyAsset');
+const AssetRequest = require('../HR-CDS/models/AssetRequest');
 const { getPaginationOptions, buildPaginationMeta } = require('../utils/pagination');
-const { isSuperAdminUser } = require('../middleware/authMiddleware');
+const { isPlatformOwner } = require('../middleware/authMiddleware');
 const Branch = require('../models/Branch');
 const mongoose = require('mongoose');
 
@@ -12,7 +13,7 @@ const getCompanyAssets = async (req, res) => {
     void 0;
     void 0;
 
-    if (!req.user || (!req.user.companyCode && !isSuperAdminUser(req.user))) {
+    if (!req.user || (!req.user.companyCode && !isPlatformOwner(req.user))) {
       return res.status(401).json({
         success: false,
         message: 'User not authenticated or company code missing'
@@ -20,7 +21,7 @@ const getCompanyAssets = async (req, res) => {
     }
 
     let targetCompanyCode = req.user.companyCode;
-    if (isSuperAdminUser(req.user) && req.query.companyCode) {
+    if (isPlatformOwner(req.user) && req.query.companyCode) {
       targetCompanyCode = req.query.companyCode;
     } else if (req.query.companyCode && req.query.companyCode !== req.user.companyCode) {
       return res.status(403).json({
@@ -71,11 +72,27 @@ const getCompanyAssets = async (req, res) => {
       CompanyAsset.countDocuments(query)
     ]);
 
-    void 0;
+    const assetIds = assets.map(asset => asset._id);
+    const assignments = await AssetRequest.find({
+      asset: { $in: assetIds },
+      status: { $in: ['approved', 'return_requested', 'pending_verification'] },
+    }).select('asset user').lean();
+    const usersByAsset = new Map();
+    assignments.forEach(request => {
+      const key = String(request.asset);
+      if (!usersByAsset.has(key)) usersByAsset.set(key, new Set());
+      if (request.user) usersByAsset.get(key).add(String(request.user));
+    });
+    const assetsWithCounts = assets.map(asset => {
+      const users = usersByAsset.get(String(asset._id)) || new Set();
+      const directUser = asset.assignedTo?._id || asset.assignedTo;
+      if (directUser) users.add(String(directUser));
+      return { ...asset, assignedUsersCount: users.size };
+    });
 
     res.json({
       success: true,
-      assets,
+      assets: assetsWithCounts,
       count: assets.length,
       total,
       pagination: buildPaginationMeta({ page, limit, total })
@@ -239,14 +256,14 @@ const updateCompanyAssetStatus = async (req, res) => {
       });
     }
 
-    if (asset.companyCode !== req.user.companyCode && !isSuperAdminUser(req.user)) {
+    if (asset.companyCode !== req.user.companyCode && !isPlatformOwner(req.user)) {
       return res.status(403).json({
         success: false,
         message: 'Access denied - Asset belongs to different company'
       });
     }
 
-    if (req.userBranchScope && req.userBranchScope.length > 0 && asset.branch) {
+    if (req.userBranchScope && req.userBranchScope.length > 0) {
       if (!req.userBranchScope.includes(String(asset.branch))) {
         return res.status(403).json({
           success: false,
@@ -300,7 +317,7 @@ const deleteCompanyAsset = async (req, res) => {
     void 0;
 
     
-    if (asset.companyCode !== req.user.companyCode && !isSuperAdminUser(req.user)) {
+    if (asset.companyCode !== req.user.companyCode && !isPlatformOwner(req.user)) {
       void 0;
       return res.status(403).json({
         success: false,
@@ -308,7 +325,7 @@ const deleteCompanyAsset = async (req, res) => {
       });
     }
 
-    if (req.userBranchScope && req.userBranchScope.length > 0 && asset.branch) {
+    if (req.userBranchScope && req.userBranchScope.length > 0) {
       if (!req.userBranchScope.includes(String(asset.branch))) {
         return res.status(403).json({
           success: false,
