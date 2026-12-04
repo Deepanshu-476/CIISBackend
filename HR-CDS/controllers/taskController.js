@@ -3835,10 +3835,12 @@ const enrichTasksWithActivityAndRemarks = async (tasks) => {
 };
 
 // Company All Task > employee page > "Assigned to others": tasks this employee created for
-// other people. Visible to the employee, owners/admins and anyone with Company All Task access.
+// other people. Inherits the Company All Task page and company branch scope.
 exports.getUserAssignedByTasks = async (req, res) => {
   try {
     const { userId } = req.params;
+    const { hasPageAccess, isClientLogin } = require('../../middleware/pageAccess');
+    if (isClientLogin(req.user)) return res.status(403).json({ success: false, error: 'Access denied' });
     if (!mongoose.isValidObjectId(userId)) {
       return res.status(400).json({ success: false, error: 'Invalid user' });
     }
@@ -3848,68 +3850,63 @@ exports.getUserAssignedByTasks = async (req, res) => {
     }
     const isSelf = String(req.user._id || req.user.id) === String(userId);
     if (!isSelf) {
-      const { hasPageAccess } = require('../../middleware/pageAccess');
-      const allowed = await hasPageAccess(req.user, {
-        paths: ['/ciisUser/company-all-task', 'company-all-task', '/ciisUser/admin-task-create'],
-        action: 'view',
-      }).catch(() => false);
+      const allowed = await hasPageAccess(req.user, { paths: ['/ciisUser/company-all-task'], action: 'view' });
       if (!allowed) return res.status(403).json({ success: false, error: 'Access denied' });
+      const { scopedUserIds } = require('../../utils/branchScope');
+      const scopedIds = await scopedUserIds(req.user);
+      if (scopedIds && !scopedIds.some(id => String(id) === String(userId))) {
+        return res.status(403).json({ success: false, error: 'Employee is outside your branch scope' });
+      }
     }
 
+    const companyCode = getRequestCompanyCode(req);
+    if (!companyCode) return res.status(403).json({ success: false, error: 'Company context is required' });
     const filter = {
-      companyCode: getRequestCompanyCode(req),
+      companyCode: getTaskManagementCompanyFilter(companyCode),
       createdBy: targetUser._id,
       taskFor: 'others',
       isActive: true,
     };
-    // Date range: tasks created or due inside the chosen dates.
-    if (req.query.startDate || req.query.endDate || req.query.fromDate || req.query.toDate || req.query.period) {
-      const range = getTaskReportDateRange({
-        period: req.query.period,
-        fromDate: req.query.fromDate || req.query.startDate,
-        toDate: req.query.toDate || req.query.endDate,
-      });
-      const window = {};
-      if (range.start) window.$gte = range.start;
-      if (range.end) window.$lte = range.end;
-      if (Object.keys(window).length) {
-        filter.$or = [{ createdAt: window }, { dueDateTime: window }, { dueDate: window }];
-      }
-    }
+    const fromDate = req.query.fromDate || req.query.startDate;
+    const toDate = req.query.toDate || req.query.endDate;
+    const window = getCleanTaskDateRange({ period: fromDate || toDate ? 'all' : req.query.period || 'all', fromDate, toDate });
+    if (window) filter.$or = [{ createdAt: window }, { dueDateTime: window }, { dueDate: window }];
     if (req.query.search) {
-      const pattern = new RegExp(escapeRegex(String(req.query.search).trim()), 'i');
+      const pattern = new RegExp(escapeRegex(String(req.query.search).trim().slice(0, 200)), 'i');
       filter.$and = [{ $or: [{ title: pattern }, { description: pattern }] }];
     }
 
     const tasks = await Task.find(filter)
-      .select('title description priority overallStatus statusByUser dueDateTime dueDate createdAt assignedUsers assignedGroups createdBy serialNo assignedSerialNo')
+      .select('title description priority overallStatus statusByUser dueDateTime dueDate createdAt assignedUsers assignedGroups createdBy serialNo assignedSerialNo onHoldReleasedAt')
       .populate('assignedUsers', 'name email')
       .populate('assignedGroups', 'name')
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .lean();
 
-    const now = new Date();
     const mapped = tasks.map(task => {
       const status = normalizeTaskStatus(task.overallStatus);
       const due = task.dueDateTime || task.dueDate;
-      const overdue = Boolean(due && new Date(due) < now && !['completed', 'approved', 'rejected', 'cancelled'].includes(status));
+      const overdue = status === 'overdue' || isTaskOverdueForStatus(due, status, task);
       return { ...task, status, isOverdue: overdue };
     });
+    const matches = (task, status) => {
+      if (status === 'overdue') return task.isOverdue || task.status === 'overdue';
+      if (status === 'completed') return ['completed', 'approved'].includes(task.status);
+      return task.status === status && !task.isOverdue;
+    };
     const wanted = String(req.query.status || 'all').toLowerCase();
-    const filtered = wanted === 'all' ? mapped : mapped.filter(task =>
-      wanted === 'overdue' ? task.isOverdue : task.status === wanted
-    );
+    const filtered = wanted === 'all' ? mapped : mapped.filter(task => matches(task, wanted));
 
     const stats = { total: mapped.length, pending: 0, inProgress: 0, completed: 0, overdue: 0 };
     mapped.forEach(task => {
-      if (task.isOverdue) stats.overdue += 1;
-      if (task.status === 'completed' || task.status === 'approved') stats.completed += 1;
-      else if (task.status === 'in-progress') stats.inProgress += 1;
-      else if (!task.isOverdue) stats.pending += 1;
+      if (matches(task, 'overdue')) stats.overdue += 1;
+      else if (matches(task, 'completed')) stats.completed += 1;
+      else if (matches(task, 'in-progress')) stats.inProgress += 1;
+      else if (matches(task, 'pending')) stats.pending += 1;
     });
 
-    const paginated = paginateTasks(filtered, req);
-    return res.json({ success: true, tasks: paginated.tasks, stats, pagination: paginated, total: paginated.total });
+    const { tasks: pageTasks, ...pagination } = paginateTasks(filtered, req);
+    return res.json({ success: true, tasks: pageTasks, stats, pagination, total: pagination.total });
   } catch (err) {
     console.error('getUserAssignedByTasks error:', err);
     return res.status(500).json({ success: false, error: 'Could not load assigned tasks' });

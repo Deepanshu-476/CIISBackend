@@ -119,6 +119,22 @@ test('Employee Tasks shares Task Management membership and status counts', async
   const legacyView = await call(employeeTasks.getUserAllTasksPaginated, employee, params);
   assert.ok(legacyView.body.tasks.some(task => task.title === 'Created for coworker'));
 
+  const assigned = await call(employeeTasks.getUserAssignedByTasks, employee, { ...params, status: 'completed', search: 'coworker' });
+  assert.equal(assigned.statusCode, 200);
+  assert.equal(assigned.body.stats.completed, 1);
+  assert.equal(assigned.body.pagination.total, 1);
+  assert.equal(assigned.body.tasks[0].title, 'Created for coworker');
+  assert.equal(assigned.body.tasks[0].assignedUsers[0].name, coworker.name);
+
+  const assignedWithoutGrant = await call(employeeTasks.getUserAssignedByTasks, coworker, params, employee._id);
+  assert.equal(assignedWithoutGrant.statusCode, 403);
+  const assignedAcrossCompany = await call(employeeTasks.getUserAssignedByTasks, outsider, params, employee._id);
+  assert.equal(assignedAcrossCompany.statusCode, 404);
+
+  const outgoingAdmin = await call(employeeTasks.getAssignedTasks, employee, params);
+  assert.equal(outgoingAdmin.statusCode, 200);
+  assert.deepEqual(outgoingAdmin.body.tasks.map(task => task.title), ['Created for coworker']);
+
   const denied = await call(employeeTasks.getUserAllTasksPaginated, outsider,
     { ...params, scope: 'task-management' }, employee._id);
   assert.equal(denied.statusCode, 404);
