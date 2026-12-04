@@ -111,16 +111,29 @@ function isPersonalSelfTaskTurn(message = '', currentDraft = null) {
   if (extractMultipleAssignees(message).names.length > 0) {
     return false;
   }
-  if (currentDraft?.intent === 'self_task' || currentDraft?.taskFor === 'self') {
-    const msgLow = String(message || '').toLowerCase();
-    if (!/\b(?:assign|team|member|project|client|plan|export|attend)\b/i.test(msgLow)) {
-      return true;
-    }
+  const msgLow = String(message || '').toLowerCase();
+  const nonPersonalDomainRx = /\b(?:assign\w*|kisko|kaun|kon|team|member|staff|project|client|plan|export|attend\w*|perform\w*|workload|productivity|score|rating|reports?|present|absent|late|leaves?|holidays?|clock|check[\s-]?in)\b|प्रोजेक्ट|क्लाइंट|असाइन|हाजिरी|छुट्टी/iu;
+  if (nonPersonalDomainRx.test(msgLow)) {
+    return false;
   }
-  const msg = String(message || '').toLowerCase();
-  const mentionsPersonal = /\b(?:personal|parsonal|parasting|self|mera\s+(?:ek\s+)?task|mere\s+(?:ek\s+)?(?:[a-z]+\s+)?task|mere\s+liye|apne\s+liye)\b/i.test(msg);
-  const mentionsOtherDomain = /\b(?:assign|kisko|kaun|kon|team|member|staff|project|client|plan|export|attend|प्रोजेक्ट|क्लाइंट|असाइन)\b/iu.test(msg);
-  return mentionsPersonal && !mentionsOtherDomain;
+
+  // normalizeDraft({}) sets intent:'self_task' / taskFor:'self' even on fresh empty drafts;
+  // only treat draft as an active self-task turn when real task fields/prompts exist.
+  const hasActiveSelfDraft = Boolean(
+    currentDraft &&
+    typeof currentDraft === 'object' &&
+    (
+      currentDraft.pendingToolCall ||
+      (currentDraft.title && String(currentDraft.title).trim()) ||
+      (Array.isArray(currentDraft.asked) && currentDraft.asked.length > 0)
+    )
+  );
+  if (hasActiveSelfDraft && (currentDraft?.intent === 'self_task' || currentDraft?.taskFor === 'self')) {
+    return true;
+  }
+
+  const mentionsPersonal = /\b(?:personal|parsonal|parasting|self|mera\s+(?:ek\s+)?task|mere\s+(?:ek\s+)?(?:[a-z]+\s+)?task|mere\s+liye|apne\s+liye)\b/i.test(msgLow);
+  return mentionsPersonal;
 }
 
 /**

@@ -2090,6 +2090,33 @@ describe('AI Task Agent Suite', () => {
       },
     });
     assert.ok(attToolNames.includes('get_my_attendance'), `Expected get_my_attendance in tools: ${attToolNames.join(', ')}`);
+
+    // CRITICAL END-TO-END CHECK: parseTaskRequest (which normalizes draft={} to intent:'self_task', taskFor:'self')
+    // MUST still pass get_employee_performance with forced toolChoice for "meri kal di performance batao"
+    let e2eTools = [];
+    let e2eToolChoice = null;
+    const e2eRes = await parseTaskRequest({
+      req: mockReq,
+      message: 'meri kal di performance batao',
+      language: 'hinglish',
+      draft: {},
+    }, {
+      now: fixedNow,
+      getScopeInfo: async () => mockScope,
+      companyUsers: [],
+      callGroqChatFn: async ({ tools, toolChoice }) => {
+        e2eTools = (tools || []).map((t) => t?.function?.name);
+        e2eToolChoice = toolChoice;
+        return {
+          content: 'Aapki kal ki performance score 82/100 thi.',
+          toolCalls: [],
+          usage: { total_tokens: 35 },
+        };
+      },
+    });
+    assert.ok(e2eTools.includes('get_employee_performance'), `Expected parseTaskRequest to pass get_employee_performance, got: ${e2eTools.join(', ')}`);
+    assert.equal(e2eToolChoice?.function?.name, 'get_employee_performance');
+    assert.match(e2eRes.reply, /82\/100/);
   });
 });
 

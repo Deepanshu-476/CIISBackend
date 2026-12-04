@@ -86,4 +86,45 @@ describe('AI aggregate analytics privacy and phrase rule testing', () => {
     assert.equal(nextCalled, false);
     assert.equal(body.success, false);
   });
+
+  it('casts companyId query param to ObjectId inside getAnalytics aggregation $match stages', async () => {
+    const mongoose = require('mongoose');
+    const Analytics = require('../models/AiAssistantAnalytics');
+    const UnknownTermAnalytics = require('../models/AiUnknownTermAnalytics');
+    const Company = require('../models/Company');
+    const origAnalyticsAgg = Analytics.aggregate;
+    const origUnknownAgg = UnknownTermAnalytics.aggregate;
+    const origCompanyFind = Company.find;
+    const capturedMatches = [];
+    const targetId = new mongoose.Types.ObjectId().toHexString();
+
+    Analytics.aggregate = async pipeline => {
+      capturedMatches.push(pipeline[0].$match);
+      return [];
+    };
+    UnknownTermAnalytics.aggregate = async pipeline => {
+      capturedMatches.push(pipeline[0].$match);
+      return [];
+    };
+    Company.find = () => ({ select() { return this; }, sort() { return this; }, async lean() { return []; } });
+
+    try {
+      let statusCode = 200;
+      let body;
+      await controller.getAnalytics({ query: { companyId: targetId } }, {
+        status(code) { statusCode = code; return this; },
+        json(value) { body = value; return this; },
+      });
+      assert.equal(statusCode, 200);
+      assert.equal(body.success, true);
+      assert.equal(capturedMatches.length, 2);
+      assert.equal(capturedMatches[0].company instanceof mongoose.Types.ObjectId, true);
+      assert.equal(String(capturedMatches[0].company), targetId);
+      assert.equal(capturedMatches[1].company instanceof mongoose.Types.ObjectId, true);
+    } finally {
+      Analytics.aggregate = origAnalyticsAgg;
+      UnknownTermAnalytics.aggregate = origUnknownAgg;
+      Company.find = origCompanyFind;
+    }
+  });
 });

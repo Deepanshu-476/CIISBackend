@@ -64,8 +64,6 @@ const estimateTaskEffort = ({
     reasons.push('detailed specification');
   } else if (cleanDesc.length >= 90) {
     score += 1;
-  } else if (cleanDesc.length > 0 && cleanDesc.length < 35 && checkpointCount === 0 && !LARGE_KEYWORDS.test(combined)) {
-    score -= 1;
   }
 
   if (startDateTime && dueDateTime) {

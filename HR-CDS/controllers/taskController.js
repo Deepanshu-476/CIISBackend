@@ -477,15 +477,19 @@ const calculateTaskWork = (task, workWindow, range, userId) => {
     if (started) sessions.push({ start: started, end: windowEnd });
   }
 
-  let intervals = sessions
+  const rawIntervals = sessions
     .flatMap(session => workWindow.intervals.map(window => getClippedInterval(
       session.start, session.end, window.start, window.end
     )))
     .filter(Boolean);
+  const grossSeconds = getMergedIntervalSeconds(rawIntervals);
+  let intervals = rawIntervals;
   if (intervals.length && workWindow.breaks.length) {
     intervals = subtractBreakIntervals(intervals, workWindow.breaks);
   }
-  return { seconds: getMergedIntervalSeconds(intervals), intervals };
+  const netSeconds = getMergedIntervalSeconds(intervals);
+  const breakDeductedSeconds = Math.max(0, grossSeconds - netSeconds);
+  return { seconds: netSeconds, breakDeductedSeconds, intervals };
 };
 
 const getUserWorkWindow = async (userId, query, companyCode = '') => {
@@ -512,7 +516,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       { createdAt: { $gte: searchStart, $lte: searchEnd } },
       { updatedAt: { $gte: searchStart, $lte: searchEnd } }
     ]
-  }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
+  }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
 
   let attendance = pickBestAttendanceRecord(attendanceCandidates, requestedDateKey);
 
@@ -542,7 +546,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
           }
         }
       ]
-    }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
+    }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1, inTime: -1, date: -1 }).lean();
 
     attendance = pickBestAttendanceRecord(nearbyAttendance, requestedDateKey);
   }
@@ -553,7 +557,7 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       user: userQuery,
       ...(attendanceCompanyCode ? { companyCode: buildExactCompanyCodeFilter(attendanceCompanyCode) } : {}),
       isClockedIn: true
-    }).select('date inTime outTime isClockedIn breaks status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1 }).lean();
+    }).select('date inTime outTime isClockedIn breaks autoBreaks breakMinutes status totalTime lateBy earlyLeave createdAt updatedAt companyCode').sort({ updatedAt: -1 }).lean();
   }
 
   // Aggregate one attendance interval per India calendar day. Earlier code
@@ -585,11 +589,14 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
   const start = intervals[0]?.start || clockIn;
   const end = intervals[intervals.length - 1]?.end || rawClockOut;
 
+  const breaks = breakIntervals([...byDay.values()], now);
+  const totalBreakSeconds = getMergedIntervalSeconds(breaks);
+
   return {
     start,
     end,
     intervals,
-    breaks: breakIntervals([...byDay.values()], now),
+    breaks,
     attendance,
     summary: {
       hasAttendance: Boolean(attendance),
@@ -597,7 +604,9 @@ const getUserWorkWindow = async (userId, query, companyCode = '') => {
       clockOut: rawClockOut,
       isClockedIn: Boolean(attendance?.isClockedIn),
       totalClockedSeconds: totalSeconds,
-      totalClockedLabel: secondsToDurationLabel(totalSeconds)
+      totalClockedLabel: secondsToDurationLabel(totalSeconds),
+      totalBreakSeconds,
+      totalBreakMinutes: Math.round(totalBreakSeconds / 60),
     }
   };
 };
@@ -3853,12 +3862,15 @@ exports.getUserAllTasksPaginated = async (req, res) => {
 
     const allTasksWithWorkTime = allTasks.map(task => {
       const work = calculateTaskWork(task, workWindow, range, userId);
+      const breakDeductedSeconds = Number(work.breakDeductedSeconds || 0);
       return {
         ...task,
         trackingUserId: userId,
         workTime: {
           seconds: work.seconds,
-          label: secondsToDurationLabel(work.seconds)
+          label: secondsToDurationLabel(work.seconds),
+          breakDeductedSeconds,
+          breakDeductedMinutes: Math.round(breakDeductedSeconds / 60)
         },
         __workIntervals: work.intervals
       };
