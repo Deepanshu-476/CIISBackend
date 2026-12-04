@@ -58,31 +58,6 @@ test('catalog and write endpoint honor both plan and company access', async t =>
   assert.equal((await http('/:pageKey', 'put', { ...req, params: { pageKey: 'department' }, body: {} })).status, 403);
 });
 
-test('cached page catalog reflects plan and company access changes immediately', async t => {
-  const user = { ...editor, _id: '507f1f77bcf86cd799439094' };
-  let planPages = ['emp-details'];
-  let companyPages = ['emp-details', 'emp-leaves', 'holiday'];
-  t.mock.method(Company, 'findById', () => query({
-    selectedPlan: '507f1f77bcf86cd799439016',
-    allowedPages: companyPages,
-  }));
-  t.mock.method(Plan, 'findById', () => query({ allowedPages: planPages }));
-  t.mock.method(PagePermission, 'find', () => query([]));
-  const request = { user, query: { includeAccess: 'true' } };
-  const checkPages = async expected => {
-    const { status, body } = await http('/pages', 'get', request);
-    assert.equal(status, 200);
-    assert.deepEqual(body.pages.map(record => record.pageKey), expected);
-    assert.deepEqual(body.accessPages.map(record => record.pageKey), expected);
-  };
-
-  await checkPages(['emp-details']);
-  planPages = ['emp-leaves', 'holiday'];
-  await checkPages(['emp-leaves', 'holiday']);
-  companyPages = ['holiday'];
-  await checkPages(['holiday']);
-});
-
 test('staff grants apply to the granted action and tenant only', async t => {
   fixtures(t);
   const paths = [page.path];

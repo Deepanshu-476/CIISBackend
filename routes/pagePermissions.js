@@ -1,6 +1,5 @@
 const express = require('express');
 const mongoose = require('mongoose');
-const crypto = require('crypto');
 const PagePermission = require('../models/PagePermission');
 const { isCompanyOwner: isCompanyOwnerRole } = require('../middleware/pageAccess');
 const { isAutoFullAccessPage, expandAutoFullAccessPageDoc, resolveUserSidebarConfig, userHasAutoFullAccessPage } = require('../utils/autoFullAccessPages');
@@ -14,9 +13,7 @@ const Department = require('../models/Department');
 const Leave = require('../HR-CDS/models/Leave');
 const { protect, isCompanyOwner } = require('../middleware/authMiddleware');
 const { notifyDirectUsers } = require('../HR-CDS/utils/systemNotificationService');
-const { getCacheKey, getOrSetCached, invalidateCache, getCached, setCached } = require('../utils/inMemoryCache');
-const PAGE_ACCESS_CACHE_PREFIX = 'page-access|';
-const PAGE_ACCESS_CACHE_MS = Number(process.env.PAGE_ACCESS_CACHE_MS || 60 * 1000);
+const { getCacheKey, getOrSetCached, invalidateCache } = require('../utils/inMemoryCache');
 
 const router = express.Router();
 
@@ -512,11 +509,6 @@ const resolveVisibilityForUser = async (companyId, userId) => {
 };
 
 router.use(protect);
-// Any change to page permissions clears the cached access answers on this server.
-router.use((req, res, next) => {
-  if (req.method !== 'GET') invalidateCache(PAGE_ACCESS_CACHE_PREFIX);
-  next();
-});
 
 router.get('/pages', async (req, res) => {
   try {
@@ -532,25 +524,6 @@ router.get('/pages', async (req, res) => {
       const configs = await PagePermission.find({ company: companyId })
         .select('company companyCode pageKey path approvers viewUsers editUsers deleteUsers generateUsers lockUsers unlockUsers userAccessScopes updatedAt')
         .lean();
-      // Every page load asked for this and it took 2-3 s (one await per app page, no cache).
-      // The answer depends on the company's plan, its page settings and this user, so the cache key
-      // includes all three: a plan or permission change on either server gives a new key at once.
-      // Sidebar changes clear it on this server; otherwise it lives PAGE_ACCESS_CACHE_MS.
-      const configsVersion = configs.reduce((max, c) => Math.max(max, c.updatedAt ? new Date(c.updatedAt).getTime() : 0), 0);
-      const entitlementVersion = JSON.stringify({
-        plan: [...entitlements.plan].sort(),
-        company: entitlements.company ? [...entitlements.company].sort() : null,
-      });
-      const accessCacheKey = [
-        PAGE_ACCESS_CACHE_PREFIX + companyId,
-        req.user?._id || req.user?.id,
-        req.user?.companyRole || req.user?.role || '',
-        req.user?.updatedAt ? new Date(req.user.updatedAt).getTime() : '',
-        configs.length, configsVersion,
-        crypto.createHash('sha1').update(entitlementVersion).digest('hex'),
-      ].join('|');
-      const cachedAccess = getCached(accessCacheKey);
-      if (cachedAccess) return res.json(cachedAccess);
       const configByPath = new Map(configs.map(c => [c.path, c]));
       const configByPageKey = new Map(configs.map(c => [normalizePageEntitlementKey(c.pageKey), c]));
       const isAdminOrOwner = isCompanyOwnerRole(req.user) || hasCompanyRegistrationAdminAccess(req.user);
@@ -574,7 +547,7 @@ router.get('/pages', async (req, res) => {
         decoratePageSummaries(companyId, configs),
         decoratePages(companyId, configs)
       ]);
-      return res.json(setCached(accessCacheKey, {
+      return res.json({
         success: true,
         pages: pageSummaries.filter(isEnabled),
         accessPages: accessPages.filter(isEnabled).map(page => ({
@@ -591,7 +564,7 @@ router.get('/pages', async (req, res) => {
           ...(autoFullAccessKeys.has(pageKey) && { hasAutoFullAccess: true }),
           ...(path === REGISTER_REQUEST_PATH && hasCompanyRegistrationAdminAccess(req.user) && { canManageRegistrationRequests: true })
         }))
-      }, PAGE_ACCESS_CACHE_MS));
+      });
     }
 
     const pages = (await decoratePageSummaries(companyId)).filter(isEnabled);

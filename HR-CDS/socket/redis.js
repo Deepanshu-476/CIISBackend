@@ -17,8 +17,6 @@ const attachRedisAdapter = async (io) => {
     await Promise.all([pubClient.connect(), subClient.connect()]);
     io.adapter(createAdapter(pubClient, subClient, {
       key: process.env.SOCKET_REDIS_PREFIX || 'ciis-socket',
-      // Default is 5000 ms: one slow server made every fetchSockets() wait 5 s.
-      requestsTimeout: Number(process.env.SOCKET_REQUESTS_TIMEOUT_MS || 1500),
     }));
     console.log('[socket] Redis adapter attached');
     return pubClient;
