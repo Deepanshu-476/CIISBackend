@@ -119,6 +119,29 @@ const createLead = async (req, res, next, { company, assignToSelf = false }) => 
 };
 exports.createLead = createLead;
 exports.create = (req, res, next) => createLead(req, res, next, { company: req.crmCompany });
+exports.getOne = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid lead ID.' });
+    const item = await Lead.findOne({ _id: req.params.id, company: req.crmCompany }).lean();
+    return item ? res.json({ item }) : res.status(404).json({ message: 'Lead not found.' });
+  } catch (error) { next(error); }
+};
+exports.activity = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid lead ID.' });
+    const lead = await Lead.findOne({ _id: req.params.id, company: req.crmCompany }).select('createdAt createdByName activityHistory callHistory notes').lean();
+    if (!lead) return res.status(404).json({ message: 'Lead not found.' });
+    const assignments = await require('../models/LeadAssignmentHistory').find({ company: req.crmCompany, lead: lead._id }).lean();
+    const events = [
+      { action: 'Lead created', userName: lead.createdByName || 'Unknown', createdAt: lead.createdAt },
+      ...(lead.activityHistory || []),
+      ...assignments.map(a => ({ action: `Lead ${a.action}${a.toUserName ? ` to ${a.toUserName}` : ''}`, userName: a.performedByName || 'Unknown', createdAt: a.createdAt })),
+      ...(lead.callHistory || []).map(c => ({ action: `Call: ${c.outcome || c.callType || 'recorded'}`, userName: c.createdByName || 'Unknown', createdAt: c.date })),
+      ...(lead.notes || []).filter(n => /^Stage changed from /.test(n.message || '')).map(n => ({ action: n.message, createdAt: n.createdAt }))
+    ].filter(e => e.createdAt).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    return res.json({ events });
+  } catch (error) { next(error); }
+};
 exports.update = async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid lead ID.' });
@@ -131,7 +154,23 @@ exports.update = async (req, res, next) => {
     if (Object.keys(errors).length) return res.status(400).json({ message: 'Please check the highlighted fields.', errors });
     const existing = await Lead.findOne({ company: req.crmCompany, _id: { $ne: lead._id }, $or: [{ phone: data.phone }, ...(data.email ? [{ email: data.email }] : [])] }).lean();
     if (existing) return res.status(409).json({ message: `A lead with this ${existing.phone === data.phone ? 'phone' : 'email'} already exists.` });
-    for (const key of fields) lead[key] = data[key];
+    const changes = [];
+    for (const key of fields) if (Object.prototype.hasOwnProperty.call(req.body, key)) {
+      if (String(lead[key] || '') !== String(data[key] || '')) changes.push({ field: key, from: String(lead[key] || ''), to: String(data[key] || '') });
+      lead[key] = data[key];
+    }
+    for (const [key, Model, label] of [['leadType', LeadType, 'lead type'], ['leadSource', LeadSource, 'lead source']]) {
+      if (!Object.prototype.hasOwnProperty.call(req.body, key)) continue;
+      const value = req.body[key];
+      if (value && !mongoose.isValidObjectId(value)) return res.status(400).json({ message: `Invalid ${label}.` });
+      const selected = value ? await Model.findOne({ _id: value, company: req.crmCompany, status: 'Active' }).lean() : null;
+      if (value && !selected) return res.status(400).json({ message: `This ${label} is unavailable or inactive.` });
+      if (String(lead[key] || '') !== String(selected?._id || '')) changes.push({ field: key, from: lead[`${key}Name`] || '', to: selected?.name || '' });
+      lead[key] = selected?._id || null;
+      lead[`${key}Name`] = selected?.name || '';
+      if (key === 'leadSource') lead.source = selected?.name || '';
+    }
+    if (changes.length) lead.activityHistory.push({ action: 'Lead updated', user: req.user._id || req.user.id, userName: req.user.name || 'Unknown', changes });
     await lead.save();
     return res.json({ item: lead });
   } catch (error) { next(error); }
