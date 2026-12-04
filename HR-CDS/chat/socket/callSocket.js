@@ -198,6 +198,7 @@ const rosterOf = (room) => Object.entries(room?.participants || {}).map(([userId
     userId,
     status: participant.status,
     muted: participant.status === "joined" ? participant.muted : undefined,
+    cameraOff: participant.status === "joined" ? participant.cameraOff : undefined,
     user: participant.user || participant.invitedUser || { _id: userId, name: "Participant" },
     addedBy: participant.addedBy || null,
     addedByName: participant.addedByName || "",
@@ -772,6 +773,18 @@ const callSocket = (io, socket) => {
     };
     socket.on("call:mic-state", (data = {}) => updateParticipantSocket(data));
     socket.on("call:rebind", (data = {}) => updateParticipantSocket(data, true));
+    socket.on("call:camera-state", (data = {}) => {
+        const callId = data.callId?.toString();
+        if (!callId || typeof data.cameraOff !== "boolean") return;
+        participantUpdates = participantUpdates.then(() => callStore.withCallLock(callId, async () => {
+            const room = await callStore.get(callId);
+            const participant = room?.participants?.[socket.userId];
+            if (participant?.status !== "joined" || participant.socketId !== socket.id) return;
+            participant.cameraOff = data.cameraOff;
+            await callStore.save(room);
+            broadcastRoster(io, room);
+        })).catch(error => console.error("Unable to update camera state", error));
+    });
     socket.on("call:mute-participant", async (data = {}, callback) => {
         const reply = result => { if (typeof callback === "function") callback(result); };
         const callId = data.callId?.toString();

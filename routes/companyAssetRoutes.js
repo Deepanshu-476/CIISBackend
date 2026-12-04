@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
-const { protect, isSuperAdminUser } = require('../middleware/authMiddleware');
+const { protect, isPlatformOwner } = require('../middleware/authMiddleware');
+const { isCompanyOwner, isClientLogin, hasGrantedPageAction } = require('../middleware/pageAccess');
+const { getCompanyPageEntitlements, isPageEntitled } = require('../utils/companyPageEntitlements');
 const PagePermission = require('../models/PagePermission');
 const {
   getCompanyAssets,
@@ -23,20 +25,18 @@ const ASSET_PERMISSION_PATHS = [
 
 const checkAssetPermission = async (user, action = 'view') => {
   if (!user) return { allowed: false, branchScope: null };
-  if (isSuperAdminUser(user)) return { allowed: true, branchScope: null };
-
-  const roles = [user.companyRole, user.jobRole, user.role]
-    .filter(Boolean)
-    .map(r => String(r).trim().toLowerCase().replace(/[\s_-]+/g, '_'));
-
-  const isOwner = roles.some(r => ['owner', 'company_owner', 'companyowner', 'super_admin', 'superadmin'].includes(r));
-  if (isOwner) return { allowed: true, branchScope: null };
-
-  const isFallbackAdmin = roles.some(r => ['admin', 'company_admin', 'hr'].includes(r));
+  if (isClientLogin(user)) return { allowed: false, branchScope: null };
+  if (isPlatformOwner(user)) return { allowed: true, branchScope: null };
 
   const companyId = user.company?._id || user.company || user.companyId;
   const userId = String(user._id || user.id || '');
   if (!companyId || !userId) return { allowed: false, branchScope: null };
+
+  const entitlements = await getCompanyPageEntitlements(companyId);
+  if (!isPageEntitled(entitlements, { path: '/ciisUser/company-assets', pageKey: 'company-assets' })) {
+    return { allowed: false, branchScope: null };
+  }
+  if (isCompanyOwner(user)) return { allowed: true, branchScope: null };
 
   const page = await PagePermission.findOne({
     company: companyId,
@@ -46,61 +46,19 @@ const checkAssetPermission = async (user, action = 'view') => {
     ]
   }).lean();
 
-  const extractIds = (arr) => (arr || []).map(item => String(item?.user?._id || item?.user || '')).filter(Boolean);
-  const extractScopedIds = (scopes, type) => (scopes || [])
-    .filter(s => String(s?.accessType || '').trim().toLowerCase() === type)
-    .map(s => String(s?.user?._id || s?.user || '')).filter(Boolean);
+  if (!page || !hasGrantedPageAction(page, userId, action)) return { allowed: false, branchScope: null };
 
-  if (!page) {
-    return { allowed: isFallbackAdmin, branchScope: null };
-  }
-
-  const configuredUserIds = [
-    ...extractIds(page.viewUsers),
-    ...extractIds(page.editUsers),
-    ...extractIds(page.deleteUsers),
-    ...extractIds(page.approvers),
-    ...(page.userAccessScopes || []).map(s => String(s?.user?._id || s?.user || '')).filter(Boolean)
-  ];
-
-  if (configuredUserIds.length === 0) {
-    return { allowed: isFallbackAdmin, branchScope: null };
-  }
-
-  const userScopes = (page.userAccessScopes || []).filter(s => String(s?.user?._id || s?.user || '') === userId);
+  const userScopes = (page.userAccessScopes || []).filter(s =>
+    String(s?.user?._id || s?.user || '') === userId && s.accessType === action);
   let branchScope = null;
   if (userScopes.length > 0) {
-    const matchingScope = userScopes.find(s => s.accessType === action) || userScopes.find(s => s.accessType === 'view') || userScopes[0];
-    const bIds = (Array.isArray(matchingScope?.branchIds) ? matchingScope.branchIds : []).map(b => String(b).trim());
-    if (bIds.length > 0 && !bIds.includes('all')) {
-      branchScope = bIds;
+    const scopes = userScopes.map(scope => (scope.branchIds || []).map(b => String(b).trim()));
+    if (scopes.every(ids => ids.length > 0 && !ids.includes('all'))) {
+      branchScope = [...new Set(scopes.flat())];
     }
   }
 
-  if (action === 'delete') {
-    const deleteIds = new Set([
-      ...extractIds(page.deleteUsers),
-      ...extractScopedIds(page.userAccessScopes, 'delete')
-    ]);
-    return { allowed: deleteIds.has(userId), branchScope };
-  }
-
-  if (action === 'edit') {
-    const editIds = new Set([
-      ...extractIds(page.editUsers),
-      ...extractScopedIds(page.userAccessScopes, 'edit')
-    ]);
-    return { allowed: editIds.has(userId), branchScope };
-  }
-
-  const viewIds = new Set([
-    ...extractIds(page.viewUsers),
-    ...extractIds(page.editUsers),
-    ...extractIds(page.deleteUsers),
-    ...extractIds(page.approvers),
-    ...(page.userAccessScopes || []).map(s => String(s?.user?._id || s?.user || '')).filter(Boolean)
-  ]);
-  return { allowed: viewIds.has(userId), branchScope };
+  return { allowed: true, branchScope };
 };
 
 const requireAssetManager = (action = 'view') => async (req, res, next) => {
@@ -135,3 +93,4 @@ router.route('/:id')
 router.put('/:id/status', requireAssetManager('edit'), updateCompanyAssetStatus);
 
 module.exports = router;
+module.exports.checkAssetPermission = checkAssetPermission;
