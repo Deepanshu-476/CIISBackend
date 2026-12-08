@@ -135,6 +135,8 @@ const syncCallArtifacts = async (req, { id, outcome, notes, nextDate, noteOnly, 
     await FollowUp.updateMany({ ...pendingFilter, _id: { $ne: replacement._id } }, { $set: { status: 'done' } });
   } else if (terminal.includes(outcome)) {
     await FollowUp.updateMany(pendingFilter, { $set: { status: 'done' } });
+  } else if (outcome !== 'Note Added') {
+    await FollowUp.updateMany({ ...pendingFilter, date: { $lte: new Date() } }, { $set: { status: 'done' } });
   }
 };
 

@@ -16,6 +16,7 @@ const leadSchema = new mongoose.Schema({
   customField4: String,
   customField5: String,
   remarks: String,
+  activityHistory: [{ action: String, user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, userName: String, changes: [{ field: String, from: String, to: String }], createdAt: { type: Date, default: Date.now } }],
   name: { type: String },
   phone: { type: String },
   email: String,
