@@ -70,17 +70,15 @@ router.post('/templates', templates.requireAdmin, templates.create);
 router.put('/templates/:templateId', templates.requireAdmin, templates.update);
 router.delete('/templates/:templateId', templates.requireAdmin, templates.remove);
 router.get('/:id', requireCrmPagePermission(telecallerPaths), controller.getOne);
+router.patch('/:id', (req, res, next) => enabled(req.telecallerPages, 'assigned-calls') ? next() : res.status(403).json({ message: 'Assigned calls are not enabled.' }), requireCrmPagePermission('/ciisUser/telecaller/assigned-calls', 'edit'), controller.updateAssignedLead);
 router.post('/:id/calls', (req, res, next) => {
-  if (!enabled(req.telecallerPages, 'call-workspace') && !(req.body?.outcome === 'Note Added' && enabled(req.telecallerPages, 'lead-detail'))) {
+  const candidates = req.body?.outcome === 'Note Added' ? ['lead-detail', 'call-workspace'] : ['call-workspace'];
+  const entitledPaths = candidates.filter(slug => enabled(req.telecallerPages, slug)).map(slug => `/ciisUser/telecaller/${slug}`);
+  if (!entitledPaths.length) {
     return res.status(403).json({ message: 'This call update page is not enabled for your company.' });
   }
-  next();
-}, (req, res, next) => requireCrmPagePermission(
-  req.body?.outcome === 'Note Added'
-    ? ['/ciisUser/telecaller/lead-detail', '/ciisUser/telecaller/call-workspace']
-    : '/ciisUser/telecaller/call-workspace',
-  'edit'
-)(req, res, next), controller.save);
+  return requireCrmPagePermission(entitledPaths, 'edit')(req, res, next);
+}, controller.save);
 
 const path = require('path');
 const fs = require('fs');

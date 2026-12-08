@@ -61,6 +61,8 @@ const matchesPage = (keys, page) => {
   }
   if (path.startsWith('crm/')) return keys.has(crmKeys.get(path)) || keys.has('crm') || keys.has('admin-crm');
   if (path.startsWith('telecaller/')) {
+    if (path === 'telecaller/add-lead' &&
+        (keys.has('telecaller/call-workspace') || keys.has('admin-telecaller-call-workspace'))) return true;
     return ['telecaller', 'admin-telecaller', 'crm'].some(key => keys.has(key)) ||
       keys.has(`admin-telecaller-${path.slice('telecaller/'.length)}`);
   }

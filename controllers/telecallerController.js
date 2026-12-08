@@ -17,11 +17,6 @@ const outcomes = ['Connected', 'Interested', 'Not Interested', 'Need Callback', 
 const callbacks = ['Need Callback', 'Follow-up', 'Call Later'];
 const terminal = ['Converted', 'Call Closed'];
 const scope = (req, company = req.telecallerCompany) => {
-  const role = String(req.user?.role || req.user?.companyRole || '').toLowerCase();
-  const isAdmin = ['admin', 'owner', 'superadmin', 'company_admin', 'company admin'].includes(role);
-  if (isAdmin) {
-    return { company };
-  }
   return { company, assignedTo: req.user._id || req.user.id };
 };
 exports.leadScope = scope;
@@ -144,6 +139,29 @@ exports.list = async (req, res, next) => {
   try {
     const items = await populated(Lead.find(scope(req)).sort({ assignedAt: -1, _id: -1 }));
     res.json({ items: (items || []).map(formatLeadForClient) });
+  } catch (error) { next(error); }
+};
+
+exports.updateAssignedLead = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid lead ID.' });
+    const name = String(req.body.name || '').trim();
+    const phone = String(req.body.phone || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const address = String(req.body.address || '').trim();
+    if (!name || name.length > 100 || !/^\d{10}$/.test(phone) || address.length > 1000 || (email && !require('validator').isEmail(email))) {
+      return res.status(400).json({ message: 'Enter a valid name, 10-digit phone number and email.' });
+    }
+    const filter = { ...scope(req), _id: req.params.id };
+    const current = await Lead.findOne(filter).select('phone email').lean();
+    if (!current) return res.status(404).json({ message: 'Assigned lead not found.' });
+    const checks = [...(phone !== current.phone ? [{ phone }] : []), ...(email && email !== (current.email || '') ? [{ email }] : [])];
+    const duplicate = checks.length && await Lead.exists({ company: req.telecallerCompany, _id: { $ne: req.params.id }, $or: checks });
+    if (duplicate) return res.status(409).json({ message: 'Phone or email is already used by another lead.' });
+    const lead = await Lead.findOneAndUpdate(filter, { $set: { name, phone, email, address } }, { new: true, runValidators: true }).lean();
+    if (!lead) return res.status(404).json({ message: 'Assigned lead not found.' });
+    await cascadeLeadUpdate(lead._id, { name, phone, email, address });
+    res.json({ item: formatLeadForClient(lead) });
   } catch (error) { next(error); }
 };
 
@@ -287,10 +305,7 @@ const CALL_BUCKET_EXPR = {
 exports.callLogs = async (req, res, next) => {
   try {
     const CallLog = require('../models/CallLog');
-    const filter = { company: req.telecallerCompany };
-    const role = String(req.user?.role || req.user?.companyRole || '').toLowerCase();
-    const isAdmin = ['admin', 'owner', 'superadmin', 'company_admin', 'company admin'].includes(role);
-    if (!isAdmin) filter.agent = req.user._id || req.user.id;
+    const filter = { company: req.telecallerCompany, agent: req.user._id || req.user.id };
     if (req.query?.leadId && mongoose.isValidObjectId(req.query.leadId)) filter.lead = req.query.leadId;
     if (req.query?.type) filter.callType = new RegExp(`^${String(req.query.type).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
     if (req.query?.status) filter.status = String(req.query.status).toLowerCase();
