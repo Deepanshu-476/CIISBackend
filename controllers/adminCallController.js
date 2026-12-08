@@ -49,15 +49,142 @@ function displayDateTime(date) {
 // 1. Dashboard Aggregations
 exports.dashboard = async (req, res, next) => {
   try {
-    res.json(await cachedCrmSummary('dashboard', String(req.crmCompany), () => buildDashboard(req.crmCompany)));
+    const rawRange = String(req.query?.range || 'all').toLowerCase().trim();
+    const range = ['today', 'yesterday', '7d', '30d', 'all'].includes(rawRange) ? rawRange : 'all';
+    const rawAgentId = String(req.query?.agentId || '').trim();
+    const agentId = mongoose.isValidObjectId(rawAgentId) ? rawAgentId : '';
+    const source = String(req.query?.source || '').trim().slice(0, 100);
+    const params = { range, agentId, source };
+    if (String(req.query?.refresh || '') === '1') {
+      return res.json(await buildDashboard(req.crmCompany, params));
+    }
+    const cacheKey = `dashboard:${range}:${agentId || 'all'}:${source || 'all'}`;
+    res.json(await cachedCrmSummary(cacheKey, String(req.crmCompany), () => buildDashboard(req.crmCompany, params)));
   } catch (error) { next(error); }
 };
 
-const buildDashboard = async (company) => {
+const formatHourLabel = (hour) => {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  if (h === 0) return '12 AM';
+  if (h < 12) return `${h} AM`;
+  if (h === 12) return '12 PM';
+  return `${h - 12} PM`;
+};
+
+const calcDeltaPct = (curr, prev) => {
+  if (!prev && !curr) return 0;
+  if (!prev) return 100;
+  return Math.round(((curr - prev) / prev) * 100);
+};
+
+const getRangeWindow = (range, todayStart, todayEnd) => {
+  const DAY_MS = 24 * 60 * 60000;
+  if (range === 'today') {
+    return {
+      periodStart: todayStart,
+      periodEnd: todayEnd,
+      deltaCurrStart: todayStart,
+      deltaCurrEnd: todayEnd,
+      deltaPrevStart: new Date(todayStart.getTime() - DAY_MS),
+      deltaPrevEnd: todayStart,
+      deltaLabel: 'vs yesterday'
+    };
+  }
+  if (range === 'yesterday') {
+    const yStart = new Date(todayStart.getTime() - DAY_MS);
+    return {
+      periodStart: yStart,
+      periodEnd: todayStart,
+      deltaCurrStart: yStart,
+      deltaCurrEnd: todayStart,
+      deltaPrevStart: new Date(yStart.getTime() - DAY_MS),
+      deltaPrevEnd: yStart,
+      deltaLabel: 'vs prior day'
+    };
+  }
+  if (range === '7d') {
+    const periodStart = new Date(todayStart.getTime() - 6 * DAY_MS);
+    return {
+      periodStart,
+      periodEnd: null,
+      deltaCurrStart: periodStart,
+      deltaCurrEnd: null,
+      deltaPrevStart: new Date(periodStart.getTime() - 7 * DAY_MS),
+      deltaPrevEnd: periodStart,
+      deltaLabel: 'vs prev 7d'
+    };
+  }
+  if (range === '30d') {
+    const periodStart = new Date(todayStart.getTime() - 29 * DAY_MS);
+    return {
+      periodStart,
+      periodEnd: null,
+      deltaCurrStart: periodStart,
+      deltaCurrEnd: null,
+      deltaPrevStart: new Date(periodStart.getTime() - 30 * DAY_MS),
+      deltaPrevEnd: periodStart,
+      deltaLabel: 'vs prev 30d'
+    };
+  }
+  const deltaCurrStart = new Date(todayStart.getTime() - 6 * DAY_MS);
+  return {
+    periodStart: null,
+    periodEnd: null,
+    deltaCurrStart,
+    deltaCurrEnd: null,
+    deltaPrevStart: new Date(deltaCurrStart.getTime() - 7 * DAY_MS),
+    deltaPrevEnd: deltaCurrStart,
+    deltaLabel: 'vs prev 7d'
+  };
+};
+
+const buildDashboard = async (company, { range = 'all', agentId = '', source = '' } = {}) => {
   const now = new Date();
   const { start: todayStart, end: todayEnd } = getDayBounds(now);
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60000);
+  const companyObjectId = new mongoose.Types.ObjectId(String(company));
+  const agentObjectId = agentId && mongoose.isValidObjectId(agentId)
+    ? new mongoose.Types.ObjectId(String(agentId))
+    : null;
+  const sourceTrimmed = String(source || '').trim();
   const eligibleTelecallers = await telecallerUserIds(company);
+
+  const {
+    periodStart,
+    periodEnd,
+    deltaCurrStart,
+    deltaCurrEnd,
+    deltaPrevStart,
+    deltaPrevEnd,
+    deltaLabel
+  } = getRangeWindow(range, todayStart, todayEnd);
+
+  const periodCreatedMatch = periodStart
+    ? { createdAt: { $gte: periodStart, ...(periodEnd ? { $lt: periodEnd } : {}) } }
+    : {};
+  const currCreatedMatch = { createdAt: { $gte: deltaCurrStart, ...(deltaCurrEnd ? { $lt: deltaCurrEnd } : {}) } };
+  const prevCreatedMatch = { createdAt: { $gte: deltaPrevStart, $lt: deltaPrevEnd } };
+
+  const leadAttrFilter = {
+    ...(agentObjectId ? { assignedTo: agentObjectId } : {}),
+    ...(sourceTrimmed ? { $or: [{ leadSourceName: sourceTrimmed }, { source: sourceTrimmed }] } : {})
+  };
+  const callAttrFilter = {
+    ...(agentObjectId ? { agent: agentObjectId } : {}),
+    ...(sourceTrimmed ? { leadSourceName: sourceTrimmed } : {})
+  };
+  const followUpAttrFilter = {
+    ...(agentObjectId ? { agent: agentObjectId } : {})
+  };
+
+  const leadScopeFilter = { company: companyObjectId, ...periodCreatedMatch, ...leadAttrFilter };
+  const callScopeFilter = { company: companyObjectId, ...periodCreatedMatch, ...callAttrFilter };
+  const followUpScopeFilter = { company: companyObjectId, status: 'pending', ...followUpAttrFilter };
+
+  const hourlyWindowStart = range === 'yesterday'
+    ? new Date(todayStart.getTime() - 24 * 60 * 60000)
+    : todayStart;
+  const hourlyWindowEnd = range === 'yesterday' ? todayStart : todayEnd;
 
   const [
     totalLeads,
@@ -65,34 +192,98 @@ const buildDashboard = async (company) => {
     todaysCalls,
     convertedLeads,
     unassignedLeads,
+    unreturnedMissedCalls,
     pendingFollowUps,
     todaysFollowUps,
+    overdueFollowUps,
+    currWindowLeads,
+    prevWindowLeads,
+    currWindowCalls,
+    prevWindowCalls,
+    currWindowConverted,
+    prevWindowConverted,
     activeUsersList,
+    distinctSourcesFacet,
     leadStatusFacet,
+    sourcePerformanceFacet,
+    callHealthFacet,
+    hourlyCallsFacet,
     recentCallsList,
     todaysScheduleList
   ] = await Promise.all([
-    Lead.countDocuments({ company }),
-    CallLog.countDocuments({ company }),
-    CallLog.countDocuments({ company, createdAt: { $gte: todayStart, $lt: todayEnd } }),
-    Lead.countDocuments({ company, status: 'converted' }),
-    Lead.countDocuments({ company, assignedTo: null }),
-    FollowUp.countDocuments({ company, status: 'pending' }),
-    FollowUp.countDocuments({ company, status: 'pending', date: { $gte: todayStart, $lt: todayEnd } }),
+    Lead.countDocuments(leadScopeFilter),
+    CallLog.countDocuments(callScopeFilter),
+    CallLog.countDocuments({ company: companyObjectId, createdAt: { $gte: todayStart, $lt: todayEnd }, ...callAttrFilter }),
+    Lead.countDocuments({ ...leadScopeFilter, status: 'converted' }),
+    Lead.countDocuments({
+      company: companyObjectId,
+      assignedTo: null,
+      ...(sourceTrimmed ? { $or: [{ leadSourceName: sourceTrimmed }, { source: sourceTrimmed }] } : {})
+    }),
+    Lead.countDocuments({
+      company: companyObjectId,
+      lastMissedCallAt: { $ne: null },
+      status: { $nin: ['converted', 'closed'] },
+      ...leadAttrFilter
+    }),
+    FollowUp.countDocuments(followUpScopeFilter),
+    FollowUp.countDocuments({ ...followUpScopeFilter, date: { $gte: todayStart, $lt: todayEnd } }),
+    FollowUp.countDocuments({ ...followUpScopeFilter, date: { $lt: todayStart } }),
+    Lead.countDocuments({ company: companyObjectId, ...currCreatedMatch, ...leadAttrFilter }),
+    Lead.countDocuments({ company: companyObjectId, ...prevCreatedMatch, ...leadAttrFilter }),
+    CallLog.countDocuments({ company: companyObjectId, ...currCreatedMatch, ...callAttrFilter }),
+    CallLog.countDocuments({ company: companyObjectId, ...prevCreatedMatch, ...callAttrFilter }),
+    Lead.countDocuments({ company: companyObjectId, status: 'converted', ...currCreatedMatch, ...leadAttrFilter }),
+    Lead.countDocuments({ company: companyObjectId, status: 'converted', ...prevCreatedMatch, ...leadAttrFilter }),
     User.find(telecallerFilter(company, eligibleTelecallers)).select('name email role companyRole jobRole').lean(),
     Lead.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)) } },
+      { $match: { company: companyObjectId } },
+      { $group: { _id: { leadSourceName: '$leadSourceName', source: '$source' } } }
+    ]),
+    Lead.aggregate([
+      { $match: leadScopeFilter },
       { $group: { _id: { status: '$status', assigned: { $ne: ['$assignedTo', null] } }, count: { $sum: 1 } } }
     ]),
-    CallLog.find({ company })
+    Lead.aggregate([
+      { $match: leadScopeFilter },
+      {
+        $group: {
+          _id: { leadSourceName: '$leadSourceName', source: '$source' },
+          leads: { $sum: 1 },
+          converted: { $sum: { $cond: [{ $eq: ['$status', 'converted'] }, 1, 0] } }
+        }
+      }
+    ]),
+    CallLog.aggregate([
+      { $match: callScopeFilter },
+      {
+        $group: {
+          _id: { status: '$status', callType: '$callType' },
+          count: { $sum: 1 },
+          totalDuration: { $sum: { $ifNull: ['$duration', 0] } }
+        }
+      }
+    ]),
+    CallLog.aggregate([
+      { $match: { company: companyObjectId, createdAt: { $gte: hourlyWindowStart, $lt: hourlyWindowEnd }, ...callAttrFilter } },
+      {
+        $group: {
+          _id: { $hour: { date: '$createdAt', timezone: '+05:30' } },
+          calls: { $sum: 1 },
+          connected: { $sum: { $cond: [{ $eq: ['$status', 'answered'] }, 1, 0] } }
+        }
+      },
+      { $sort: { _id: 1 } }
+    ]),
+    CallLog.find(callScopeFilter)
       .sort({ createdAt: -1 })
-      .limit(10)
+      .limit(12)
       .populate('lead', 'name phone source')
       .populate('agent', 'name')
       .lean(),
-    FollowUp.find({ company, status: 'pending', date: { $gte: todayStart, $lt: todayEnd } })
+    FollowUp.find({ ...followUpScopeFilter, date: { $gte: todayStart, $lt: todayEnd } })
       .sort({ date: 1 })
-      .limit(10)
+      .limit(12)
       .populate('lead', 'name phone')
       .populate('agent', 'name')
       .lean()
@@ -100,6 +291,93 @@ const buildDashboard = async (company) => {
 
   const activeUsersCount = activeUsersList.length;
   const conversionRate = totalLeads ? Number(((convertedLeads / totalLeads) * 100).toFixed(1)) : 0;
+
+  let answeredCalls = 0;
+  let missedCalls = 0;
+  let notReachableCalls = 0;
+  let rejectedCalls = 0;
+  let outboundCalls = 0;
+  let inboundCalls = 0;
+  let totalTalkTimeSeconds = 0;
+
+  for (const row of callHealthFacet || []) {
+    const count = Number(row.count) || 0;
+    const duration = Number(row.totalDuration) || 0;
+    const status = String(row._id?.status || 'answered').toLowerCase().trim();
+    const callType = String(row._id?.callType || 'outbound').toLowerCase().trim();
+
+    totalTalkTimeSeconds += duration;
+    if (callType === 'inbound') inboundCalls += count;
+    else outboundCalls += count;
+
+    if (status === 'answered') answeredCalls += count;
+    else if (status === 'missed') missedCalls += count;
+    else if (status === 'not reachable') notReachableCalls += count;
+    else if (status === 'rejected') rejectedCalls += count;
+    else answeredCalls += count;
+  }
+
+  const connectRate = totalCalls ? Number(((answeredCalls / totalCalls) * 100).toFixed(1)) : 0;
+  const avgCallDurationSeconds = answeredCalls ? Math.round(totalTalkTimeSeconds / answeredCalls) : 0;
+
+  const callBreakdown = [
+    { key: 'answered', label: 'Connected', value: answeredCalls, color: '#10b981' },
+    { key: 'missed', label: 'Missed', value: missedCalls, color: '#f59e0b' },
+    { key: 'not reachable', label: 'Not Reachable', value: notReachableCalls, color: '#64748b' },
+    { key: 'rejected', label: 'Rejected', value: rejectedCalls, color: '#ef4444' }
+  ];
+
+  // Filter options: distinct sources across the company
+  const sourceNamesSet = new Set();
+  for (const row of distinctSourcesFacet || []) {
+    const name = String(row._id?.leadSourceName || row._id?.source || '').trim();
+    if (name) sourceNamesSet.add(name);
+  }
+  const availableSources = [...sourceNamesSet].sort((a, b) => a.localeCompare(b));
+
+  // Top Lead Sources ROI (normalized safely in JS)
+  const sourceMap = new Map();
+  for (const row of sourcePerformanceFacet || []) {
+    const rawName = String(row._id?.leadSourceName || row._id?.source || '').trim() || 'Direct / Manual';
+    const existing = sourceMap.get(rawName) || { source: rawName, leads: 0, converted: 0 };
+    existing.leads += Number(row.leads) || 0;
+    existing.converted += Number(row.converted) || 0;
+    sourceMap.set(rawName, existing);
+  }
+  const sourcePerformance = [...sourceMap.values()]
+    .sort((a, b) => (b.leads - a.leads) || (b.converted - a.converted))
+    .slice(0, 6)
+    .map(item => ({
+      ...item,
+      conversionRate: item.leads ? Number(((item.converted / item.leads) * 100).toFixed(1)) : 0
+    }));
+
+  const hourlyCallMap = new Map(
+    (hourlyCallsFacet || [])
+      .filter(row => Number.isFinite(Number(row._id)))
+      .map(row => [Number(row._id), { calls: row.calls || 0, connected: row.connected || 0 }])
+  );
+  const hourSet = new Set(Array.from({ length: 12 }, (_, idx) => idx + 9));
+  for (const h of hourlyCallMap.keys()) hourSet.add(h);
+  const hourlyCalls = [...hourSet]
+    .sort((a, b) => a - b)
+    .map(hour => {
+      const entry = hourlyCallMap.get(hour) || { calls: 0, connected: 0 };
+      return {
+        hour,
+        label: formatHourLabel(hour),
+        calls: entry.calls,
+        connected: entry.connected
+      };
+    });
+
+  const peakHourEntry = hourlyCalls.reduce(
+    (best, row) => (row.calls > best.calls ? row : best),
+    { hour: null, calls: 0 }
+  );
+  const peakHourLabel = peakHourEntry.calls > 0 && peakHourEntry.hour !== null
+    ? `${formatHourLabel(peakHourEntry.hour)} – ${formatHourLabel(peakHourEntry.hour + 1)}`
+    : '';
 
   // Pipeline Distribution
   const statusMap = (leadStatusFacet || []).reduce((acc, curr) => {
@@ -111,7 +389,7 @@ const buildDashboard = async (company) => {
 
   const pipelineData = [
     { name: 'New', value: statusMap['new:unassigned'] || 0, color: '#06b6d4' },
-    { name: 'Assigned', value: statusMap['new:assigned'] || 0, color: '#3b82f6' },
+    { name: 'Assigned', value: statusMap['new:assigned'] || 0, color: '#2563eb' },
     { name: 'Interested', value: statusMap['interested'] || 0, color: '#10b981' },
     { name: 'Follow-up', value: statusMap['follow-up'] || 0, color: '#f59e0b' },
     { name: 'Converted', value: convertedLeads, color: '#8b5cf6' },
@@ -121,15 +399,15 @@ const buildDashboard = async (company) => {
   // 30-Day Trend Aggregations for Leads, Calls, and scheduled Follow-Ups
   const [leadDays, callDays, followUpDays] = await Promise.all([
     Lead.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)), createdAt: { $gte: thirtyDaysAgo } } },
+      { $match: { company: companyObjectId, createdAt: { $gte: thirtyDaysAgo }, ...leadAttrFilter } },
       { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } }, count: { $sum: 1 } } }
     ]),
     CallLog.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)), createdAt: { $gte: thirtyDaysAgo } } },
+      { $match: { company: companyObjectId, createdAt: { $gte: thirtyDaysAgo }, ...callAttrFilter } },
       { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } }, count: { $sum: 1 } } }
     ]),
     FollowUp.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)), date: { $gte: thirtyDaysAgo } } },
+      { $match: { company: companyObjectId, date: { $gte: thirtyDaysAgo }, ...followUpAttrFilter } },
       { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$date', timezone: '+05:30' } }, count: { $sum: 1 } } }
     ])
   ]);
@@ -151,28 +429,72 @@ const buildDashboard = async (company) => {
     });
   }
 
-  // Team Performance Aggregation
-  const [agentCallsFacet, agentLeadsFacet, agentFollowUpsFacet] = await Promise.all([
+  // Team Performance & Live Today Pulse Aggregation (always computes full team unless source filtered)
+  const teamCallScope = {
+    company: companyObjectId,
+    ...periodCreatedMatch,
+    ...(sourceTrimmed ? { leadSourceName: sourceTrimmed } : {})
+  };
+  const teamTodayCallScope = {
+    company: companyObjectId,
+    createdAt: { $gte: todayStart, $lt: todayEnd },
+    ...(sourceTrimmed ? { leadSourceName: sourceTrimmed } : {})
+  };
+  const teamLeadScope = {
+    company: companyObjectId,
+    assignedTo: { $ne: null },
+    ...periodCreatedMatch,
+    ...(sourceTrimmed ? { $or: [{ leadSourceName: sourceTrimmed }, { source: sourceTrimmed }] } : {})
+  };
+
+  const [agentCallsFacet, agentTodayCallsFacet, agentLeadsFacet, agentFollowUpsFacet] = await Promise.all([
     CallLog.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)) } },
-      { $group: { _id: '$agent', totalCalls: { $sum: 1 } } }
+      { $match: teamCallScope },
+      {
+        $group: {
+          _id: '$agent',
+          totalCalls: { $sum: 1 },
+          connectedCalls: { $sum: { $cond: [{ $eq: ['$status', 'answered'] }, 1, 0] } },
+          totalDuration: { $sum: { $ifNull: ['$duration', 0] } },
+          lastCallAt: { $max: '$createdAt' }
+        }
+      }
+    ]),
+    CallLog.aggregate([
+      { $match: teamTodayCallScope },
+      {
+        $group: {
+          _id: '$agent',
+          todaysCalls: { $sum: 1 },
+          todaysDuration: { $sum: { $ifNull: ['$duration', 0] } },
+          lastCallAt: { $max: '$createdAt' }
+        }
+      }
     ]),
     Lead.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)), assignedTo: { $ne: null } } },
-      { $group: {
-        _id: '$assignedTo',
-        totalLeads: { $sum: 1 },
-        converted: { $sum: { $cond: [{ $eq: ['$status', 'converted'] }, 1, 0] } }
-      } }
+      { $match: teamLeadScope },
+      {
+        $group: {
+          _id: '$assignedTo',
+          totalLeads: { $sum: 1 },
+          converted: { $sum: { $cond: [{ $eq: ['$status', 'converted'] }, 1, 0] } }
+        }
+      }
     ]),
     FollowUp.aggregate([
-      { $match: { company: new mongoose.Types.ObjectId(String(company)) } },
+      { $match: { company: companyObjectId, ...periodCreatedMatch } },
       { $group: { _id: '$agent', totalFollowUps: { $sum: 1 } } }
     ])
   ]);
-  const agentCallMap = (agentCallsFacet || []).reduce((acc, c) => ({ ...acc, [String(c._id)]: c.totalCalls }), {});
+  const agentCallMap = (agentCallsFacet || []).reduce((acc, c) => ({ ...acc, [String(c._id)]: c }), {});
+  const agentTodayCallMap = (agentTodayCallsFacet || []).reduce((acc, c) => ({ ...acc, [String(c._id)]: c }), {});
   const agentLeadMap = (agentLeadsFacet || []).reduce((acc, l) => ({ ...acc, [String(l._id)]: l }), {});
   const agentFollowUpMap = (agentFollowUpsFacet || []).reduce((acc, f) => ({ ...acc, [String(f._id)]: f.totalFollowUps }), {});
+
+  const todaysTalkTimeSeconds = (agentTodayCallsFacet || []).reduce((sum, row) => {
+    if (agentObjectId && String(row._id) !== String(agentObjectId)) return sum;
+    return sum + (Number(row.todaysDuration) || 0);
+  }, 0);
 
   const jobRoleIds = [...new Set(activeUsersList
     .map(user => user.jobRole)
@@ -185,7 +507,14 @@ const buildDashboard = async (company) => {
 
   const teamPerformance = activeUsersList.map(user => {
     const uId = String(user._id);
-    const uCalls = agentCallMap[uId] || 0;
+    const callStats = agentCallMap[uId] || {};
+    const todayStats = agentTodayCallMap[uId] || {};
+    const uCalls = callStats.totalCalls || 0;
+    const uConnected = callStats.connectedCalls || 0;
+    const uDuration = Number(callStats.totalDuration) || 0;
+    const uTodaysCalls = todayStats.todaysCalls || 0;
+    const uTodaysTalkTime = Number(todayStats.todaysDuration) || 0;
+    const lastCallAt = todayStats.lastCallAt || callStats.lastCallAt || null;
     const uLeadStats = agentLeadMap[uId] || { totalLeads: 0, converted: 0 };
     const rawRoles = [user.jobRole, user.companyRole, user.role].filter(Boolean);
     const resolvedRole = rawRoles.map(value => roleNamesById.get(String(value))).find(Boolean)
@@ -201,18 +530,42 @@ const buildDashboard = async (company) => {
       role: resolvedRole,
       roleBadge: /marketing/i.test(resolvedRole) ? 'purple' : 'blue',
       calls: uCalls,
+      connectedCalls: uConnected,
+      connectRate: uCalls ? Math.round((uConnected / uCalls) * 100) : 0,
+      talkTimeSeconds: uDuration,
+      todaysCalls: uTodaysCalls,
+      todaysTalkTimeSeconds: uTodaysTalkTime,
+      lastCallAt,
+      isActiveToday: uTodaysCalls > 0,
       followUps: agentFollowUpMap[uId] || 0,
       leads: uLeadStats.totalLeads,
+      converted: uLeadStats.converted || 0,
       conversion: uConvRate,
       conversionHigh: parseFloat(uConvRate) >= 10
     };
-  });
+  }).sort((a, b) => (b.todaysCalls - a.todaysCalls) || (b.calls - a.calls) || (b.converted - a.converted) || (b.leads - a.leads));
+
+  const activeAgentsToday = teamPerformance.filter(u => u.isActiveToday).length;
+  const idleTelecallersToday = Math.max(0, activeUsersCount - activeAgentsToday);
+  const leadsDeltaPct = calcDeltaPct(currWindowLeads, prevWindowLeads);
+  const callsDeltaPct = calcDeltaPct(currWindowCalls, prevWindowCalls);
+  const convertedDeltaPct = calcDeltaPct(currWindowConverted, prevWindowConverted);
 
   const recentActivities = (recentCallsList || []).map((call, idx) => ({
-    id: idx + 1,
-    title: `Call: ${call.lead?.name || 'Lead'}`,
-    role: call.agent?.name || 'Agent',
+    id: String(call._id || idx + 1),
+    title: `Call: ${call.lead?.name || call.leadName || 'Lead'}`,
+    leadName: call.lead?.name || call.leadName || 'Lead',
+    phone: call.lead?.phone || call.leadPhone || '',
+    agentId: call.agent?._id ? String(call.agent._id) : (call.agent ? String(call.agent) : ''),
+    agentName: call.agent?.name || call.agentName || 'Agent',
+    role: call.agent?.name || call.agentName || 'Agent',
     roleType: 'telecaller',
+    status: call.status || 'answered',
+    callType: call.callType || 'Outbound',
+    duration: Number(call.duration) || 0,
+    notes: call.notes || '',
+    recordingUrl: call.recordingUrl || '',
+    hasRecording: Boolean(call.recordingUrl),
     action: `Call Logged (${call.status || 'answered'})`,
     time: displayDateTime(call.createdAt),
     type: 'call'
@@ -224,25 +577,59 @@ const buildDashboard = async (company) => {
     time: displayDateTime(item.date),
     lead: item.lead?.name || 'Lead',
     phone: item.lead?.phone || '',
+    agentId: item.agent?._id ? String(item.agent._id) : (item.agent ? String(item.agent) : ''),
     agent: item.agent?.name || 'Unassigned',
     priority: item.priority || 'medium',
     note: item.note || ''
   }));
 
   return {
+    filters: {
+      range,
+      agentId: agentObjectId ? String(agentObjectId) : '',
+      source: sourceTrimmed,
+      agents: activeUsersList.map(user => ({ id: String(user._id), name: user.name || 'User' })),
+      sources: availableSources
+    },
     metrics: {
       totalLeads,
       totalCalls,
       todaysCalls,
+      outboundCalls,
+      inboundCalls,
       todaysFollowUps,
+      overdueFollowUps,
       convertedLeads,
       conversionRate: `${conversionRate}%`,
       pendingFollowUps,
       activeUsers: activeUsersCount,
-      unassignedLeads
+      activeAgentsToday,
+      idleTelecallersToday,
+      unassignedLeads,
+      unreturnedMissedCalls,
+      answeredCalls,
+      missedCalls,
+      connectRate,
+      totalTalkTimeSeconds,
+      todaysTalkTimeSeconds,
+      avgCallDurationSeconds,
+      leadsDeltaPct,
+      callsDeltaPct,
+      convertedDeltaPct,
+      deltaLabel,
+      peakHourLabel
+    },
+    alerts: {
+      unassignedLeads,
+      overdueFollowUps,
+      unreturnedMissedCalls,
+      idleTelecallersToday
     },
     trendData,
     pipelineData,
+    sourcePerformance,
+    callBreakdown,
+    hourlyCalls,
     teamPerformance,
     recentActivities,
     todaysSchedule
