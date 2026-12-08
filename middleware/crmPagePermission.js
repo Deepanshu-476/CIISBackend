@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { hasPageAccess } = require('./pageAccess');
 const { scopedUserIds } = require('../utils/branchScope');
+const { expandCrmHubPaths } = require('../utils/crmHubPaths');
 
 const companyId = req => req.user?.company?._id || req.user?.company || req.user?.companyId;
 const userId = req => req.user?._id || req.user?.id;
@@ -16,7 +17,8 @@ const requireCrmPagePermission = (paths, permission = 'view') => async (req, res
     if (userRole === 'client') {
       return res.status(403).json({ message: 'Clients do not have access to CRM admin pages.' });
     }
-    const candidates = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+    // Access to any page of the same CRM hub counts (old pages were combined into hubs).
+    const candidates = expandCrmHubPaths((Array.isArray(paths) ? paths : [paths]).filter(Boolean));
     if (!(await hasPageAccess(req.user, { paths: candidates, action: permission, allowOwner: false }))) {
       return res.status(403).json({ message: `You do not have ${permission} access for this CRM page.` });
     }
