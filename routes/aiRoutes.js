@@ -188,7 +188,7 @@ router.get('/task-agent/entitlement', protect, async (req, res) => {
   }
 });
 router.post('/task-agent/parse', protect, aiParseLimiter, aiTaskBudget, aiController.parseTask);
-router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget, employeePerformanceController.getReport);
+router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget.aiPerformanceBudget, employeePerformanceController.getReport);
 router.post('/transcribe', protect, aiSttLimiter, aiTaskBudget.aiSttBudget, handleAudioUpload, aiController.transcribe);
 router.post('/task-agent/parse-csv', protect, aiParseLimiter, aiTaskBudget, handleCsvUpload, aiController.parseCsvTasks);
 router.post('/task-agent/bulk-create', protect, aiParseLimiter, aiTaskBudget, aiController.createBulkTasks);
@@ -208,7 +208,6 @@ router.get('/superadmin/chat-review/sessions', protect, requirePlatformOwner, ai
 // ---- Insights ----
 // Employee wrap-up summary: employees ke liye 5-7 PM IST window, Owner/Admin 24/7 (aiTimeGate khud skip karta hai)
 router.get('/daily-summary', protect, aiInsightsLimiter, aiTimeGate, insights.getDailySummary);
-router.get('/performance/report', protect, aiInsightsLimiter, aiTaskBudget, insights.getPerformanceReport);
 // CEO / Executive radar: sirf Owner/Admin (employee ko 403)
 router.get('/executive-insights', protect, restrictTo('Owner', 'Admin'), aiExecutiveController.getExecutiveInsights);
 

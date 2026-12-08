@@ -1,6 +1,8 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const Department = require('../models/Department');
+const JobRole = require('../models/JobRole');
+const Task = require('../HR-CDS/models/Task');
 const taskController = require('../HR-CDS/controllers/taskController');
 const Attendance = require('../HR-CDS/models/Attendance');
 const Holiday = require('../HR-CDS/models/Holiday');
@@ -12,6 +14,23 @@ const { estimateTaskEffort } = require('../HR-CDS/utils/taskEffort');
 const MAX_TASKS_PER_WINDOW = 10000;
 const normalizeStatus = value => String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
 const isDone = value => ['completed', 'approved'].includes(normalizeStatus(value));
+
+const THEME_RULES = [
+  ['AI & LLM Integration', /\b(ai|llm|groq|prompt|agent|voice|stt|tts|bot)\b/i],
+  ['UI & Frontend Development', /\b(ui|frontend|react|css|page|dashboard|card|layout|component)\b/i],
+  ['Backend & API Engineering', /\b(api|backend|database|schema|migration|endpoint|controller|node|webhook)\b/i],
+  ['Testing & QA Verification', /\b(test|testing|qa|bug|fix|debug|regression)\b/i],
+  ['Reporting & Data Ops', /\b(export|csv|lead|report|excel|analytics|sheet|data)\b/i],
+  ['Client & Operations Support', /\b(client|support|review|call|campaign|ads|meeting|followup|onboarding)\b/i],
+];
+
+function classifyTaskThemes(text = '') {
+  const matched = [];
+  THEME_RULES.forEach(([label, rx]) => {
+    if (rx.test(String(text || ''))) matched.push(label);
+  });
+  return matched;
+}
 
 const getIstDateKey = (date) => {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -164,6 +183,34 @@ function summarizeTaskWindow(tasks, workSummary, window, now = new Date()) {
     project: createSourceBucket(),
     client: createSourceBucket(),
   };
+  const projectMap = new Map();
+  const themeCounts = new Map();
+  const themePerfMap = new Map();
+  const addTheme = (label) => themeCounts.set(label, (themeCounts.get(label) || 0) + 1);
+  const ensureThemePerf = (label) => {
+    if (!themePerfMap.has(label)) {
+      themePerfMap.set(label, {
+        theme: label,
+        total: 0,
+        completed: 0,
+        dueWithDeadline: 0,
+        onTimeCount: 0,
+        overdueCount: 0,
+        reworkCount: 0,
+        turnaroundSum: 0,
+        turnaroundSamples: 0,
+      });
+    }
+    return themePerfMap.get(label);
+  };
+  let unclockedCompletedCount = 0;
+  let staleCarryOverCount = 0;
+  let multiStepWithCpTotal = 0;
+  let multiStepWithCpDelayed = 0;
+  let multiStepNoCpTotal = 0;
+  let multiStepNoCpDelayed = 0;
+  let quickTotal = 0;
+  let nonCancelledTotal = 0;
 
   for (const task of eligible) {
     const status = normalizeStatus(getTaskStatus(task));
@@ -285,6 +332,20 @@ function summarizeTaskWindow(tasks, workSummary, window, now = new Date()) {
     }
 
     if (!isCancelled) {
+      const taskTitle = String(task.title || task.name || 'Untitled Task').trim().slice(0, 120);
+      const taskDesc = String(task.description || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+      const projName = String(task.projectName || '').trim().slice(0, 80);
+      if (projName) {
+        const pBucket = projectMap.get(projName) || { project: projName, total: 0, completed: 0, active: 0 };
+        pBucket.total += 1;
+        if (isDone(status)) pBucket.completed += 1;
+        else pBucket.active += 1;
+        projectMap.set(projName, pBucket);
+      }
+      const themeText = `${taskTitle} ${taskDesc} ${projName}`;
+      const matchedThemes = classifyTaskThemes(themeText);
+      matchedThemes.forEach(addTheme);
+
       const checkpointsList = Array.isArray(task.checkpoints) ? task.checkpoints : [];
       const activeSeconds = Number(task.workTime?.seconds || task.timeTracking?.totalSeconds || task.timeSpent || 0);
       const activeTrackedMinutes = Math.round(activeSeconds / 60);
@@ -293,6 +354,38 @@ function summarizeTaskWindow(tasks, workSummary, window, now = new Date()) {
       const breakDeductedMinutes = Number(task.workTime?.breakDeductedMinutes ?? Math.round(breakDeductedSeconds / 60));
       const complexityBand = resolvedTier === 'large' ? 'complex' : (resolvedTier === 'small' ? 'quick' : 'standard');
       const expectedHoursRange = complexityBand === 'complex' ? '3-8h' : (complexityBand === 'quick' ? '0.25-1h' : '1-3h');
+
+      nonCancelledTotal += 1;
+      if (complexityBand === 'quick') quickTotal += 1;
+      if (isDone(status) && activeSeconds <= 0) unclockedCompletedCount += 1;
+      if (!isDone(status) && createdAt && rangeStart && createdAt < rangeStart) staleCarryOverCount += 1;
+      const isDelayedOrMissed = Boolean(taskIsOverdue || (completedInWindow && dueAt && finishedAt > dueAt));
+      if (complexityBand !== 'quick') {
+        if (checkpointsList.length > 0) {
+          multiStepWithCpTotal += 1;
+          if (isDelayedOrMissed) multiStepWithCpDelayed += 1;
+        } else {
+          multiStepNoCpTotal += 1;
+          if (isDelayedOrMissed) multiStepNoCpDelayed += 1;
+        }
+      }
+      const themeBuckets = matchedThemes.length ? matchedThemes : ['General Execution'];
+      const hasTaskRework = Array.isArray(task.qualityReviews) && task.qualityReviews.some(r => r?.outcome === 'needs-rework');
+      themeBuckets.forEach(label => {
+        const tp = ensureThemePerf(label);
+        tp.total += 1;
+        if (isDone(status)) tp.completed += 1;
+        if (taskIsOverdue) tp.overdueCount += 1;
+        if (hasTaskRework) tp.reworkCount += 1;
+        if (completedInWindow && dueAt) {
+          tp.dueWithDeadline += 1;
+          if (finishedAt <= dueAt) tp.onTimeCount += 1;
+        }
+        if (elapsedTurnaroundHours != null && isDone(status)) {
+          tp.turnaroundSum += elapsedTurnaroundHours;
+          tp.turnaroundSamples += 1;
+        }
+      });
       const checkpointTitles = checkpointsList
         .slice(0, 5)
         .map(cp => `${cp?.completed ? '[done] ' : ''}${String(cp?.title || cp?.name || '').trim()}`)
@@ -381,6 +474,51 @@ function summarizeTaskWindow(tasks, workSummary, window, now = new Date()) {
     sameDayCompletedCount,
     taskTypes: { personalAndAssigned: personalAndAssignedTasks, project: projectTasks, client: clientTasks },
     sourceBreakdown: sourceStats,
+    workProfile: {
+      topProjects: [...projectMap.values()].sort((a, b) => b.total - a.total).slice(0, 5),
+      workThemes: [...themeCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([theme, count]) => `${theme} (${count})`),
+      deepPatterns: (() => {
+        const themePerformance = [...themePerfMap.values()]
+          .filter(t => t.theme !== 'General Execution' || themePerfMap.size === 1)
+          .map(t => ({
+            theme: t.theme,
+            total: t.total,
+            completed: t.completed,
+            completionRate: t.total ? Math.round((t.completed / t.total) * 100) : null,
+            onTimeRate: t.dueWithDeadline ? Math.round((t.onTimeCount / t.dueWithDeadline) * 100) : null,
+            overdueCount: t.overdueCount,
+            reworkCount: t.reworkCount,
+            avgHours: t.turnaroundSamples ? Number((t.turnaroundSum / t.turnaroundSamples).toFixed(1)) : null,
+          }))
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 6);
+        const domainCandidates = themePerformance.filter(t => t.theme !== 'General Execution' && t.completed >= 2);
+        const bestTheme = domainCandidates
+          .slice()
+          .sort((a, b) => ((b.onTimeRate ?? 80) + b.completed * 3) - ((a.onTimeRate ?? 80) + a.completed * 3))[0] || null;
+        const weakCandidates = themePerformance.filter(
+          t => t.theme !== 'General Execution' && (t.overdueCount > 0 || t.reworkCount > 0 || (t.onTimeRate !== null && t.onTimeRate < 85) || (t.total >= 2 && t.completed === 0))
+        );
+        const weakTheme = weakCandidates
+          .slice()
+          .sort((a, b) => (b.overdueCount * 4 + b.reworkCount * 3 - (b.onTimeRate ?? 70)) - (a.overdueCount * 4 + a.reworkCount * 3 - (a.onTimeRate ?? 70)))[0] || null;
+        return {
+          themePerformance,
+          bestTheme: bestTheme ? bestTheme.theme : null,
+          weakTheme: weakTheme && (!bestTheme || weakTheme.theme !== bestTheme.theme || weakTheme.overdueCount > 0) ? weakTheme.theme : null,
+          hiddenSignals: {
+            unclockedCompletedCount,
+            unclockedCompletedPct: completed > 0 ? Math.round((unclockedCompletedCount / completed) * 100) : 0,
+            staleCarryOverCount,
+            routineSharePct: nonCancelledTotal >= 3 ? Math.round((quickTotal / nonCancelledTotal) * 100) : null,
+            multiStepNoCpTotal,
+            multiStepNoCpDelayed,
+            multiStepWithCpTotal,
+            multiStepWithCpDelayed,
+          },
+        };
+      })(),
+    },
     taskSignals: sortedTaskSignals,
     effort: {
       dueTasks,
@@ -540,6 +678,7 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     date = addDays(date, 1);
   }
   const score = scheduledDays ? Math.round((scoredPoints / scheduledDays) * 100) : null;
+  const todayRec = byDate.get(today) || null;
   return {
     scheduledDays,
     observedDays,
@@ -555,6 +694,9 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     recordedWorkHours: Number((recordedWorkMinutes / 60).toFixed(1)),
     totalBreakMinutes,
     breakReasons,
+    todayInTime: todayRec?.inTime || null,
+    todayOutTime: todayRec?.outTime || null,
+    todayShiftWindow: todayRec?.shiftWindow || null,
     score,
     scoreRules: { present: 1, late: 0.7, halfDay: 0.5, absent: 0 },
     excluded: { approvedLeaveDays: leaveKeys.size, holidays: holidayKeys.size, weeklyOffs: offDays.size },
@@ -665,25 +807,282 @@ async function resolveEmployee({ req, employeeId, employeeNameOrEmail, selectedC
     throw error;
   }
 
+  const userSelect = '_id name companyCode department departmentName jobRole jobRoleName employeeType experienceType';
   let targetUser;
   if (!flags.canViewTeam) {
-    targetUser = await User.findOne({ _id: requesterId, companyCode }).select('_id name companyCode').lean();
+    targetUser = await User.findOne({ _id: requesterId, companyCode }).select(userSelect).lean();
   } else if (employeeId && mongoose.Types.ObjectId.isValid(String(employeeId))) {
-    targetUser = await User.findOne({ _id: employeeId, companyCode }).select('_id name companyCode').lean();
+    targetUser = await User.findOne({ _id: employeeId, companyCode }).select(userSelect).lean();
   } else if (employeeNameOrEmail) {
     const queryText = String(employeeNameOrEmail).trim().slice(0, 120);
     const exact = new RegExp(`^${queryText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-    targetUser = await User.findOne({ companyCode, $or: [{ email: exact }, { name: exact }] }).select('_id name companyCode').lean();
+    targetUser = await User.findOne({ companyCode, $or: [{ email: exact }, { name: exact }] }).select(userSelect).lean();
   } else {
-    targetUser = await User.findOne({ _id: requesterId, companyCode }).select('_id name companyCode').lean();
+    targetUser = await User.findOne({ _id: requesterId, companyCode }).select(userSelect).lean();
   }
   if (!targetUser) throw new Error('Employee not found in the selected company.');
-  return { targetUser, companyCode, requester, flags };
+
+  let roleLabel = String(targetUser.jobRoleName || targetUser.jobRole || '').trim();
+  let deptLabel = String(targetUser.departmentName || targetUser.department || '').trim();
+  try {
+    const [jobDoc, deptDoc] = await Promise.all([
+      mongoose.Types.ObjectId.isValid(String(targetUser.jobRole || '')) && !targetUser.jobRoleName
+        ? JobRole.findById(targetUser.jobRole).select('name title').lean()
+        : null,
+      mongoose.Types.ObjectId.isValid(String(targetUser.department || '')) && !targetUser.departmentName
+        ? Department.findById(targetUser.department).select('name departmentName').lean()
+        : null,
+    ]);
+    if (jobDoc) roleLabel = String(jobDoc.name || jobDoc.title || roleLabel).trim();
+    if (deptDoc) deptLabel = String(deptDoc.name || deptDoc.departmentName || deptLabel).trim();
+  } catch {}
+
+  const employeeProfile = {
+    role: roleLabel || 'Employee',
+    department: deptLabel || 'General',
+    rawJobRole: String(targetUser.jobRole || '').trim() || null,
+    rawDepartment: String(targetUser.department || '').trim() || null,
+    employeeType: String(targetUser.employeeType || '').trim() || null,
+    experienceType: String(targetUser.experienceType || '').trim() || null,
+  };
+  return { targetUser, companyCode, requester, flags, employeeProfile };
+}
+
+const normalizeOrgToken = (value = '') => String(value || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+const isHexId = (value = '') => /^[a-f0-9]{24}$/i.test(String(value || '').trim());
+
+function isSameDeptAndRolePeer(peer = {}, targetSpec = {}) {
+  const peerDeptRaw = normalizeOrgToken(peer.department);
+  const peerDeptName = normalizeOrgToken(peer.resolvedDepartmentName || peer.departmentName || (!isHexId(peer.department) ? peer.department : ''));
+  const targetDeptRaw = normalizeOrgToken(targetSpec.department);
+  const targetDeptName = normalizeOrgToken(targetSpec.departmentName || (!isHexId(targetSpec.department) ? targetSpec.department : ''));
+
+  // Must match BOTH department AND job role strictly; never guess matches from empty values.
+  let sameDept = false;
+  if (peerDeptName && targetDeptName) {
+    sameDept = peerDeptName === targetDeptName;
+  } else if (peerDeptRaw && targetDeptRaw) {
+    sameDept = peerDeptRaw === targetDeptRaw;
+  }
+  if (!sameDept) return false;
+
+  const peerRoleRaw = normalizeOrgToken(peer.jobRole);
+  const peerRoleName = normalizeOrgToken(peer.resolvedRoleName || peer.jobRoleName || (!isHexId(peer.jobRole) ? peer.jobRole : ''));
+  const targetRoleRaw = normalizeOrgToken(targetSpec.jobRole);
+  const targetRoleName = normalizeOrgToken(targetSpec.jobRoleName || (!isHexId(targetSpec.jobRole) ? targetSpec.jobRole : ''));
+
+  if (peerRoleName && targetRoleName) {
+    return peerRoleName === targetRoleName;
+  }
+  if (peerRoleRaw && targetRoleRaw) {
+    return peerRoleRaw === targetRoleRaw;
+  }
+  return false;
+}
+
+function computePeerBenchmarksFromRows({
+  peers = [],
+  tasks = [],
+  targetUserId = '',
+  targetDepartment = '',
+  targetDepartmentName = '',
+  targetJobRole = '',
+  targetJobRoleName = '',
+  empBestTheme = null,
+  empWeakTheme = null,
+} = {}) {
+  const enforceStrictDeptAndRole = Boolean(targetDepartment || targetDepartmentName || targetJobRole || targetJobRoleName);
+  const targetSpec = {
+    department: targetDepartment,
+    departmentName: targetDepartmentName,
+    jobRole: targetJobRole,
+    jobRoleName: targetJobRoleName,
+  };
+  const peerMap = new Map();
+  peers.forEach(p => {
+    const id = String(p?._id || p?.id || '').trim();
+    const name = String(p?.name || '').trim();
+    if (!id || !name || id === String(targetUserId)) return;
+    if (enforceStrictDeptAndRole && !isSameDeptAndRolePeer(p, targetSpec)) return;
+    peerMap.set(id, {
+      userId: id,
+      name,
+      role: String(p.resolvedRoleName || p.jobRoleName || (!isHexId(p.jobRole) ? p.jobRole : '') || 'Team Member').trim(),
+      department: String(p.resolvedDepartmentName || p.departmentName || (!isHexId(p.department) ? p.department : '') || 'General').trim(),
+      themes: new Map(),
+      overallCompleted: 0,
+      overallDueWithDeadline: 0,
+      overallOnTime: 0,
+      overallOverdue: 0,
+    });
+  });
+  if (peerMap.size === 0 || !Array.isArray(tasks) || tasks.length === 0) {
+    return {
+      weakAreaHelpers: [],
+      mentorTargets: [],
+      sampledPeers: peerMap.size,
+      peerScopeNote: peerMap.size === 0 ? 'no_same_dept_role_peers' : 'matched_same_dept_and_role',
+    };
+  }
+
+  for (const task of tasks) {
+    const text = `${task?.title || ''} ${task?.description || ''}`;
+    const themes = classifyTaskThemes(text);
+    const bucketNames = themes.length ? themes : ['General Execution'];
+    const dueAt = dateOnlyEnd(task?.dueDateTime || task?.dueDate);
+    const finishedAt = dateValue(task?.completionDate || task?.completedAt);
+    const statusByUser = Array.isArray(task?.statusByUser) ? task.statusByUser : [];
+    const seenUserIds = new Set();
+
+    const recordUserOutcome = (uid, statusRaw, userUpdatedAt) => {
+      const id = String(uid || '');
+      if (!id || seenUserIds.has(id) || !peerMap.has(id)) return;
+      seenUserIds.add(id);
+      const peer = peerMap.get(id);
+      const status = normalizeStatus(statusRaw || task?.overallStatus || 'pending');
+      if (['cancelled', 'canceled', 'rejected'].includes(status)) return;
+      const done = isDone(status);
+      const doneAt = finishedAt || dateValue(userUpdatedAt) || dateValue(task?.updatedAt);
+      const isLate = !done && status === 'overdue';
+      const metDeadline = done && dueAt && doneAt ? doneAt <= dueAt : null;
+      if (done) peer.overallCompleted += 1;
+      if (isLate) peer.overallOverdue += 1;
+      if (metDeadline !== null) {
+        peer.overallDueWithDeadline += 1;
+        if (metDeadline) peer.overallOnTime += 1;
+      }
+      bucketNames.forEach(theme => {
+        const tb = peer.themes.get(theme) || { theme, total: 0, completed: 0, dueWithDeadline: 0, onTimeCount: 0, overdueCount: 0 };
+        tb.total += 1;
+        if (done) tb.completed += 1;
+        if (isLate) tb.overdueCount += 1;
+        if (metDeadline !== null) {
+          tb.dueWithDeadline += 1;
+          if (metDeadline) tb.onTimeCount += 1;
+        }
+        peer.themes.set(theme, tb);
+      });
+    };
+
+    statusByUser.forEach(entry => recordUserOutcome(entry?.user, entry?.status, entry?.updatedAt || entry?.statusChangedAt));
+    (Array.isArray(task?.assignedUsers) ? task.assignedUsers : []).forEach(uid => recordUserOutcome(uid, task?.overallStatus, task?.updatedAt));
+  }
+
+  let nextPeerIndex = 1;
+  const weakAreaHelpers = [];
+  const targetWeak = empWeakTheme && empWeakTheme !== 'General Execution' ? empWeakTheme : null;
+  for (const peer of peerMap.values()) {
+    const bucket = targetWeak ? peer.themes.get(targetWeak) : null;
+    if (bucket && bucket.completed >= 2) {
+      const onTimeRate = bucket.dueWithDeadline > 0 ? Math.round((bucket.onTimeCount / bucket.dueWithDeadline) * 100) : 85;
+      if (onTimeRate >= 70 && bucket.overdueCount <= bucket.completed) {
+        weakAreaHelpers.push({
+          userId: peer.userId,
+          name: peer.name,
+          role: peer.role,
+          department: peer.department,
+          theme: targetWeak,
+          completed: bucket.completed,
+          onTimeRate,
+          score: onTimeRate * 0.65 + Math.min(bucket.completed, 20) * 2,
+        });
+      }
+    }
+  }
+  weakAreaHelpers.sort((a, b) => b.score - a.score);
+
+  const mentorTargets = [];
+  if (empBestTheme && empBestTheme !== 'General Execution') {
+    for (const peer of peerMap.values()) {
+      const bucket = peer.themes.get(empBestTheme);
+      if (!bucket || bucket.total < 2) continue;
+      const onTimeRate = bucket.dueWithDeadline > 0 ? Math.round((bucket.onTimeCount / bucket.dueWithDeadline) * 100) : null;
+      if (bucket.overdueCount >= 1 || (onTimeRate !== null && onTimeRate < 75) || bucket.completed === 0) {
+        mentorTargets.push({
+          userId: peer.userId,
+          name: peer.name,
+          role: peer.role,
+          department: peer.department,
+          theme: empBestTheme,
+          total: bucket.total,
+          overdueCount: bucket.overdueCount,
+          onTimeRate,
+        });
+      }
+    }
+    mentorTargets.sort((a, b) => b.overdueCount - a.overdueCount || b.total - a.total);
+  }
+
+  const assignKey = (item) => ({
+    peerKey: `__PEER_${nextPeerIndex++}__`,
+    ...item,
+  });
+
+  return {
+    sampledPeers: peerMap.size,
+    peerScopeNote: 'matched_same_dept_and_role',
+    weakAreaHelpers: weakAreaHelpers.slice(0, 2).map(assignKey),
+    mentorTargets: mentorTargets.slice(0, 2).map(assignKey),
+  };
+}
+
+async function buildCompanyPeerSkillMatrix({
+  companyCode,
+  targetUserId,
+  targetDepartment = '',
+  targetDepartmentName = '',
+  targetJobRole = '',
+  targetJobRoleName = '',
+  empBestTheme,
+  empWeakTheme,
+  now = new Date(),
+}) {
+  if (!companyCode || !targetUserId || mongoose.connection?.readyState !== 1) return null;
+  try {
+    const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const [rawPeers, tasks, jobRoles, departments] = await Promise.all([
+      User.find({ companyCode, isActive: { $ne: false }, _id: { $ne: targetUserId } })
+        .select('_id name jobRoleName jobRole departmentName department')
+        .limit(120)
+        .lean(),
+      Task.find({
+        companyCode,
+        isActive: { $ne: false },
+        lastActivityAt: { $gte: thirtyDaysAgo },
+      })
+        .sort({ lastActivityAt: -1 })
+        .limit(1200)
+        .select('title description assignedUsers statusByUser overallStatus dueDateTime completionDate updatedAt')
+        .lean(),
+      JobRole.find({ $or: [{ companyCode }, { companyCode: { $exists: false } }] }).select('_id name title').limit(200).lean().catch(() => []),
+      Department.find({ $or: [{ companyCode }, { companyCode: { $exists: false } }] }).select('_id name departmentName').limit(200).lean().catch(() => []),
+    ]);
+    const roleById = new Map((jobRoles || []).map(r => [String(r._id), String(r.name || r.title || '').trim()]));
+    const deptById = new Map((departments || []).map(d => [String(d._id), String(d.name || d.departmentName || '').trim()]));
+    const peers = (rawPeers || []).map(p => ({
+      ...p,
+      resolvedRoleName: p.jobRoleName || roleById.get(String(p.jobRole || '')) || '',
+      resolvedDepartmentName: p.departmentName || deptById.get(String(p.department || '')) || '',
+    }));
+    return computePeerBenchmarksFromRows({
+      peers,
+      tasks,
+      targetUserId: String(targetUserId),
+      targetDepartment,
+      targetDepartmentName,
+      targetJobRole,
+      targetJobRoleName,
+      empBestTheme,
+      empWeakTheme,
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function getEmployeePerformanceReport({ req, employeeId, employeeNameOrEmail, selectedCompanyCode, period = 'today', fromDate, toDate, now = new Date() }) {
   const windows = getPerformanceWindows(period, now, { fromDate, toDate });
-  const { targetUser, companyCode, requester } = await resolveEmployee({ req, employeeId, employeeNameOrEmail, selectedCompanyCode });
+  const { targetUser, companyCode, requester, employeeProfile } = await resolveEmployee({ req, employeeId, employeeNameOrEmail, selectedCompanyCode });
   const requesterRole = getRoleFlags(requester);
   const taskPageRequest = {
     user: {
@@ -696,11 +1095,17 @@ async function getEmployeePerformanceReport({ req, employeeId, employeeNameOrEma
     params: {},
     query: {},
   };
-  const [currentResult, previousResult, currentAttendance, previousAttendance] = await Promise.all([
+  const todayIst = getIstDateKey(now);
+  const needsMonthProfile = windows.period === 'today' || windows.period === 'yesterday';
+  const monthWindow = { from: addDays(todayIst, -30), to: todayIst };
+  const [currentResult, previousResult, currentAttendance, previousAttendance, monthProfileResult] = await Promise.all([
     invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.current, now),
     invokeTaskPageReport(taskPageRequest, String(targetUser._id), windows.previous, now),
     summarizeAttendanceWindow({ employee: targetUser, companyCode, window: windows.current, now }),
     summarizeAttendanceWindow({ employee: targetUser, companyCode, window: windows.previous, now }),
+    needsMonthProfile
+      ? invokeTaskPageReport(taskPageRequest, String(targetUser._id), monthWindow, now).catch(() => null)
+      : Promise.resolve(null),
   ]);
   const current = currentResult.summary;
   const previous = previousResult.summary;
@@ -711,10 +1116,75 @@ async function getEmployeePerformanceReport({ req, employeeId, employeeNameOrEma
   const delta = (field) => current[field] === null || previous[field] === null
     ? null
     : Number((current[field] - previous[field]).toFixed(1));
+  const monthWorkProfile = monthProfileResult?.summary?.workProfile || null;
+  const mergedDeepPatterns = monthWorkProfile?.deepPatterns || current.workProfile?.deepPatterns || null;
+  const mergedWorkProfile = {
+    topProjects: (monthWorkProfile?.topProjects?.length ? monthWorkProfile.topProjects : current.workProfile?.topProjects) || [],
+    workThemes: (monthWorkProfile?.workThemes?.length ? monthWorkProfile.workThemes : current.workProfile?.workThemes) || [],
+    deepPatterns: mergedDeepPatterns,
+    completedLast30Days: monthProfileResult?.summary?.completedInPeriod ?? null,
+    onTimeRateLast30Days: monthProfileResult?.summary?.onTimeRate ?? null,
+  };
+  const teamBenchmarks = await buildCompanyPeerSkillMatrix({
+    companyCode,
+    targetUserId: String(targetUser._id),
+    targetDepartment: employeeProfile.rawDepartment || '',
+    targetDepartmentName: employeeProfile.department || '',
+    targetJobRole: employeeProfile.rawJobRole || '',
+    targetJobRoleName: employeeProfile.role || '',
+    empBestTheme: mergedDeepPatterns?.bestTheme || null,
+    empWeakTheme: mergedDeepPatterns?.weakTheme || null,
+    now,
+  });
+
+  const currentTimeIst = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  }).format(now);
+  const istParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now).reduce((acc, p) => {
+    if (p.type !== 'literal') acc[p.type] = Number(p.value);
+    return acc;
+  }, {});
+  const istHoursDecimal = (istParts.hour || 0) + (istParts.minute || 0) / 60;
+  const shiftStartMs = currentAttendance.todayInTime
+    ? new Date(currentAttendance.todayInTime).getTime()
+    : new Date(`${todayIst}T09:30:00.000+05:30`).getTime();
+  const isShiftClosedToday = Boolean(currentAttendance.todayOutTime) || istHoursDecimal >= 19;
+  const isLiveDayInProgress = windows.current.to === todayIst && !isShiftClosedToday;
+  const elapsedShiftHoursToday = windows.current.to === todayIst
+    ? Math.max(0, Number(((now.getTime() - shiftStartMs) / 3600000).toFixed(1)))
+    : null;
+  const clockedInAtIst = currentAttendance.todayInTime
+    ? new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      }).format(new Date(currentAttendance.todayInTime))
+    : null;
+
   const report = {
     period: windows.period,
     timezone: 'Asia/Kolkata',
+    shiftContext: {
+      currentDateIst: todayIst,
+      currentTimeIst,
+      isLiveDayInProgress,
+      clockedInAtIst,
+      elapsedShiftHoursToday,
+      standardShift: '09:30 AM - 07:00 PM IST',
+    },
     employee: { id: String(targetUser._id), name: targetUser.name || 'Employee' },
+    employeeProfile,
+    workProfile: mergedWorkProfile,
+    teamBenchmarks,
     current,
     previous,
     comparison: {
@@ -813,6 +1283,9 @@ module.exports = {
   summarizeAttendanceWindow,
   buildPerformanceScore,
   buildEvidenceInsights,
+  resolveEmployee,
   getRoleFlags,
   getEmployeePerformanceReport,
+  classifyTaskThemes,
+  computePeerBenchmarksFromRows,
 };

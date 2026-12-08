@@ -50,6 +50,29 @@ const sanitizeJsonValue = (value, depth = 0) => {
   return undefined;
 };
 
+const normalizeExecutionTelemetry = (raw) => {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const source = raw.executionSource === 'llm' || raw.llmUsed === true
+    ? 'llm'
+    : (raw.executionSource === 'code' || raw.llmUsed === false ? 'code' : undefined);
+  if (!source) return undefined;
+  const llmUsed = source === 'llm';
+  const totalTokens = Math.max(0, Math.round(Number(raw.totalTokens ?? raw.tokensUsed ?? 0) || 0));
+  const llmCalls = llmUsed ? Math.max(1, Math.round(Number(raw.llmCalls || 1) || 1)) : 0;
+  const phases = Array.isArray(raw.phases)
+    ? raw.phases.map(p => String(p || '').trim().slice(0, 64)).filter(Boolean).slice(0, 10)
+    : [];
+  const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 120) : undefined;
+  return {
+    executionSource: source,
+    llmUsed,
+    llmCalls,
+    totalTokens,
+    phases,
+    ...(model ? { model } : {}),
+  };
+};
+
 const sanitizeMessages = (rawMessages = []) => {
   if (!Array.isArray(rawMessages)) return [];
   return rawMessages
@@ -58,11 +81,13 @@ const sanitizeMessages = (rawMessages = []) => {
       if (!msg || typeof msg !== 'object') return null;
       const role = msg.role === 'user' ? 'user' : 'assistant';
       const cleaned = sanitizeJsonValue(msg, 0) || {};
+      const execution = normalizeExecutionTelemetry(cleaned.execution || cleaned.meta);
       return {
         ...cleaned,
         id: String(cleaned.id || `${role}-${idx}-${Date.now()}`).slice(0, 120),
         role,
         text: typeof cleaned.text === 'string' ? cleaned.text : String(cleaned.text || ''),
+        ...(execution ? { execution } : {}),
       };
     })
     .filter(Boolean);

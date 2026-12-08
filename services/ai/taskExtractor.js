@@ -3,6 +3,7 @@ const { getModel } = require('./llm');
 const { executeWithGroqFallback } = require('./groqKeyManager');
 const { parseHinglishSlots, applyTitleFallback, isInvalidOrCommandTitle, isSkip, isSkipAll, isInitiationPhrase, cleanAssigneeName, isValidAssigneeCandidate, hasExplicitAssignPhrase } = require('./hinglishParser');
 const { consumeTaskBudget } = require('../../middleware/aiTaskBudget');
+const { recordLlmTurnEvent } = require('./turnTelemetry');
 const { mergeIntoLedger, syncAssigneeLedgerDerivedFields } = require('./assigneeLedger');
 
 const INDIA_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -648,6 +649,16 @@ Output:
         return await structuredLlm.invoke(inputMessages);
       }, keyOptions);
     }
+    const extractorTokens = Number(
+      rawResult?.usage_metadata?.total_tokens ||
+      rawResult?.response_metadata?.tokenUsage?.totalTokens ||
+      0
+    ) || 780;
+    recordLlmTurnEvent(req, {
+      phase: 'task_extractor',
+      model: rawResult?.response_metadata?.model_name || '',
+      tokens: extractorTokens,
+    });
     // Increment budget ONLY on successful LLM call AND when using platform key
     if (req && !isClientApiKey) {
       await consumeTaskBudget(req).catch(err => console.error('consumeTaskBudget error:', err.message));
