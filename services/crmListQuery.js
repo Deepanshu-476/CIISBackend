@@ -372,7 +372,7 @@ const applyFollowUpFilters = (req, base) => {
   else if (schedule === 'pending' || schedule === 'all pending') addClause(filter, { status: { $nin: DONE_STATUSES } });
   else {
     const range = scheduleRange(schedule);
-    if (range) addClause(filter, { date: range });
+    if (range) addClause(filter, { status: { $nin: DONE_STATUSES }, date: range });
   }
   const range = dayRange(q.from, q.to);
   if (range) addClause(filter, { date: range });
