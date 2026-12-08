@@ -155,8 +155,16 @@ const todayRecordFor = async (userId, now = new Date()) => {
   const { start, end } = indiaDayRange(now);
   let record = await Attendance.findOne({ user: userId, date: { $gte: start, $lte: end } });
   if (!record) {
-    // A night shift clock-in from yesterday that is still open.
-    record = await Attendance.findOne({ user: userId, isClockedIn: true, inTime: { $lte: now } }).sort({ inTime: -1 });
+    // A night shift clock-in from yesterday that is still open. Only look back to the start of
+    // yesterday (same window as /attendance/status): an older shift that was never clocked out
+    // must not show up as today's running timer.
+    const yesterdayStart = new Date(start.getTime() - 24 * 60 * 60 * 1000);
+    record = await Attendance.findOne({
+      user: userId,
+      isClockedIn: true,
+      outTime: null,
+      inTime: { $gte: yesterdayStart, $lte: now },
+    }).sort({ inTime: -1 });
   }
   return record;
 };

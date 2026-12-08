@@ -14,7 +14,19 @@ try {
 } catch (e) {}
 
 const DEPARTMENT_CACHE_PREFIX = "departments";
-const DEPARTMENT_SELECT = "name description company companyCode branch branchCode supportHead supportHeadName workingDays workingDayHistory createdBy createdAt updatedAt isActive";
+// Departments of the chosen branch, plus company-wide departments that were never given a branch
+// (created before branches existed). Without the second part, picking a branch such as
+// "Head Office" in Create User showed "No departments available" for those companies.
+const applyBranchFilter = (query, rawBranch) => {
+  const cleanBranch = String(rawBranch).trim();
+  const branchMatch = mongoose.Types.ObjectId.isValid(cleanBranch)
+    ? { branch: new mongoose.Types.ObjectId(cleanBranch) }
+    : { branchCode: cleanBranch };
+  query.$and = [...(query.$and || []), { $or: [branchMatch, { branch: null }] }];
+  return query;
+};
+
+const DEPARTMENT_SELECT ="name description company companyCode branch branchCode supportHead supportHeadName workingDays workingDayHistory createdBy createdAt updatedAt isActive";
 
 const errorResponse = (res, status, message) => {
   return res.status(status).json({ success: false, message });
@@ -293,12 +305,7 @@ exports.getAllDepartments = async (req, res) => {
     }
 
     if (rawBranch) {
-      const cleanBranch = String(rawBranch).trim();
-      if (mongoose.Types.ObjectId.isValid(cleanBranch)) {
-        query.branch = new mongoose.Types.ObjectId(cleanBranch);
-      } else {
-        query.branchCode = cleanBranch;
-      }
+      applyBranchFilter(query, rawBranch);
     }
 
     const cacheKey = getCacheKey(DEPARTMENT_CACHE_PREFIX, {
@@ -633,12 +640,7 @@ exports.getDepartmentsByCompany = async (req, res) => {
     }
 
     if (rawBranch) {
-      const cleanBranch = String(rawBranch).trim();
-      if (mongoose.Types.ObjectId.isValid(cleanBranch)) {
-        query.branch = new mongoose.Types.ObjectId(cleanBranch);
-      } else {
-        query.branchCode = cleanBranch;
-      }
+      applyBranchFilter(query, rawBranch);
     }
 
     const cacheKey = getCacheKey(DEPARTMENT_CACHE_PREFIX, {

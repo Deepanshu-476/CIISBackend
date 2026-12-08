@@ -213,6 +213,9 @@ const rosterOf = (room) => Object.entries(room?.participants || {}).map(([userId
     userId,
     status: participant.status,
     muted: participant.status === "joined" ? participant.muted : undefined,
+    // Who muted this person (only while they stay muted; cleared once they unmute themselves).
+    mutedBy: participant.status === "joined" && participant.muted ? (participant.mutedBy || null) : null,
+    mutedByName: participant.status === "joined" && participant.muted ? (participant.mutedByName || "") : "",
     cameraOff: participant.status === "joined" ? participant.cameraOff : undefined,
     user: participant.user || participant.invitedUser || { _id: userId, name: "Participant" },
     addedBy: participant.addedBy || null,
@@ -752,7 +755,14 @@ const callSocket = (io, socket) => {
             } else if (participant.socketId !== socket.id || participant.muted === muted) {
                 return;
             }
-            if (typeof muted === "boolean") participant.muted = muted;
+            if (typeof muted === "boolean") {
+                participant.muted = muted;
+                // Unmuting (only the person themselves can) ends "muted by X".
+                if (!muted) {
+                    participant.mutedBy = null;
+                    participant.mutedByName = "";
+                }
+            }
             await callStore.save(room);
             broadcastRoster(io, room);
         })).catch(error => console.error("Unable to update call participant", error));
@@ -787,9 +797,28 @@ const callSocket = (io, socket) => {
                     target?.status !== "joined" || !target.socketId) {
                     return reply({ success: false, reason: "Participant is no longer in this call" });
                 }
+                // Anyone in the call may mute anyone else, but nobody can unmute someone else.
+                if (target.muted === true) {
+                    return reply({ success: true, alreadyMuted: true });
+                }
+                const byName = getPublicUser(socket.user)?.name || nameOf(room, String(socket.userId));
+                const targetName = nameOf(room, targetUserId);
+                // Record it now so the roster shows "Muted by X" as soon as the target's mic goes off.
+                target.mutedBy = String(socket.userId);
+                target.mutedByName = byName;
+                await callStore.save(room);
                 emitToParticipant(io, room, targetUserId, "call:mute-requested", {
-                    callId, byUserId: String(socket.userId), byName: getPublicUser(socket.user)?.name || "Someone",
+                    callId, byUserId: String(socket.userId), byName,
                 });
+                // Everyone else sees who muted whom (the target already gets "X muted your microphone").
+                emitToJoinedParticipants(io, room, "call:notice", {
+                    callId,
+                    at: Date.now(),
+                    type: "participant-muted",
+                    targetUserId,
+                    byUserId: String(socket.userId),
+                    text: `${byName} muted ${targetName}`,
+                }, targetUserId);
                 reply({ success: true });
             });
         } catch (error) {
