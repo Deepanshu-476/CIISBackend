@@ -155,6 +155,8 @@ const clienttaskSchema = new mongoose.Schema({
     completed: { type: Boolean, default: false },
     completedAt: { type: Date, default: null },
     completedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    // In Progress time from the previous ticked checkpoint (or task start) to this one.
+    durationSeconds: { type: Number, default: null },
     createdAt: { type: Date, default: Date.now }
   }],
   reminderSettings: {

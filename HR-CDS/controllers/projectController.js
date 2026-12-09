@@ -1,6 +1,6 @@
 const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest, hasCompanyTaskWriteGrant, isSameCompanyRecord } = require('../utils/companyTaskStatus');
 const { ensureTaskStatusAttendance, hasTaskAttendance } = require('../utils/taskAttendance');
-const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress } = require('../utils/taskCheckpoints');
+const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress, applyCheckpointDurations, checkpointActivityText } = require('../utils/taskCheckpoints');
 const { Project, TASK_STATUS, PROJECT_STATUS, PRIORITY_LEVELS, NOTIFICATION_TYPES } = require("../models/Project");
 const multer = require("multer");
 const path = require("path");
@@ -2783,6 +2783,7 @@ exports.updateTaskCheckpoint = async (req, res) => {
     checkpoint.completed = isCompleted;
     checkpoint.completedAt = isCompleted ? now : null;
     checkpoint.completedBy = isCompleted ? req.user.id : null;
+    applyCheckpointDurations(task, now);
 
     const allCompleted = task.checkpoints.length > 0 && task.checkpoints.every(item => item.completed);
     if (allCompleted) {
@@ -2792,7 +2793,7 @@ exports.updateTaskCheckpoint = async (req, res) => {
 
     task.activityLogs.push({
       type: "status_change",
-      description: `${isCompleted ? "Completed" : "Reopened"} checkpoint: ${checkpoint.title}`,
+      description: checkpointActivityText(checkpoint, isCompleted),
       oldValue: oldStatus,
       newValue: task.status,
       performedBy: req.user.id,

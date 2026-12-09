@@ -1,6 +1,6 @@
 const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest } = require('../utils/companyTaskStatus');
 const { ensureTaskStatusAttendance } = require('../utils/taskAttendance');
-const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress } = require('../utils/taskCheckpoints');
+const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress, applyCheckpointDurations, checkpointActivityText } = require('../utils/taskCheckpoints');
 const Task = require('../models/ClientTask');
 const Client = require('../models/Client');
 const mongoose = require('mongoose');
@@ -2858,6 +2858,7 @@ const updateTaskCheckpoint = async (req, res) => {
     checkpoint.completed = isCompleted;
     checkpoint.completedAt = isCompleted ? now : null;
     checkpoint.completedBy = isCompleted ? (currentUser?.id || currentUser?._id) : null;
+    applyCheckpointDurations(task, now);
 
     const allCompleted = task.checkpoints.length > 0 && task.checkpoints.every(item => item.completed);
     if (allCompleted) {
@@ -2870,9 +2871,9 @@ const updateTaskCheckpoint = async (req, res) => {
 
     await addClientActivityLogHelper(task, {
       action: 'checkpoint_updated',
-      description: `${isCompleted ? 'Completed' : 'Reopened'} checkpoint: ${checkpoint.title}`,
+      description: checkpointActivityText(checkpoint, isCompleted),
       oldValues: { status: previousStatus, completed: previousCompleted },
-      newValues: { status: task.status, completed: task.completed, checkpointId, checkpointCompleted: isCompleted },
+      newValues: { status: task.status, completed: task.completed, checkpointId, checkpointCompleted: isCompleted, durationSeconds: checkpoint.durationSeconds ?? null },
       user: currentUser?.id || currentUser?._id,
       userName: currentUser?.name || currentUser?.username || 'System'
     }, req);

@@ -58,6 +58,8 @@ const CheckpointSchema = new Schema(
     completed: { type: Boolean, default: false },
     completedAt: { type: Date, default: null },
     completedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    // In Progress time from the previous ticked checkpoint (or task start) to this one.
+    durationSeconds: { type: Number, default: null },
     createdAt: { type: Date, default: Date.now }
   },
   { _id: true }

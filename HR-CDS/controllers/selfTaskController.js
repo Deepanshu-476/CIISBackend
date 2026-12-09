@@ -1,6 +1,6 @@
 const { OVERDUE_STATUS_MESSAGE, isOverdueStatus, isCompanyTaskWrite, isCompanyTaskWriteRequest } = require('../utils/companyTaskStatus');
 const { ensureTaskStatusAttendance } = require('../utils/taskAttendance');
-const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress } = require('../utils/taskCheckpoints');
+const { CHECKPOINT_LOCKED_MESSAGE, CHECKPOINT_CONFLICT_MESSAGE, isCheckpointStatus, isCheckpointWriteConflict, preserveCheckpointProgress, applyCheckpointDurations, checkpointActivityText } = require('../utils/taskCheckpoints');
 
 const {
   Task,
@@ -610,6 +610,7 @@ exports.updateCheckpoint = async (req, res) => {
     checkpoint.completed = isCompleted;
     checkpoint.completedAt = isCompleted ? new Date() : null;
     checkpoint.completedBy = isCompleted ? req.user._id : null;
+    applyCheckpointDurations(task, checkpoint.completedAt || new Date());
 
     const hasCheckpoints = task.checkpoints.length > 0;
     const allCompleted = hasCheckpoints && task.checkpoints.every(item => item.completed);
@@ -630,7 +631,7 @@ exports.updateCheckpoint = async (req, res) => {
     }
 
     await task.save();
-    await createActivityLog(req.user, 'checkpoint_updated', task._id, `${isCompleted ? 'Completed' : 'Reopened'} checkpoint: ${checkpoint.title}`, null, { checkpointId, completed: isCompleted }, req);
+    await createActivityLog(req.user, 'checkpoint_updated', task._id, checkpointActivityText(checkpoint, isCompleted), null, { checkpointId, completed: isCompleted, durationSeconds: checkpoint.durationSeconds ?? null }, req);
 
     res.json({ success: true, message: 'Checkpoint updated successfully', task });
   } catch (err) {

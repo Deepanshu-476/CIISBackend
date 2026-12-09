@@ -10,6 +10,7 @@ const Leave = require('../HR-CDS/models/Leave');
 const WeekOffRequest = require('../HR-CDS/models/WeekOffRequest');
 const { resolveOffDayKeys } = require('../HR-CDS/utils/weekOff');
 const { estimateTaskEffort } = require('../HR-CDS/utils/taskEffort');
+const { resolveSelectedShiftSettings } = require('../HR-CDS/utils/shiftSchedule');
 
 const MAX_TASKS_PER_WINDOW = 10000;
 const normalizeStatus = value => String(value || '').trim().toLowerCase().replace(/[\s_]+/g, '-');
@@ -561,20 +562,75 @@ const parseDurationMinutes = value => {
   return Number(match[1]) * 60 + Number(match[2]) + (Number(match[3] || 0) >= 30 ? 1 : 0);
 };
 
+// Length of a shift such as "10:00"-"19:00" in minutes (overnight shifts wrap past midnight).
+const shiftLengthMinutes = (startStr, endStr) => {
+  const parse = value => {
+    const match = String(value || '').trim().match(/^(\d{1,2}):(\d{2})$/);
+    return match ? (Number(match[1]) % 24) * 60 + Math.min(59, Number(match[2])) : null;
+  };
+  const start = parse(startStr);
+  const end = parse(endStr);
+  if (start === null || end === null || start === end) return 0;
+  return end > start ? end - start : end + 1440 - start;
+};
+
+const formatMinutesLabel = minutes => {
+  const total = Math.max(0, Math.round(Number(minutes) || 0));
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return h ? `${h}h ${m}m` : `${m}m`;
+};
+
+// Shift hours vs hours actually worked vs tasks completed, for one period.
+function buildShiftSummary(taskSummary = {}, attendance = {}) {
+  const shiftMinutes = Number(attendance.shiftMinutes || 0);
+  const workedMinutes = Number(attendance.recordedWorkMinutes || 0);
+  const trackedTaskMinutes = Math.round(Number(taskSummary.trackedWorkSeconds || 0) / 60);
+  const completedTasks = Number(taskSummary.completedInPeriod || 0);
+  return {
+    shiftPerDayMinutes: Number(attendance.shiftPerDayMinutes || 0),
+    shiftPerDayLabel: formatMinutesLabel(attendance.shiftPerDayMinutes),
+    shiftDays: Number(attendance.shiftDays || 0),
+    shiftMinutes,
+    shiftHours: Number((shiftMinutes / 60).toFixed(1)),
+    shiftLabel: formatMinutesLabel(shiftMinutes),
+    workedMinutes,
+    workedHours: Number((workedMinutes / 60).toFixed(1)),
+    workedLabel: formatMinutesLabel(workedMinutes),
+    workVsShiftRate: shiftMinutes > 0 ? Math.round((workedMinutes / shiftMinutes) * 100) : null,
+    shortfallMinutes: Math.max(0, shiftMinutes - workedMinutes),
+    shortfallLabel: formatMinutesLabel(Math.max(0, shiftMinutes - workedMinutes)),
+    extraMinutes: Math.max(0, workedMinutes - shiftMinutes),
+    extraLabel: formatMinutesLabel(Math.max(0, workedMinutes - shiftMinutes)),
+    trackedTaskMinutes,
+    trackedTaskLabel: formatMinutesLabel(trackedTaskMinutes),
+    // Share of the worked time that was logged on tasks.
+    taskTimeRate: workedMinutes > 0 ? Math.min(100, Math.round((trackedTaskMinutes / workedMinutes) * 100)) : null,
+    completedTasks,
+    tasksPerShiftDay: attendance.shiftDays ? Number((completedTasks / attendance.shiftDays).toFixed(1)) : null,
+  };
+}
+
 async function summarizeAttendanceWindow({ employee, companyCode, window, now = new Date() }) {
   const start = dateValue(`${window.from}T00:00:00.000+05:30`);
   const end = dateOnlyEnd(window.to);
   if (!start || !end) return { scheduledDays: 0, score: null, coverage: 0, days: {} };
   const userId = employee._id;
   const [freshEmployee, records, holidays, approvedLeaves, swaps] = await Promise.all([
-    User.findOne({ _id: userId, companyCode }).select('_id weekOffDays department company').populate('department', 'workingDays workingDayHistory').lean(),
+    User.findOne({ _id: userId, companyCode }).select('_id weekOffDays department company companyCode jobRole shiftId').populate('department', 'workingDays workingDayHistory').lean(),
     Attendance.find({ user: userId, companyCode, date: { $gte: start, $lte: end } })
-      .select('date inTime outTime status lateBy earlyLeave totalTime shiftWindow isClockedIn breaks autoBreaks breakMinutes').lean(),
+      .select('date inTime outTime status lateBy earlyLeave totalTime shiftStart shiftEnd shiftWindow isClockedIn breaks autoBreaks breakMinutes').lean(),
     Holiday.find({ companyCode, isActive: true, date: { $gte: start, $lte: end } }).select('date').lean(),
     Leave.find({ user: userId, status: 'Approved', startDate: { $lte: end }, endDate: { $gte: start } }).select('startDate endDate days').lean(),
     WeekOffRequest.find({ user: userId, companyCode, status: 'Approved', weekStartKey: { $gte: addDays(window.from, -7), $lte: window.to } }).select('weekStartKey fromDateKey toDateKey status').lean(),
   ]);
   const employeeSchedule = freshEmployee || employee;
+  // The employee's current shift (from their job role), used for days with no attendance record.
+  let defaultShiftMinutes = 0;
+  try {
+    const shiftSettings = await resolveSelectedShiftSettings(employeeSchedule);
+    defaultShiftMinutes = shiftLengthMinutes(shiftSettings?.shiftStart, shiftSettings?.shiftEnd);
+  } catch {}
   const department = employeeSchedule.department && typeof employeeSchedule.department === 'object' ? employeeSchedule.department : null;
   const offDays = resolveOffDayKeys({
     department,
@@ -613,6 +669,15 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
   let totalBreakMinutes = 0;
   const breakReasons = {};
   let scoredPoints = 0;
+  let shiftMinutes = 0;
+  let shiftDays = 0;
+  const shiftLengths = new Map();
+  const addShift = minutes => {
+    if (!(minutes > 0)) return;
+    shiftMinutes += minutes;
+    shiftDays += 1;
+    shiftLengths.set(minutes, (shiftLengths.get(minutes) || 0) + 1);
+  };
   let date = window.from;
   while (date <= window.to) {
     if (offDays.has(date) || holidayKeys.has(date) || leaveKeys.has(date)) {
@@ -629,6 +694,8 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     if (!record) {
       absent += 1;
       observedDays += 1;
+      // A missed day still had a shift to work.
+      addShift(defaultShiftMinutes);
       date = addDays(date, 1);
       continue;
     }
@@ -639,6 +706,13 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
       continue;
     }
     observedDays += 1;
+    const dayShiftMinutes = shiftLengthMinutes(record.shiftStart, record.shiftEnd) || defaultShiftMinutes;
+    const stillClockedIn = date === today && record.inTime && !record.outTime;
+    const shiftStartAt = dateValue(record.shiftWindow?.start);
+    // Today's shift counts only up to now while it is still running.
+    addShift(stillClockedIn && shiftStartAt
+      ? Math.min(dayShiftMinutes, Math.max(0, Math.round((now - shiftStartAt) / 60000)))
+      : dayShiftMinutes);
     if (status === 'LATE' || status === 'SHORT LEAVE' || (status === 'PRESENT' && parseDurationMinutes(record.lateBy) > 0)) {
       late += 1;
       lateMinutes += parseDurationMinutes(record.lateBy);
@@ -653,7 +727,13 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
       scoredPoints += 1;
     }
     earlyLeaveMinutes += parseDurationMinutes(record.earlyLeave);
-    recordedWorkMinutes += parseDurationMinutes(record.totalTime);
+    let dayWorkMinutes = parseDurationMinutes(record.totalTime);
+    const clockedInAt = dateValue(record.inTime);
+    if (!dayWorkMinutes && stillClockedIn && clockedInAt) {
+      // totalTime is written at clock-out; while clocked in, count time so far minus breaks.
+      dayWorkMinutes = Math.max(0, Math.round((now - clockedInAt) / 60000) - Number(record.breakMinutes || 0));
+    }
+    recordedWorkMinutes += dayWorkMinutes;
     const punchedBreaks = Array.isArray(record.breaks) ? record.breaks : [];
     const fixedBreaks = Array.isArray(record.autoBreaks) ? record.autoBreaks : [];
     let dayBreakMins = 0;
@@ -692,6 +772,11 @@ async function summarizeAttendanceWindow({ employee, companyCode, window, now = 
     earlyLeaveMinutes,
     recordedWorkMinutes,
     recordedWorkHours: Number((recordedWorkMinutes / 60).toFixed(1)),
+    shiftMinutes,
+    shiftHours: Number((shiftMinutes / 60).toFixed(1)),
+    shiftDays,
+    // The usual shift length in this period (falls back to the current job-role shift).
+    shiftPerDayMinutes: [...shiftLengths.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || defaultShiftMinutes,
     totalBreakMinutes,
     breakReasons,
     todayInTime: todayRec?.inTime || null,
@@ -1113,6 +1198,8 @@ async function getEmployeePerformanceReport({ req, employeeId, employeeNameOrEma
   previous.attendance = previousAttendance;
   current.score = buildPerformanceScore(current, currentAttendance);
   previous.score = buildPerformanceScore(previous, previousAttendance);
+  current.shiftSummary = buildShiftSummary(current, currentAttendance);
+  previous.shiftSummary = buildShiftSummary(previous, previousAttendance);
   const delta = (field) => current[field] === null || previous[field] === null
     ? null
     : Number((current[field] - previous[field]).toFixed(1));
@@ -1282,6 +1369,8 @@ module.exports = {
   summarizeTaskWindow,
   summarizeAttendanceWindow,
   buildPerformanceScore,
+  buildShiftSummary,
+  shiftLengthMinutes,
   buildEvidenceInsights,
   resolveEmployee,
   getRoleFlags,

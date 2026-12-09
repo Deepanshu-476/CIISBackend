@@ -1155,3 +1155,45 @@ test('callPerformanceLlmChat routes to dedicated Gemini/OpenAI provider and logs
   assert.equal(resolvePerformanceModelForProvider('gemini', 'gemini-2.5-flash-lite'), 'gemini-3.5-flash');
   assert.equal(resolvePerformanceModelForProvider('gemini', 'gemini-3.5-flash-lite'), 'gemini-3.5-flash-lite');
 });
+
+test('shift summary compares shift hours, worked hours and completed tasks', async t => {
+  const { summarizeAttendanceWindow, buildShiftSummary, shiftLengthMinutes } = require('../services/employeePerformanceReport');
+  const User = require('../models/User');
+  const Attendance = require('../HR-CDS/models/Attendance');
+  const Holiday = require('../HR-CDS/models/Holiday');
+  const Leave = require('../HR-CDS/models/Leave');
+  const WeekOffRequest = require('../HR-CDS/models/WeekOffRequest');
+  const JobRole = require('../models/JobRole');
+  const query = value => ({ select() { return this; }, populate() { return this; }, lean: async () => value });
+
+  assert.equal(shiftLengthMinutes('10:00', '19:00'), 540);
+  assert.equal(shiftLengthMinutes('22:00', '06:00'), 480);
+
+  // Mon 30 Nov and Tue 1 Dec 2026: worked 8h on a 9h shift, then absent.
+  t.mock.method(User, 'findOne', () => query({ _id: 'u1', weekOffDays: [], jobRole: 'r1' }));
+  t.mock.method(JobRole, 'findOne', async () => ({ shiftSettings: { shiftStart: '10:00', shiftEnd: '19:00' } }));
+  t.mock.method(Attendance, 'find', () => query([{
+    date: new Date('2026-11-30T04:30:00.000Z'), inTime: new Date('2026-11-30T04:30:00.000Z'), outTime: new Date('2026-11-30T13:30:00.000Z'),
+    status: 'PRESENT', totalTime: '08:00:00', shiftStart: '10:00', shiftEnd: '19:00',
+  }]));
+  t.mock.method(Holiday, 'find', () => query([]));
+  t.mock.method(Leave, 'find', () => query([]));
+  t.mock.method(WeekOffRequest, 'find', () => query([]));
+
+  const attendance = await summarizeAttendanceWindow({
+    employee: { _id: 'u1' }, companyCode: 'C1',
+    window: { from: '2026-11-30', to: '2026-12-01' }, now: new Date('2026-12-05T08:00:00.000Z'),
+  });
+  assert.equal(attendance.shiftMinutes, 1080);
+  assert.equal(attendance.shiftDays, 2);
+  assert.equal(attendance.recordedWorkMinutes, 480);
+
+  const summary = buildShiftSummary({ completedInPeriod: 3, trackedWorkSeconds: 6 * 3600 }, attendance);
+  assert.equal(summary.shiftLabel, '18h 0m');
+  assert.equal(summary.shiftPerDayLabel, '9h 0m');
+  assert.equal(summary.workedLabel, '8h 0m');
+  assert.equal(summary.workVsShiftRate, 44);
+  assert.equal(summary.shortfallLabel, '10h 0m');
+  assert.equal(summary.taskTimeRate, 75);
+  assert.equal(summary.completedTasks, 3);
+});

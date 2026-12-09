@@ -11,7 +11,7 @@ const assigned = require('../HR-CDS/controllers/assignedTaskController');
 const personal = require('../HR-CDS/controllers/selfTaskController');
 const client = require('../HR-CDS/controllers/ClientTask');
 const project = require('../HR-CDS/controllers/projectController');
-const { preserveCheckpointProgress } = require('../HR-CDS/utils/taskCheckpoints');
+const { preserveCheckpointProgress, applyCheckpointDurations, checkpointActivityText } = require('../HR-CDS/utils/taskCheckpoints');
 
 const userId = new Types.ObjectId();
 const checkpointId = new Types.ObjectId();
@@ -94,4 +94,40 @@ test('editing checklist structure preserves saved progress and adds new steps un
     {...saved[0], title: 'Review draft'},
     {title: 'Upload', completed: false, completedAt: null, completedBy: null},
   ]);
+});
+
+test('each checkpoint gets the In Progress time since the previous one, not the task total', () => {
+  const at = minutes => new Date(Date.UTC(2026, 11, 9, 10, minutes));
+  const first = { title: 'Design', completed: true, completedAt: at(20) };
+  const second = { title: 'Build', completed: true, completedAt: at(75) };
+  const open = { title: 'Ship', completed: false, durationSeconds: 99 };
+  const task = {
+    overallStatus: 'in-progress',
+    // In progress 10:00, on hold 10:30-11:00 (not counted), in progress again.
+    statusHistory: [
+      { status: 'pending', changedAt: at(0) },
+      { status: 'in-progress', changedAt: at(0) },
+      { status: 'onhold', changedAt: at(30) },
+      { status: 'in-progress', changedAt: at(60) },
+    ],
+    checkpoints: [second, open, first],
+  };
+  applyCheckpointDurations(task, at(80));
+  assert.equal(first.durationSeconds, 20 * 60);
+  assert.equal(second.durationSeconds, 25 * 60); // 10:20-10:30 + 11:00-11:15
+  assert.equal(open.durationSeconds, null);
+  assert.equal(checkpointActivityText(second, true), 'Completed checkpoint: Build (took 25m 0s)');
+  assert.equal(checkpointActivityText(open, false), 'Reopened checkpoint: Ship');
+});
+
+test('project tasks read In Progress spans from their activity logs', () => {
+  const at = minutes => new Date(Date.UTC(2026, 11, 9, 9, minutes));
+  const cp = { title: 'Review', completed: true, completedAt: at(45) };
+  const task = {
+    status: 'in progress',
+    activityLogs: [{ type: 'status_change', newValue: 'in progress', performedAt: at(5) }],
+    checkpoints: [cp],
+  };
+  applyCheckpointDurations(task, at(45));
+  assert.equal(cp.durationSeconds, 40 * 60);
 });
