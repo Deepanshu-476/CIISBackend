@@ -6,6 +6,9 @@ const { notifyDirectUsers } = require("../utils/systemNotificationService");
 const { scheduleMeetingReminder, cancelMeetingReminder } = require("../../services/meetingSchedulerService");
 const { getPaginationOptions, buildPaginationMeta } = require("../../utils/pagination");
 const { scopedUserIds } = require('../../utils/branchScope');
+const MeetingSession = require("../models/MeetingSession");
+const meetingService = require("../utils/meetingService");
+const callStore = require("../chat/socket/callStore");
 
 const callerCompanyCode = req => req.user?.companyCode || req.user?.company?.companyCode || "";
 const findCompanyMeeting = (req, meetingId) => Meeting.findOne({ _id: meetingId, companyCode: callerCompanyCode(req) });
@@ -20,6 +23,39 @@ const canManageMeetings = async (req, action) => {
 };
 const isMeetingCreator = (req, meeting) => String(meeting?.createdBy || '') === String(req.user?._id || req.user?.id || '');
 
+// Duration and settings sent by the meeting form (only the ones that were sent).
+const readMeetingOptions = (body = {}) => {
+  const options = {};
+  const duration = Number(body.duration);
+  if (Number.isFinite(duration) && duration >= 5) options.duration = Math.min(480, Math.round(duration));
+  const settings = body.settings && typeof body.settings === "object" ? body.settings : null;
+  if (settings) {
+    if (typeof settings.waitingRoom === "boolean") options["settings.waitingRoom"] = settings.waitingRoom;
+    const minutes = Number(settings.minAttendMinutes);
+    if (Number.isFinite(minutes) && minutes >= 0) options["settings.minAttendMinutes"] = Math.min(240, Math.round(minutes));
+  }
+  return options;
+};
+
+// Live state of CIIS meetings (people in the call right now), keyed by meeting id.
+const liveMeetingInfo = async () => {
+  try {
+    const rooms = await callStore.listAll();
+    return rooms.reduce((acc, room) => {
+      if (!room?.meetingId || room.finishedAt) return acc;
+      const count = Object.values(room.participants || {}).filter(p => p.status === "joined").length;
+      if (count > 0) acc[String(room.meetingId)] = { participantsCount: count, callId: room.callId };
+      return acc;
+    }, {});
+  } catch (_) {
+    return {};
+  }
+};
+
+const withLiveInfo = (meetings, live) => meetings.map(meeting => (
+  live[String(meeting._id)] ? { ...meeting, live: live[String(meeting._id)] } : meeting
+));
+
 const attendeeEmails = async ids => {
   const users = await User.find({ _id: { $in: ids } }).select("name email").lean();
   const byId = new Map(users.map(user => [String(user._id), user]));
@@ -32,6 +68,8 @@ const createMeeting = async (req, res) => {
     const { title, description, date, dates, time, recurring, attendees, link } = req.body;
     const companyCode = callerCompanyCode(req);
     const createdBy = req.user._id;
+    const isCiisMeet = req.body.mode === "ciis";
+    const meetingOptions = readMeetingOptions(req.body);
 
     if (!title || (!date && (!Array.isArray(dates) || dates.length === 0)) || !time || !Array.isArray(attendees))
       return res.status(400).json({ error: "Missing required fields" });
@@ -47,6 +85,7 @@ const createMeeting = async (req, res) => {
     const createdMeetings = [];
 
     for (const d of datesToCreate) {
+      const meetingCode = isCiisMeet ? await meetingService.generateMeetingCode() : undefined;
       const meeting = await Meeting.create({
         title,
         description,
@@ -56,7 +95,10 @@ const createMeeting = async (req, res) => {
         createdBy,
         attendees,
         companyCode,
-        link: link || ""
+        link: isCiisMeet ? meetingService.buildMeetingLink(meetingCode) : (link || ""),
+        mode: isCiisMeet ? "ciis" : "external",
+        ...(isCiisMeet ? { meetingCode } : {}),
+        ...meetingOptions,
       });
 
       createdMeetings.push(meeting);
@@ -87,7 +129,8 @@ const createMeeting = async (req, res) => {
       
       for (const emp of await attendeeEmails(attendees)) {
         if (emp && emp.email) {
-          const joinText = link ? `<p><b>Join Meeting Link:</b> <a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a></p>` : "";
+          const joinLink = meeting.link || "";
+          const joinText = joinLink ? `<p><b>Join Meeting Link:</b> <a href="${joinLink}" target="_blank" rel="noopener noreferrer">${joinLink}</a></p>` : "";
           const html = `
             <h3>📅 New Meeting Scheduled</h3>
             <p>Hi ${emp.name || 'Team Member'},</p>
@@ -105,7 +148,16 @@ const createMeeting = async (req, res) => {
         }
       }
 
-      
+      // CIIS Meet: one task per occurrence, completed automatically when people join and leave.
+      if (isCiisMeet) {
+        try {
+          await meetingService.setupNewMeeting(meeting, req.user);
+        } catch (taskError) {
+          console.error("Failed to set up CIIS meeting task:", taskError);
+        }
+        continue;
+      }
+
       try {
         const Task = require("../models/Task");
         const statusByUser = attendees.map((uid) => ({
@@ -197,9 +249,31 @@ const updateMeeting = async (req, res) => {
     meeting.time = time || meeting.time;
     meeting.recurring = recurring || meeting.recurring;
     meeting.attendees = attendees || meeting.attendees;
-    meeting.link = link !== undefined ? link : meeting.link;
+    const wasCiisMeet = meeting.mode === "ciis";
+    const wantsCiisMeet = req.body.mode ? req.body.mode === "ciis" : wasCiisMeet;
+    if (wantsCiisMeet) {
+      if (!meeting.meetingCode) meeting.meetingCode = await meetingService.generateMeetingCode();
+      meeting.mode = "ciis";
+      meeting.link = meetingService.buildMeetingLink(meeting.meetingCode);
+    } else {
+      meeting.mode = "external";
+      meeting.link = link !== undefined ? link : meeting.link;
+    }
+    meeting.set(readMeetingOptions(req.body));
 
     await meeting.save();
+
+    // CIIS Meet: upcoming occurrences (and their tasks) follow the new details.
+    try {
+      if (wantsCiisMeet) {
+        await meetingService.syncUpcomingSessions(meeting);
+        if (!wasCiisMeet) await meetingService.setupNewMeeting(meeting, req.user);
+      } else if (wasCiisMeet) {
+        await meetingService.cancelUpcomingSessions(meeting._id, req.user?._id, "The meeting moved to an external link");
+      }
+    } catch (syncError) {
+      console.error("Failed to update CIIS meeting sessions:", syncError);
+    }
 
     
     scheduleMeetingReminder(meeting);
@@ -293,7 +367,8 @@ const getUserMeetings = async (req, res) => {
       meetingId: { $in: meetingIds }
     }).lean();
 
-    const data = userMeetings.map((m) => {
+    const live = await liveMeetingInfo();
+    const data = withLiveInfo(userMeetings, live).map((m) => {
       const v = views.find((vv) => vv.meetingId.toString() === m._id.toString());
       return {
         ...m,
@@ -368,11 +443,13 @@ const getAllMeetings = async (req, res) => {
         .lean(),
       Meeting.countDocuments(filter)
     ]);
+    const live = await liveMeetingInfo();
+    const meetingsWithLive = withLiveInfo(meetings, live);
     res.json({
       success: true,
-      data: meetings,
-      meetings,
-      count: meetings.length,
+      data: meetingsWithLive,
+      meetings: meetingsWithLive,
+      count: meetingsWithLive.length,
       total,
       pagination: buildPaginationMeta({ page, limit, total })
     });
@@ -400,6 +477,12 @@ const deleteMeeting = async (req, res) => {
 
     cancelMeetingReminder(meetingId);
 
+    try {
+      await meetingService.cancelUpcomingSessions(meetingId, req.user?._id, "The meeting was deleted");
+    } catch (cancelError) {
+      console.error("Failed to cancel meeting tasks:", cancelError);
+    }
+
     await Meeting.findByIdAndDelete(meetingId);
 
     
@@ -413,7 +496,195 @@ const deleteMeeting = async (req, res) => {
   }
 };
 
+// ---- CIIS Meet ---------------------------------------------------------------------------------
+const publicMeetingCard = (meeting, extra = {}) => ({
+  _id: meeting._id,
+  title: meeting.title,
+  description: meeting.description || "",
+  date: meeting.date,
+  time: meeting.time,
+  duration: meeting.duration || 30,
+  recurring: meeting.recurring || "No",
+  meetingCode: meeting.meetingCode,
+  link: meeting.link,
+  status: meeting.status || "scheduled",
+  settings: meeting.settings || {},
+  ...extra,
+});
+
+// What the meeting link page needs before joining. Only people from the same company get details.
+const getMeetingByCode = async (req, res) => {
+  try {
+    const code = meetingService.normalizeMeetingCode(req.params.code);
+    const meeting = await Meeting.findOne({ meetingCode: code, mode: "ciis" })
+      .populate("createdBy", "name avatar profileImage")
+      .lean();
+    if (!meeting) return res.status(404).json({ success: false, reason: "not_found", message: "This meeting link is not valid." });
+    const companyCode = String(callerCompanyCode(req) || "").toUpperCase();
+    if (!companyCode || companyCode !== String(meeting.companyCode || "").toUpperCase()) {
+      return res.status(403).json({ success: false, reason: "other_company", message: "This meeting belongs to another company." });
+    }
+    if (meeting.status === "cancelled") {
+      return res.status(410).json({ success: false, reason: "cancelled", message: "This meeting was cancelled." });
+    }
+    const userId = String(req.user?._id || req.user?.id || "");
+    const hostId = String(meeting.createdBy?._id || meeting.createdBy || "");
+    const occurrence = meetingService.getJoinOccurrence(meeting, new Date());
+    const live = occurrence ? await callStore.get(meetingService.callIdFor(meeting, occurrence)) : null;
+    const joined = Object.values(live?.participants || {}).filter(p => p.status === "joined");
+    res.json({
+      success: true,
+      meeting: publicMeetingCard(meeting, {
+        host: { _id: hostId, name: meeting.createdBy?.name || "Host" },
+        isHost: hostId === userId,
+        isInvited: hostId === userId || (meeting.attendees || []).some(id => String(id) === userId),
+        occurrenceStart: occurrence,
+        occurrenceEnd: occurrence ? new Date(occurrence.getTime() + meetingService.durationMs(meeting)) : null,
+        live: {
+          participantsCount: joined.length,
+          names: joined.map(p => p.user?.name).filter(Boolean).slice(0, 5),
+        },
+      }),
+    });
+  } catch (error) {
+    console.error("Get meeting by code error:", error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// "Start instant meeting": a CIIS meeting that starts now; attendees get the task right away.
+const createInstantMeeting = async (req, res) => {
+  try {
+    if (!(await canManageMeetings(req, 'create')) && !(await canManageMeetings(req, 'edit'))) {
+      return res.status(403).json({ error: "You cannot start meetings" });
+    }
+    const now = new Date();
+    const companyCode = callerCompanyCode(req);
+    const attendees = [...new Set((Array.isArray(req.body.attendees) ? req.body.attendees : []).map(String))];
+    const meetingCode = await meetingService.generateMeetingCode();
+    const meeting = await Meeting.create({
+      title: String(req.body.title || "").trim() || `${req.user?.name || "Team"}'s meeting`,
+      description: req.body.description || "",
+      date: now,
+      time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+      recurring: "No",
+      createdBy: req.user._id,
+      attendees,
+      companyCode,
+      mode: "ciis",
+      meetingCode,
+      link: meetingService.buildMeetingLink(meetingCode),
+      isInstant: true,
+      ...readMeetingOptions(req.body),
+    });
+    if (attendees.length) {
+      await MeetingView.insertMany(attendees.map(userId => ({ meetingId: meeting._id, userId }))).catch(() => {});
+      await notifyDirectUsers({
+        userIds: attendees,
+        targetPath: meetingService.meetingPath(meetingCode),
+        type: 'meeting_created',
+        title: 'Meeting started',
+        message: `${req.user?.name || 'Admin'} started "${meeting.title}". Join now.`,
+        actor: req.user?._id,
+        data: { meetingId: meeting._id, title: meeting.title, link: meeting.link },
+        priority: 'high',
+      }).catch(() => {});
+      await meetingService.setupNewMeeting(meeting, req.user);
+    }
+    res.json({ success: true, meeting });
+  } catch (error) {
+    console.error("Instant meeting error:", error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// Attendance per occurrence: who joined, when, for how long; who was invited but never came.
+const getMeetingSessions = async (req, res) => {
+  try {
+    const meeting = await findCompanyMeeting(req, req.params.meetingId).populate("attendees", "name email avatar profileImage").lean();
+    if (!meeting) return res.status(404).json({ error: "Meeting not found" });
+    const userId = String(req.user?._id || req.user?.id || "");
+    const isAttendee = (meeting.attendees || []).some(user => String(user._id) === userId);
+    if (!isMeetingCreator(req, meeting) && !isAttendee && !(await canManageMeetings(req, 'view'))) {
+      return res.status(403).json({ error: "You cannot see this meeting" });
+    }
+    const sessions = await MeetingSession.find({ meeting: meeting._id })
+      .sort({ scheduledStart: -1 })
+      .limit(Math.min(50, Number(req.query.limit) || 10))
+      .lean();
+    const invited = (meeting.attendees || []).map(user => ({ _id: String(user._id), name: user.name, email: user.email }));
+    const data = sessions.map(session => {
+      const byUser = new Map((session.attendance || []).map(entry => [String(entry.user), entry]));
+      return {
+        _id: session._id,
+        occurrenceKey: session.occurrenceKey,
+        scheduledStart: session.scheduledStart,
+        scheduledEnd: session.scheduledEnd,
+        startedAt: session.startedAt,
+        endedAt: session.endedAt,
+        task: session.task,
+        notes: session.notes || "",
+        chatCount: (session.chat || []).length,
+        attended: (session.attendance || []).map(entry => ({
+          user: String(entry.user),
+          name: entry.name,
+          invited: entry.invited,
+          firstJoinedAt: entry.firstJoinedAt,
+          lastLeftAt: entry.lastLeftAt,
+          totalSeconds: Math.round(entry.totalSeconds || 0),
+          joins: entry.joins,
+          taskCompletedAt: entry.taskCompletedAt,
+        })),
+        absent: invited.filter(user => !byUser.has(user._id)),
+      };
+    });
+    res.json({ success: true, meeting: publicMeetingCard(meeting), sessions: data });
+  } catch (error) {
+    console.error("Meeting sessions error:", error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+const getSessionChat = async (req, res) => {
+  try {
+    const session = await MeetingSession.findOne({ _id: req.params.sessionId, companyCode: callerCompanyCode(req) }).lean();
+    if (!session) return res.status(404).json({ error: "Not found" });
+    const meeting = await Meeting.findById(session.meeting).select("createdBy attendees").lean();
+    const userId = String(req.user?._id || req.user?.id || "");
+    const allowed = isMeetingCreator(req, meeting)
+      || (meeting?.attendees || []).some(id => String(id) === userId)
+      || (session.attendance || []).some(entry => String(entry.user) === userId)
+      || (await canManageMeetings(req, 'view'));
+    if (!allowed) return res.status(403).json({ error: "You cannot see this chat" });
+    res.json({ success: true, chat: session.chat || [], notes: session.notes || "" });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// Minutes of the meeting: host or meeting managers.
+const updateSessionNotes = async (req, res) => {
+  try {
+    const session = await MeetingSession.findOne({ _id: req.params.sessionId, companyCode: callerCompanyCode(req) });
+    if (!session) return res.status(404).json({ error: "Not found" });
+    const meeting = await Meeting.findById(session.meeting).select("createdBy").lean();
+    if (!isMeetingCreator(req, meeting) && !(await canManageMeetings(req, 'edit'))) {
+      return res.status(403).json({ error: "Only the host can write the minutes" });
+    }
+    session.notes = String(req.body.notes || "").slice(0, 20000);
+    await session.save();
+    res.json({ success: true, notes: session.notes });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
 module.exports = {
+  getMeetingByCode,
+  createInstantMeeting,
+  getMeetingSessions,
+  getSessionChat,
+  updateSessionNotes,
   createMeeting,
   updateMeeting,
   getUserMeetings,
