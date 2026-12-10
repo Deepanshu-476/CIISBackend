@@ -5,6 +5,7 @@ const callTaskService = require("../utils/callTaskService");
 const callPushAvatar = require("../utils/callPushAvatar");
 const { isUserOnline } = require("../../socket/presence");
 const callStore = require("./callStore");
+const meetingService = require("../../utils/meetingService");
 const Conversation = require("../models/Conversation");
 const ringTimers = new Map();
 const socketDisconnectTimers = new Map();
@@ -181,7 +182,9 @@ const closeCallRoom = async (callId, ioInstance = null) => {
     }
     if (!room.finishedAt) {
         room.finishedAt = Date.now();
-        callHistory.recordCallFinished(room, socketIo);
+        // Meetings keep their own attendance (MeetingSession) instead of a chat call log.
+        if (room.meetingId) meetingService.hooks.closed({ io: socketIo, room, at: new Date() });
+        else callHistory.recordCallFinished(room, socketIo);
     }
     await callStore.remove(callId, Object.keys(room.participants || {}));
     Object.keys(room.participants || {}).forEach(userId => {
@@ -231,6 +234,7 @@ const broadcastRoster = (io, room) => {
         hostUserId: room.hostUserId,
         participants: rosterOf(room),
         screenShareUserId: room.screenShareUserId ? String(room.screenShareUserId) : null,
+        screenStreamId: room.screenStreamId || null,
     });
 };
 // Google-Meet-style screen share: one person's screen is the stage, the cameras shrink. The room
@@ -239,6 +243,7 @@ const clearScreenShare = (room, userId) => {
     if (!room || !room.screenShareUserId) return false;
     if (String(room.screenShareUserId) !== String(userId)) return false;
     room.screenShareUserId = null;
+    room.screenStreamId = null;
     return true;
 };
 const broadcastScreenShare = (io, room, userId, sharing) => {
@@ -248,6 +253,8 @@ const broadcastScreenShare = (io, room, userId, sharing) => {
         userId: String(userId),
         sharing: Boolean(sharing),
         screenShareUserId: room.screenShareUserId ? String(room.screenShareUserId) : null,
+        // Meetings send the screen as its own stream next to the camera; this tells them apart.
+        screenStreamId: room.screenStreamId || null,
     }, null);
 };
 const emitCallNotice = (io, room, notice) => {
@@ -523,6 +530,7 @@ const callSocket = (io, socket) => {
             room.answeredBy = [...new Set([...(room.answeredBy || []), socket.userId])];
             await callStore.save(room);
             callHistory.recordCallAnswered(callId, socket.userId, new Date(nowMs));
+            if (room.meetingId) meetingService.hooks.join({ io, room, userId: socket.userId, user: participantUser, at: new Date(nowMs) });
             if (room.createTask) {
                 await callTaskService.onParticipantJoinedCall({
                     io,
@@ -727,7 +735,12 @@ const callSocket = (io, socket) => {
             const me = room?.participants?.[socket.userId];
             if (!room || me?.status !== "joined") return;
             if (sharing) {
+                // Meeting host management: the host can turn screen sharing off for everyone else.
+                const isMeetingHost = String(room.hostUserId || "") === String(socket.userId)
+                    || (room.cohosts || []).map(String).includes(String(socket.userId));
+                if (room.meetingId && room.permissions?.screen === false && !isMeetingHost) return;
                 room.screenShareUserId = String(socket.userId);
+                room.screenStreamId = String(data.streamId || "").slice(0, 120) || null;
             } else if (!clearScreenShare(room, socket.userId)) {
                 return;   // nobody stops someone else's share
             }
@@ -884,6 +897,7 @@ const callSocket = (io, socket) => {
                 await closeCallRoom(callId, io);
                 return;
             }
+            if (room.meetingId) meetingService.hooks.leave({ io, room, userIds: [socket.userId], at: new Date() });
             if (room.createTask) {
                 await callTaskService.finalizeCallTasks({
                     io,
@@ -933,6 +947,11 @@ const callSocket = (io, socket) => {
             const me = room?.participants?.[socket.userId];
             const target = room?.participants?.[targetUserId];
             if (!room || me?.status !== "joined" || !target || !["joined", "invited"].includes(target.status)) return;
+            // In a CIIS meeting only the host and co-hosts can remove people, and nobody removes the host.
+            if (room.meetingId) {
+                const isMeetingHost = id => String(id) === String(room.hostUserId) || (room.cohosts || []).includes(String(id));
+                if (!isMeetingHost(socket.userId) || String(targetUserId) === String(room.hostUserId)) return;
+            }
             const remover = getPublicUser(socket.user) || {};
             const targetName = nameOf(room, targetUserId);
             clearTimeout(invitedTimers.get(`${callId}:${targetUserId}`));
@@ -945,6 +964,9 @@ const callSocket = (io, socket) => {
                 removedByName: remover.name || "",
             };
             await callStore.save(room);
+            if (room.meetingId && target.status === "joined") {
+                meetingService.hooks.leave({ io, room, userIds: [targetUserId], at: new Date() });
+            }
             if (room.createTask) {
                 await callTaskService.finalizeCallTasks({
                     io,
@@ -1058,6 +1080,7 @@ const callSocket = (io, socket) => {
                 room.answeredBy = [...new Set([...(room.answeredBy || []), socket.userId])];
             }
             await callStore.save(room);
+            if (room.meetingId) meetingService.hooks.join({ io, room, userId: socket.userId, user: participantUser, at: new Date(rejoinNow) });
             if (room.createTask) {
                 await callTaskService.onParticipantJoinedCall({
                     io,
@@ -1126,6 +1149,9 @@ const callSocket = (io, socket) => {
                                     user: getPublicUser(socket.user),
                                 };
                                 await callStore.save(latestRoom);
+                                if (latestRoom.meetingId) {
+                                    meetingService.hooks.leave({ io, room: latestRoom, userIds: [socket.userId], at: new Date() });
+                                }
                                 if (latestRoom.createTask) {
                                     await callTaskService.finalizeCallTasks({
                                         io,
@@ -1158,5 +1184,20 @@ const callSocket = (io, socket) => {
         }, CALL_DISCONNECT_GRACE_MS);
         socketDisconnectTimers.set(socket.id, timer);
     });
+};
+// Shared with the meeting socket (CIIS Meet runs on the same call rooms).
+callSocket.helpers = {
+    getPublicUser,
+    emitToParticipant,
+    emitToJoinedParticipants,
+    emitToCallParticipants,
+    broadcastRoster,
+    broadcastScreenShare,
+    clearScreenShare,
+    emitCallNotice,
+    closeCallRoom,
+    maybeCloseRoom,
+    rosterOf,
+    clearCallPush,
 };
 module.exports = callSocket;

@@ -7,6 +7,7 @@ const notificationHandlers = require('../socket/handlers/notificationHandlers');
 
 const chatSocket = require("../chat/socket/chatSocket");
 const callSocket = require("../chat/socket/callSocket");
+const meetingSocket = require("../chat/socket/meetingSocket");
 
 
 const initializeSocket = (io) => {
@@ -28,6 +29,7 @@ const initializeSocket = (io) => {
 
     chatSocket(io, socket);
     callSocket(io, socket);
+    meetingSocket(io, socket);
 
     
     

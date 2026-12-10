@@ -1016,6 +1016,9 @@ scheduleDbJob('* * * * *', 'Break overstay alerts', () => require('./HR-CDS/cont
 
 scheduleDbJob('* * * * *', 'CRM follow-up reminders', sendCrmFollowUpReminders);
 
+// CIIS Meet: today's session and task for every recurring portal meeting.
+scheduleDbJob('*/10 * * * *', 'Recurring meeting tasks', () => require('./HR-CDS/utils/meetingService').ensureTodaysRecurringSessions());
+
 scheduleDbJob('0 18 * * *', 'Holiday reminders', sendTomorrowHolidayReminders);
 
 
