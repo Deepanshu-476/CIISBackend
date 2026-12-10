@@ -540,6 +540,8 @@ const getMeetingByCode = async (req, res) => {
         isInvited: hostId === userId || (meeting.attendees || []).some(id => String(id) === userId),
         occurrenceStart: occurrence,
         occurrenceEnd: occurrence ? new Date(occurrence.getTime() + meetingService.durationMs(meeting)) : null,
+        // The mobile app opens its call screen with this id before it sends meeting:join.
+        callId: occurrence ? meetingService.callIdFor(meeting, occurrence) : null,
         live: {
           participantsCount: joined.length,
           names: joined.map(p => p.user?.name).filter(Boolean).slice(0, 5),
