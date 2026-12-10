@@ -6,6 +6,18 @@ const senderProfileSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    // "google": connected with "Continue with Google"; sends through Gmail with
+    // OAuth2 using encryptedRefreshToken instead of an app password.
+    authType: {
+      type: String,
+      enum: ["password", "google"],
+      default: "password",
+    },
+    encryptedRefreshToken: {
+      type: String,
+      default: "",
+      select: false,
+    },
     label: {
       type: String,
       trim: true,

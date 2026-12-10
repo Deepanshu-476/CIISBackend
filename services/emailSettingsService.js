@@ -8,7 +8,9 @@ let cachedSettings = null;
 let cachedAt = 0;
 let cachedIncludesSecret = false;
 const CACHE_TTL_MS = 5000;    
-const DEFAULT_PROFILE_ID = "default";  
+const DEFAULT_PROFILE_ID = "default";
+const SECRET_FIELDS = "+encryptedEmailPass +senderProfiles.encryptedEmailPass +senderProfiles.encryptedRefreshToken";
+const googleEmailOAuth = require("./googleEmailOAuth");  
    
 const EMAIL_MODULES = [
   { key: "company_login_otp", label: "Company Login OTP", area: "Authentication", description: "OTP email used when company users sign in." },
@@ -115,6 +117,8 @@ const normalizeSenderProfile = (profile = {}) => ({
   senderName: String(profile.senderName || "CIIS NETWORK").trim(),
   emailUser: String(profile.emailUser || "").trim().toLowerCase(),
   encryptedEmailPass: profile.encryptedEmailPass || "",
+  authType: profile.authType === "google" ? "google" : "password",
+  encryptedRefreshToken: profile.authType === "google" ? profile.encryptedRefreshToken || "" : "",
   emailService: String(profile.emailService || "Gmail").trim(),
   emailHost: String(profile.emailHost || "").trim(),
   emailPort: Number(profile.emailPort || 465),
@@ -175,7 +179,7 @@ const getSettingsDocument = async ({ includeSecret = false, fresh = false } = {}
   }
 
   const query = EmailSettings.findOne({ key: SETTINGS_KEY });
-  if (includeSecret) query.select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+  if (includeSecret) query.select(SECRET_FIELDS);
   let settings = await query;
 
   if (!settings) {
@@ -207,7 +211,7 @@ const getSettingsDocument = async ({ includeSecret = false, fresh = false } = {}
       loginSettings: DEFAULT_LOGIN_SETTINGS,
     });
     if (includeSecret) {
-      settings = await EmailSettings.findOne({ key: SETTINGS_KEY }).select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+      settings = await EmailSettings.findOne({ key: SETTINGS_KEY }).select(SECRET_FIELDS);
     }
   }
 
@@ -232,7 +236,7 @@ const transporterKey = (config) => [
   config.emailHost,
   config.emailPort,
   config.emailService,
-  crypto.createHash("sha256").update(String(config.emailPass || "")).digest("hex"),
+  crypto.createHash("sha256").update(String(config.oauthRefreshToken || config.emailPass || "")).digest("hex"),
 ].join("|");
 const getCachedTransporter = (config) => {
   const key = transporterKey(config);
@@ -289,6 +293,8 @@ const sanitizeSettings = (settings) => {
         maskedEmailUser: maskEmail(profile.emailUser),
         hasPassword: Boolean(profilePass),
         maskedPassword: maskSecret(profilePass),
+        authType: profile.authType,
+        googleConnected: profile.authType === "google" && Boolean(decryptSecret(profile.encryptedRefreshToken)),
         emailService: profile.emailService,
         emailHost: profile.emailHost,
         emailPort: profile.emailPort,
@@ -304,6 +310,8 @@ const sanitizeSettings = (settings) => {
     maskedEmailUser: maskEmail(activeProfile.emailUser),
     hasPassword: Boolean(decryptedPass),
     maskedPassword: maskSecret(decryptedPass),
+    authType: activeProfile.authType,
+    googleOAuthConfigured: googleEmailOAuth.isConfigured(),
     emailService: activeProfile.emailService,
     emailHost: activeProfile.emailHost,
     emailPort: activeProfile.emailPort,
@@ -376,10 +384,16 @@ const updateEmailSettings = async (payload, updatedBy) => {
     activeProfileId = createProfileId();
   }
 
-  if (shouldSaveSenderProfile && existingProfile && payload.emailUser !== undefined &&
-      String(payload.emailUser).trim().toLowerCase() !== existingProfile.emailUser && !payload.emailPass) {
+  const changesEmail = Boolean(existingProfile && payload.emailUser !== undefined &&
+    String(payload.emailUser).trim().toLowerCase() !== existingProfile.emailUser);
+  if (shouldSaveSenderProfile && changesEmail && existingProfile.authType === "google" && !payload.emailPass) {
+    throw new Error("This sender is connected with Google. Use Continue with Google to connect a different address.");
+  }
+  if (shouldSaveSenderProfile && changesEmail && !payload.emailPass) {
     throw new Error("Enter the SMTP password for the new sender email address");
   }
+  // Saving an app password turns a Google-connected sender back into a password sender.
+  const keepsGoogle = existingProfile?.authType === "google" && !payload.emailPass;
 
   if (shouldSaveSenderProfile) {
     const nextProfile = normalizeSenderProfile({
@@ -394,6 +408,8 @@ const updateEmailSettings = async (payload, updatedBy) => {
             emailService: payload.emailService !== undefined ? payload.emailService : existingProfile?.emailService,
           }))
         : existingProfile?.encryptedEmailPass || "",
+      authType: keepsGoogle ? "google" : "password",
+      encryptedRefreshToken: keepsGoogle ? existingProfile.encryptedRefreshToken : "",
       emailService: payload.emailService !== undefined ? payload.emailService : existingProfile?.emailService,
       emailHost: payload.emailHost !== undefined ? payload.emailHost : existingProfile?.emailHost,
       emailPort: payload.emailPort !== undefined ? payload.emailPort : existingProfile?.emailPort,
@@ -469,8 +485,57 @@ const updateEmailSettings = async (payload, updatedBy) => {
     { key: SETTINGS_KEY },
     updates,
     { new: true, runValidators: true, upsert: true, setDefaultsOnInsert: true }
-  ).select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+  ).select(SECRET_FIELDS);
 
+  clearEmailSettingsCache();
+  return attachSenderUsage(sanitizeSettings(settings));
+};
+
+// Adds the Google account as a sender, or refreshes its token when it is
+// already listed, and makes it the active sender.
+const saveGoogleSenderProfile = async ({ emailUser, senderName, refreshToken }, updatedBy) => {
+  const current = await getSettingsDocument({ includeSecret: true, fresh: true });
+  const profiles = getProfilesFromSettings(current);
+  const email = String(emailUser || "").trim().toLowerCase();
+  const index = profiles.findIndex(profile => profile.emailUser === email && profile.authType === "google");
+  const existing = index >= 0 ? profiles[index] : null;
+  const profile = normalizeSenderProfile({
+    ...(existing || {}),
+    profileId: existing?.profileId || createProfileId(),
+    label: existing?.label || `${email} (Google)`,
+    senderName: existing?.senderName || senderName || current.senderName || "CIIS NETWORK",
+    emailUser: email,
+    authType: "google",
+    encryptedRefreshToken: encryptSecret(refreshToken),
+    encryptedEmailPass: "",
+    emailService: "Gmail",
+    emailHost: "",
+    emailPort: 465,
+    emailSecure: true,
+    replyTo: existing?.replyTo || email,
+  });
+  if (index >= 0) profiles[index] = profile;
+  else profiles.push(profile);
+
+  const settings = await EmailSettings.findOneAndUpdate(
+    { key: SETTINGS_KEY },
+    {
+      senderProfiles: profiles,
+      activeSenderProfileId: profile.profileId,
+      senderName: profile.senderName,
+      emailUser: profile.emailUser,
+      encryptedEmailPass: "",
+      emailService: profile.emailService,
+      emailHost: "",
+      emailPort: 465,
+      emailSecure: true,
+      replyTo: profile.replyTo,
+      updatedBy: updatedBy || null,
+    },
+    { new: true, runValidators: true, upsert: true, setDefaultsOnInsert: true }
+  ).select(SECRET_FIELDS);
+  // A fresh token clears an earlier pause caused by the old credentials.
+  await EmailSenderUsage.updateMany({ sender: email, blockedUntil: { $ne: null } }, { $set: { blockedUntil: null, blockedReason: "" } }).catch(() => {});
   clearEmailSettingsCache();
   return attachSenderUsage(sanitizeSettings(settings));
 };
@@ -484,7 +549,7 @@ const updateGlobalEmailEnabled = async (enabled, updatedBy) => {
       updatedBy: updatedBy || current.updatedBy || null,
     },
     { new: true, runValidators: true, upsert: true, setDefaultsOnInsert: true }
-  ).select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+  ).select(SECRET_FIELDS);
 
   clearEmailSettingsCache();
   return attachSenderUsage(sanitizeSettings(settings));
@@ -505,7 +570,7 @@ const updateEmailModuleEnabled = async (moduleKey, enabled, updatedBy) => {
       ...(updatedBy ? { updatedBy } : {}),
     } },
     { new: true, runValidators: true, upsert: true, setDefaultsOnInsert: true }
-  ).select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+  ).select(SECRET_FIELDS);
 
   clearEmailSettingsCache();
   return attachSenderUsage(sanitizeSettings(settings));
@@ -525,7 +590,8 @@ const getEmailRuntimeConfig = async () => {
     enabled: settings.enabled !== false,
     senderName: activeProfile.senderName || settings.senderName || process.env.EMAIL_SENDER_NAME || "CIIS NETWORK",
     emailUser,
-    emailPass,
+    emailPass: activeProfile.authType === "google" ? "" : emailPass,
+    oauthRefreshToken: activeProfile.authType === "google" ? decryptSecret(activeProfile.encryptedRefreshToken) : "",
     emailService: activeProfile.emailService || settings.emailService || process.env.EMAIL_SERVICE || "Gmail",
     emailHost: activeProfile.emailHost || settings.emailHost || process.env.EMAIL_HOST || "",
     emailPort: Number(activeProfile.emailPort || settings.emailPort || process.env.EMAIL_PORT || 465),
@@ -584,6 +650,22 @@ const resolveEmailModuleKey = (subject = "", options = {}) => {
 };
 
 const buildTransportConfig = (config) => {
+  if (config.oauthRefreshToken) {
+    const client = googleEmailOAuth.getClient();
+    return {
+      service: "Gmail",
+      auth: {
+        type: "OAuth2",
+        user: config.emailUser,
+        clientId: client.id,
+        clientSecret: client.secret,
+        refreshToken: config.oauthRefreshToken,
+      },
+      pool: true,
+      maxConnections: 5,
+      maxMessages: 100,
+    };
+  }
   const transportConfig = {
     auth: {
       user: config.emailUser,
@@ -617,7 +699,7 @@ const createEmailTransporter = async () => {
     throw error;
   }
 
-  if (!config.emailUser || !config.emailPass) {
+  if (!config.emailUser || (!config.emailPass && !config.oauthRefreshToken)) {
     const error = new Error("Email service not configured");
     error.code = "EMAIL_NOT_CONFIGURED";
     throw error;
@@ -671,7 +753,8 @@ const classifySendError = (error = {}) => {
     || ((code === 421 || code === 450 || code === 451 || code === 454) && /4\.7\.\d|limit|too many/i.test(text))) {
     return "quota";
   }
-  if (error.code === "EAUTH" || code === 534 || code === 535 || /authentication|invalid login|username and password/i.test(text)) {
+  // invalid_grant: a Google-connected sender whose access was revoked or expired.
+  if (error.code === "EAUTH" || code === 534 || code === 535 || /authentication|invalid login|username and password|invalid_grant|oauth/i.test(text)) {
     return "auth";
   }
   if (["ECONNECTION", "ETIMEDOUT", "ESOCKET", "EDNS", "ECONNREFUSED", "ECONNRESET"].includes(error.code)
@@ -724,6 +807,7 @@ const runtimeConfigForProfile = (settings, profile, emailPass) => ({
   senderName: profile.senderName || settings.senderName || process.env.EMAIL_SENDER_NAME || "CIIS NETWORK",
   emailUser: profile.emailUser,
   emailPass,
+  oauthRefreshToken: profile.oauthRefreshToken || "",
   emailService: profile.emailService || "Gmail",
   emailHost: profile.emailHost || "",
   emailPort: Number(profile.emailPort || 465),
@@ -745,8 +829,10 @@ const sendMailWithRotation = async (buildMailOptions) => {
   }
 
   let profiles = getProfilesFromSettings(settings)
-    .map(profile => ({ ...profile, emailPass: decryptSecret(profile.encryptedEmailPass) }))
-    .filter(profile => profile.emailUser && profile.emailPass);
+    .map(profile => (profile.authType === "google"
+      ? { ...profile, emailPass: "", oauthRefreshToken: decryptSecret(profile.encryptedRefreshToken) }
+      : { ...profile, emailPass: decryptSecret(profile.encryptedEmailPass), oauthRefreshToken: "" }))
+    .filter(profile => profile.emailUser && (profile.emailPass || profile.oauthRefreshToken));
   if (!profiles.length && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
     profiles = [{
       ...normalizeSenderProfile({
@@ -855,7 +941,7 @@ const markEmailTestResult = async ({ success, message }) => {
       lastTestMessage: message || "",
     },
     { new: true, upsert: true, setDefaultsOnInsert: true }
-  ).select("+encryptedEmailPass +senderProfiles.encryptedEmailPass");
+  ).select(SECRET_FIELDS);
   clearEmailSettingsCache();
   return attachSenderUsage(sanitizeSettings(settings));
 };
@@ -876,6 +962,7 @@ module.exports = {
   isEmailModuleEnabled,
   resolveEmailModuleKey,
   updateEmailSettings,
+  saveGoogleSenderProfile,
   updateGlobalEmailEnabled,
   markEmailTestResult,
   clearEmailSettingsCache,

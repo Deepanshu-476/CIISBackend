@@ -3,6 +3,8 @@ const test = require('node:test');
 const Company = require('../models/Company');
 const Plan = require('../models/Plan');
 const PagePermission = require('../models/PagePermission');
+const User = require('../models/User');
+const Client = require('../HR-CDS/models/Client');
 const notificationService = require('../HR-CDS/utils/systemNotificationService');
 notificationService.notifyDirectUsers = async () => ({});
 const permissionRoutes = require('../routes/pagePermissions');
@@ -11,6 +13,14 @@ const { isPageEntitled } = require('../utils/companyPageEntitlements');
 const { invalidateCache } = require('../utils/inMemoryCache');
 
 const query = data => ({ select() { return this; }, lean: async () => data });
+// Page Management counts only the company's current employees; every user id
+// used in these tests is one of them.
+const employeeIds = ['011', '012', '013', '014', '016', '051', '099'].map(end => `507f1f77bcf86cd799439${end}`);
+const usersQuery = users => ({ select() { const result = Promise.resolve(users); result.lean = async () => users; return result; } });
+const mockEmployees = (t, ids = employeeIds) => {
+  t.mock.method(User, 'find', () => usersQuery(ids.map(_id => ({ _id }))));
+  t.mock.method(Client, 'find', () => ({ distinct: async () => [] }));
+};
 const companyId = '507f1f77bcf86cd799439011';
 const secondCompanyId = '507f1f77bcf86cd799439012';
 const staffId = '507f1f77bcf86cd799439013';
@@ -30,6 +40,7 @@ const http = async (path, method, req) => {
 
 const fixtures = t => {
   invalidateCache('pagePermissions');
+  mockEmployees(t);
   t.mock.method(Company, 'findById', id => query(String(id) === companyId
     ? { selectedPlan: '507f1f77bcf86cd799439016', allowedPages: ['employee-details', 'emp-leaves', 'department'] }
     : { allowedPages: ['department'] }));
@@ -81,6 +92,7 @@ test('individual CRM plan keys match their canonical API paths', () => {
 
 test('company access override and plan-included operational pages appear in Page Management catalog', async t => {
   invalidateCache('pagePermissions');
+  mockEmployees(t);
   const adminActorId = '507f1f77bcf86cd799439099';
   t.mock.method(Company, 'findById', () => query({
     selectedPlan: '507f1f77bcf86cd799439016',
@@ -101,16 +113,13 @@ test('company access override and plan-included operational pages appear in Page
 
 test('assigning edit/approve/delete permission automatically grants viewUsers and view scope', async t => {
   invalidateCache('pagePermissions');
-  const User = require('../models/User');
-  const Client = require('../HR-CDS/models/Client');
   const branchId = '507f1f77bcf86cd799439051';
   const ownerUser = { company: companyId, _id: staffId, companyRole: 'Owner' };
 
   t.mock.method(Company, 'findById', () => query({
     allowedPages: ['emp-details']
   }));
-  t.mock.method(Client, 'find', () => ({ distinct: async () => [] }));
-  t.mock.method(User, 'find', () => ({ select: async () => [{ _id: viewerId }] }));
+  mockEmployees(t, [viewerId]);
 
   let savedUpdate = null;
   t.mock.method(PagePermission, 'findOneAndUpdate', (_filter, update) => {
@@ -144,6 +153,7 @@ test('assigning edit/approve/delete permission automatically grants viewUsers an
 
 test('the 11 designated pages grant automatic full permissions to assigned users without breaking plan or strict pages', async t => {
   invalidateCache('pagePermissions');
+  mockEmployees(t);
   const SidebarConfig = require('../models/SidebarConfig');
   const { invalidateSidebarCache } = require('../routes/sidebarConfigs');
   invalidateSidebarCache();
@@ -205,4 +215,34 @@ test('the 11 designated pages grant automatic full permissions to assigned users
   assert.equal(await hasPageAccess(staffUser, { paths: ['/ciisUser/attendance'], action: 'delete' }), true);
   assert.equal(await hasPageAccess(staffUser, { paths: ['/ciisUser/emp-details'], action: 'view' }), false);
   assert.equal(await hasPageAccess(staffUser, { paths: ['/ciisUser/holiday'], action: 'view' }), false);
+});
+
+test('list counts and access dialog skip deleted users and duplicate grants', async t => {
+  invalidateCache('pagePermissions');
+  mockEmployees(t, [viewerId, staffId]);
+  const deletedUserId = '507f1f77bcf86cd799439077';
+  const stored = {
+    company: companyId,
+    path: '/ciisUser/emp-details',
+    pageKey: 'emp-details',
+    viewUsers: [{ user: viewerId }, { user: deletedUserId }, { user: staffId }],
+    editUsers: [{ user: staffId }, { user: staffId }, { user: deletedUserId }],
+    userAccessScopes: [{ user: deletedUserId, accessType: 'view', branchIds: [], departmentIds: [] }],
+  };
+  t.mock.method(Company, 'findById', () => query({ allowedPages: ['emp-details'] }));
+  t.mock.method(Plan, 'findById', () => query({ allowedPages: [] }));
+  t.mock.method(PagePermission, 'find', () => query([stored]));
+  const populated = { populate() { return this; }, lean: async () => stored };
+  t.mock.method(PagePermission, 'findOne', () => ({ select() { return this; }, lean: async () => ({ _id: 'record' }) }));
+  t.mock.method(PagePermission, 'findById', () => populated);
+
+  const req = { user: editor, query: {} };
+  const summary = (await http('/pages', 'get', req)).body.pages.find(record => record.pageKey === 'emp-details');
+  assert.equal(summary.viewCount, 2);
+  assert.equal(summary.editCount, 1);
+
+  const detail = (await http('/by-path', 'get', { ...req, query: { path: '/ciisUser/emp-details' } })).body.page;
+  assert.deepEqual(detail.viewUsers.map(String).sort(), [staffId, viewerId].sort());
+  assert.deepEqual(detail.editUsers.map(String), [staffId]);
+  assert.equal(detail.userAccessScopes.length, 0);
 });

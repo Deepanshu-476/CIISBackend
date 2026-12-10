@@ -356,30 +356,87 @@ const validateLeaveAgainstPolicy = async ({ policy, user, start, end, excludeLea
   return null;
 };
 
-const getLeaveApprovalStepsForCompany = async (companyId, applicantUserId = null) => {
-  if (!companyId || !mongoose.isValidObjectId(companyId)) return [];
+const EMP_LEAVES_PATH = '/ciisUser/emp-leaves';
 
-  const pagePermission = await PagePermission.findOne({
-    company: companyId,
-    path: '/ciisUser/emp-leaves'
-  }).lean();
+const getEmpLeavesPagePermission = async (companyId) => {
+  if (!companyId || !mongoose.isValidObjectId(companyId)) return null;
+  return PagePermission.findOne({ company: companyId, path: EMP_LEAVES_PATH }).lean();
+};
 
-  const approverIds = (pagePermission?.approvers || [])
-    .map(item => item.user)
-    .filter(Boolean);
+// Branch/department scope chosen for an approver in Page Management (accessType
+// 'approve'). An empty list (or "all") means every branch / department.
+const getApproverScope = (pagePermission, approverId) => {
+  const id = normalizeId(approverId);
+  const scopes = (pagePermission?.userAccessScopes || []).filter(scope =>
+    String(scope?.accessType || '').toLowerCase() === 'approve' && normalizeId(scope?.user) === id
+  );
+  if (!scopes.length) return { branchIds: [], departmentIds: [] };
 
-  if (approverIds.length === 0) return [];
+  const collect = (field) => {
+    const isAll = scopes.some(scope =>
+      !(scope[field] || []).length ||
+      (scope[field] || []).some(value => String(value).toLowerCase() === 'all')
+    );
+    if (isAll) return [];
+    return [...new Set(scopes.flatMap(scope => (scope[field] || []).map(normalizeId).filter(Boolean)))];
+  };
 
-  const uniqueValidIds = [...new Set(approverIds.map(id => normalizeId(id)))]
+  return { branchIds: collect('branchIds'), departmentIds: collect('departmentIds') };
+};
+
+// Does the approver's scope cover this leave applicant's branch and department?
+const approverCoversApplicant = (pagePermission, approverId, applicant = {}) => {
+  const scope = getApproverScope(pagePermission, approverId);
+  if (scope.branchIds.length) {
+    const branchId = normalizeId(applicant?.branch?._id || applicant?.branch || applicant?.branchId);
+    if (!branchId || !scope.branchIds.includes(branchId)) return false;
+  }
+  if (scope.departmentIds.length) {
+    const departmentId = normalizeId(applicant?.department?._id || applicant?.department || applicant?.departmentId);
+    if (!departmentId || !scope.departmentIds.includes(departmentId)) return false;
+  }
+  return true;
+};
+
+// Approver ids from Page Management whose scope covers the applicant (applicant excluded).
+const getScopedApproverIds = (pagePermission, applicant = {}) => {
+  const applicantId = normalizeId(applicant?._id || applicant?.id);
+  const ids = [...new Set((pagePermission?.approvers || []).map(item => normalizeId(item.user)).filter(Boolean))]
     .filter(id => mongoose.isValidObjectId(id));
+  return ids.filter(id => id !== applicantId && approverCoversApplicant(pagePermission, id, applicant));
+};
 
-  // Exclude the leave applicant from their own approvalSteps (LV-01)
-  const applicantIdStr = normalizeId(applicantUserId);
-  const nonSelfIds = applicantIdStr
-    ? uniqueValidIds.filter(id => id !== applicantIdStr)
-    : uniqueValidIds;
+// Steps to show for a leave: steps already actioned are kept as history; pending
+// steps are kept only for approvers whose current scope covers the applicant, and
+// in-scope approvers added later get a pending step while the leave is pending.
+// Ids of added approvers go into `missingApproverIds` so the caller can load names.
+const applyApproverScopeToSteps = (leave, applicant, pagePermission, missingApproverIds = new Set()) => {
+  const steps = Array.isArray(leave?.approvalSteps) ? leave.approvalSteps : [];
+  const scopedIds = getScopedApproverIds(pagePermission, applicant);
+  const scopedSet = new Set(scopedIds);
 
-  return nonSelfIds.map(id => ({
+  const kept = steps.filter(step => {
+    if ((step?.status || 'Pending') !== 'Pending') return true;
+    return scopedSet.has(normalizeId(step?.user));
+  });
+
+  if (leave?.status === 'Pending') {
+    const present = new Set(kept.map(step => normalizeId(step?.user)));
+    scopedIds.forEach(id => {
+      if (present.has(id)) return;
+      missingApproverIds.add(id);
+      kept.push({ user: id, status: 'Pending', remarks: '', actionedAt: null });
+    });
+  }
+
+  return kept;
+};
+
+const getLeaveApprovalStepsForCompany = async (companyId, applicant = {}) => {
+  const pagePermission = await getEmpLeavesPagePermission(companyId);
+  if (!pagePermission) return [];
+
+  return getScopedApproverIds(pagePermission, applicant).map(id => ({
     user: id,
     status: 'Pending',
     remarks: '',
@@ -491,7 +548,7 @@ exports.applyLeave = async (req, res) => {
     
     
     const user = await User.findById(req.user._id)
-      .select('name email department jobRole role companyRole employeeId phone company companyCode employeeType dateOfJoining')
+      .select('name email department jobRole role companyRole employeeId phone company companyCode employeeType dateOfJoining branch')
       .populate('company', 'companyName companyCode isActive')
       .lean();
 
@@ -543,7 +600,7 @@ exports.applyLeave = async (req, res) => {
       }
     }
 
-    const approvalSteps = await getLeaveApprovalStepsForCompany(userCompanyId, req.user._id);
+    const approvalSteps = await getLeaveApprovalStepsForCompany(userCompanyId, user);
 
     
     const leave = new Leave({
@@ -951,7 +1008,8 @@ exports.getAllLeaves = async (req, res) => {
       .populate({
         path: 'approvedBy',
         select: 'name email',
-        match: { _id: { $in: companyUserIds } },
+        // Approver ke naam ko viewer ke branch scope se filter nahi karna:
+        // approver kisi bhi branch ka ho sakta hai.
         transform: (doc) => {
           if (!doc) return null;
           return {
@@ -964,7 +1022,8 @@ exports.getAllLeaves = async (req, res) => {
       .populate({
         path: 'approvalSteps.user',
         select: 'name email jobRole companyRole',
-        match: { _id: { $in: companyUserIds } },
+        // Page Management me select kiye gaye approvers sab branches se ho sakte hain,
+        // isliye yahan branch-scoped match nahi lagana (warna naam "User" dikhta hai).
         transform: (doc) => {
           if (!doc) return null;
           return {
@@ -984,6 +1043,34 @@ exports.getAllLeaves = async (req, res) => {
 
     
     const validLeaves = leaves.filter(leave => leave.user !== null && leave.user !== undefined);
+
+    // Approval Status me sirf wahi approvers dikhen jinke Page Management scope
+    // (branch/department) me leave applicant aata hai.
+    const leavesPagePermission = await getEmpLeavesPagePermission(userCompanyId);
+    if (leavesPagePermission) {
+      const applicantIds = [...new Set(validLeaves.map(leave => normalizeId(leave.user?._id || leave.user)).filter(Boolean))];
+      const applicants = await User.find({ _id: { $in: applicantIds } }).select('branch department').lean();
+      const applicantMap = new Map(applicants.map(applicant => [normalizeId(applicant._id), applicant]));
+
+      const missingApproverIds = new Set();
+      validLeaves.forEach(leave => {
+        const applicant = applicantMap.get(normalizeId(leave.user?._id || leave.user)) || { _id: leave.user?._id };
+        leave.approvalSteps = applyApproverScopeToSteps(leave, applicant, leavesPagePermission, missingApproverIds);
+      });
+
+      if (missingApproverIds.size) {
+        const approverDocs = await User.find({ _id: { $in: [...missingApproverIds] } })
+          .select('name email jobRole companyRole').lean();
+        const approverMap = new Map(approverDocs.map(doc => [normalizeId(doc._id), {
+          id: doc._id, _id: doc._id, name: doc.name, email: doc.email, jobRole: doc.jobRole, companyRole: doc.companyRole
+        }]));
+        validLeaves.forEach(leave => {
+          leave.approvalSteps = leave.approvalSteps.map(step =>
+            typeof step.user === 'string' ? { ...step, user: approverMap.get(step.user) || step.user } : step
+          );
+        });
+      }
+    }
 
     
     const formattedLeaves = validLeaves.map(leave => ({
@@ -1401,10 +1488,21 @@ exports.updateLeaveStatus = async (req, res) => {
       ? leave.approvalSteps.findIndex(step => normalizeId(step.user) === currentUserId)
       : -1;
     const pageAccess = await getEmployeeLeavesPageAccess(getUserCompanyId(leave.user), currentUserId);
+    const leavesPagePermission = await getEmpLeavesPagePermission(getUserCompanyId(leave.user));
+    // Approver ka branch/department scope is employee ko cover karta hai ya nahi
+    const isScopedApprover = pageAccess.isApprover &&
+      approverCoversApplicant(leavesPagePermission, currentUserId, leave.user);
+
+    if (!isOwner && pageAccess.hasConfig && !isScopedApprover) {
+      return res.status(403).json({
+        success: false,
+        error: 'This employee is outside the branch/department assigned to you for leave approval.'
+      });
+    }
 
     // Permissions may change after a leave was submitted. Add a newly
     // configured Page Management approver to the saved workflow on demand.
-    if (hasApprovalSteps && approvalStepIndex === -1 && (pageAccess.isApprover || isOwner)) {
+    if (hasApprovalSteps && approvalStepIndex === -1 && (isScopedApprover || isOwner)) {
       leave.approvalSteps.push({
         user: currentUser._id,
         status: 'Pending',
@@ -1415,7 +1513,7 @@ exports.updateLeaveStatus = async (req, res) => {
 
     const canUpdateStatus = hasApprovalSteps
       ? approvalStepIndex !== -1
-      : (pageAccess.isApprover || isOwner);
+      : (isScopedApprover || isOwner);
 
     if (!canUpdateStatus) {
       void 0;
@@ -2718,3 +2816,10 @@ exports.exportLeaves = async (req, res) => {
 
 exports.autoRejectExpiredLeaves = autoRejectExpiredLeaves;
 void 0;
+
+exports._internal = {
+  getApproverScope,
+  approverCoversApplicant,
+  getScopedApproverIds,
+  applyApproverScopeToSteps
+};

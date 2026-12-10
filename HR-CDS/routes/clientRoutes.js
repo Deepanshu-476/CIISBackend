@@ -360,10 +360,19 @@ router.post('/:id/notes', async (req, res, next) => {
 });
 
 router.get('/:id', getClientById);
-router.put('/:id', updateClient);
+// Editing or deleting a client record needs the "Client Management" page grant
+// in Page Management (owners always pass). A client login may still edit its
+// own account from the portal; requireSameCompanyClient limits it to that.
+const CLIENT_PAGES = ['/ciisUser/emp-client', 'emp-client'];
+const { isClientLogin } = require('../../middleware/pageAccess');
+const canEditClients = requirePageAccess({ paths: CLIENT_PAGES, action: 'edit', label: 'Client Management' });
+const canDeleteClients = requirePageAccess({ paths: CLIENT_PAGES, action: 'delete', label: 'Client Management' });
+const canEditClientRecord = (req, res, next) => (isClientLogin(req.user) ? next() : canEditClients(req, res, next));
+
+router.put('/:id', requireSameCompanyClient('id'), canEditClientRecord, updateClient);
 router.patch('/:id/progress', updateClientProgress);
 router.patch('/:id/add-manager', addProjectManager);
 router.patch('/:id/remove-manager', removeProjectManager);
-router.delete('/:id', deleteClient);
+router.delete('/:id', requireSameCompanyClient('id'), canDeleteClients, deleteClient);
 
 module.exports = router;

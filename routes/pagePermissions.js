@@ -182,10 +182,11 @@ const normalizeUserAccessScopes = (items = []) => {
     .filter(Boolean);
 };
 
-const getPageUsers = (config, key) => (config?.[key] || [])
+// Older saves left the same user in a list more than once; count each user once.
+const getPageUsers = (config, key) => uniqueUsers((config?.[key] || [])
   .filter(item => !isClientUser(item?.user))
   .map(item => item.user)
-  .filter(Boolean);
+  .filter(Boolean));
 
 const getPageUserAccessScopes = (config) => (config?.userAccessScopes || []).map(item => ({
   user: item.user,
@@ -246,15 +247,68 @@ const getAccessScopeCategory = (scopes = []) => {
   return 'all';
 };
 
-const decoratePageSummaries = async (companyId, providedConfigs) => {
-  const configs = providedConfigs || await PagePermission.find({ company: companyId })
-    .select('pageKey path approvers viewUsers editUsers deleteUsers generateUsers lockUsers unlockUsers userAccessScopes updatedAt')
-    .lean();
+const PERMISSION_LIST_KEYS = ['approvers', 'viewUsers', 'editUsers', 'deleteUsers', 'generateUsers', 'lockUsers', 'unlockUsers'];
+const grantUserId = entry => String(entry?.user?._id || entry?.user || '');
+
+// Ids of the company's current employees. Grants kept for users that were
+// deleted, moved to another company or turned into clients still sit in the
+// stored lists; they are not shown, so they must not be counted either.
+const EMPLOYEE_ID_CACHE_TTL_MS = 60 * 1000;
+const loadEmployeeIdSet = (companyId) => getOrSetCached(
+  getCacheKey(PAGE_PERMISSION_CACHE_PREFIX, { scope: 'employees', companyId: String(companyId) }),
+  () => fetchEmployeeIdSet(companyId),
+  EMPLOYEE_ID_CACHE_TTL_MS
+);
+
+const fetchEmployeeIdSet = async (companyId) => {
+  const [users, clientUserIds] = await Promise.all([
+    User.find({
+      $or: [{ company: companyId }, { companyId }],
+      companyRole: { $not: /^client$/i },
+      jobRole: { $not: /^client$/i }
+    }).select('_id companyRole role jobRole userType accountType clientId client').lean(),
+    Client.find({ userId: { $exists: true, $ne: null } }).distinct('userId')
+  ]);
+  const clientIds = new Set(clientUserIds.map(id => String(id)));
+  return new Set(users.filter(user => !isClientUser(user) && !clientIds.has(String(user._id))).map(user => String(user._id)));
+};
+
+const pruneConfigToEmployees = (config, employeeIds) => {
+  if (!config || !employeeIds) return config;
+  const pruned = { ...config };
+  PERMISSION_LIST_KEYS.forEach(key => {
+    pruned[key] = (config[key] || []).filter(entry => employeeIds.has(grantUserId(entry)));
+  });
+  pruned.userAccessScopes = (config.userAccessScopes || []).filter(scope => employeeIds.has(grantUserId(scope)));
+  return pruned;
+};
+
+// Company Tasks has no record of its own until someone saves it; until then it
+// uses Company All Task's record, as getPageByPath does. The list must read the
+// same record, or it shows 0 users while the dialog shows Company All Task's.
+const SHARED_CONFIG_FALLBACK = { 'company-all-task-tasks': 'company-all-task' };
+const findPageConfig = (page, configMap, configByKey) => {
+  const own = configMap.get(page.path) || configByKey.get(normalizePageEntitlementKey(page.pageKey));
+  if (own) return own;
+  const fallbackKey = SHARED_CONFIG_FALLBACK[page.pageKey];
+  if (!fallbackKey) return undefined;
+  const fallbackPage = APP_PAGES.find(item => item.pageKey === fallbackKey);
+  return configMap.get(fallbackPage?.path) || configByKey.get(normalizePageEntitlementKey(fallbackKey));
+};
+
+const decoratePageSummaries = async (companyId, providedConfigs, employeeIdSet) => {
+  const [rawConfigs, employeeIds] = await Promise.all([
+    providedConfigs || PagePermission.find({ company: companyId })
+      .select('pageKey path approvers viewUsers editUsers deleteUsers generateUsers lockUsers unlockUsers userAccessScopes updatedAt')
+      .lean(),
+    employeeIdSet || loadEmployeeIdSet(companyId)
+  ]);
+  const configs = rawConfigs.map(config => pruneConfigToEmployees(config, employeeIds));
   const configMap = new Map(configs.map(config => [config.path, config]));
   const configByKey = new Map(configs.map(config => [normalizePageEntitlementKey(config.pageKey), config]));
 
   return APP_PAGES.map(page => {
-    const rawConfig = configMap.get(page.path) || configByKey.get(normalizePageEntitlementKey(page.pageKey));
+    const rawConfig = findPageConfig(page, configMap, configByKey);
     const config = page.autoFullAccess ? expandAutoFullAccessPageDoc(rawConfig) : rawConfig;
     const counts = getPageUserCounts(config);
     return {
@@ -267,7 +321,7 @@ const decoratePageSummaries = async (companyId, providedConfigs) => {
   });
 };
 
-const decoratePages = async (companyId, providedConfigs) => {
+const decoratePages = async (companyId, providedConfigs, employeeIdSet) => {
   const query = providedConfigs ? null : PagePermission.find({ company: companyId })
     .select('company companyCode pageKey name path approvers viewUsers editUsers deleteUsers generateUsers lockUsers unlockUsers userAccessScopes updatedAt')
     .populate('approvers.user', 'name email jobRole companyRole department')
@@ -279,12 +333,13 @@ const decoratePages = async (companyId, providedConfigs) => {
     .populate('unlockUsers.user', 'name email jobRole companyRole department')
     .populate('userAccessScopes.user', 'name email jobRole companyRole department')
     .lean();
-  const configs = providedConfigs || await query;
+  const [rawConfigs, employeeIds] = await Promise.all([providedConfigs || query, employeeIdSet || loadEmployeeIdSet(companyId)]);
+  const configs = rawConfigs.map(config => pruneConfigToEmployees(config, employeeIds));
   const configMap = new Map(configs.map(config => [config.path, config]));
   const configByKey = new Map(configs.map(config => [normalizePageEntitlementKey(config.pageKey), config]));
 
   return APP_PAGES.map(page => {
-    const config = configMap.get(page.path) || configByKey.get(normalizePageEntitlementKey(page.pageKey));
+    const config = findPageConfig(page, configMap, configByKey);
     return {
       ...page,
       permissionPattern: page.permissionPattern || null,
@@ -330,20 +385,27 @@ const getPageByPath = async (companyId, path) => {
       if (!searchPaths.includes(pageMeta.pageKey)) searchPaths.push(pageMeta.pageKey);
       if (!searchPaths.includes(`/Ciis-network/${pageMeta.pageKey}`)) searchPaths.push(`/Ciis-network/${pageMeta.pageKey}`);
       if (!searchPaths.includes(`/ciisUser/${pageMeta.pageKey}`)) searchPaths.push(`/ciisUser/${pageMeta.pageKey}`);
-      if (['company-all-task', 'company-all-task-tasks'].includes(pageMeta.pageKey)) {
-        ['/ciisUser/company-all-task', '/ciisUser/company-all-task/tasks', 'company-all-task', 'company-all-task-tasks'].forEach(p => {
-          if (!searchPaths.includes(p)) searchPaths.push(p);
-        });
-      }
     }
 
-    const config = await PagePermission.findOne({
+    // The page's own record first. Only a page listed in SHARED_CONFIG_FALLBACK
+    // falls back to another page's record, and only while it has none: one
+    // query over both pages returned whichever record Mongo found first.
+    const fallbackMeta = pageMeta && APP_PAGES.find(item => item.pageKey === SHARED_CONFIG_FALLBACK[pageMeta.pageKey]);
+    const ownFilter = {
       company: companyId,
       $or: [
         { path: { $in: searchPaths } },
         ...(pageMeta ? [{ pageKey: pageMeta.pageKey }] : [])
       ]
-    })
+    };
+    const fallbackFilter = fallbackMeta && {
+      company: companyId,
+      $or: [{ path: { $in: [fallbackMeta.path, fallbackMeta.pageKey] } }, { pageKey: fallbackMeta.pageKey }]
+    };
+    const configId = (await PagePermission.findOne(ownFilter).select('_id').lean())?._id
+      || (fallbackFilter && (await PagePermission.findOne(fallbackFilter).select('_id').lean())?._id);
+
+    let config = configId && await PagePermission.findById(configId)
       .populate('approvers.user', 'name email jobRole companyRole department')
       .populate('viewUsers.user', 'name email jobRole companyRole department')
       .populate('editUsers.user', 'name email jobRole companyRole department')
@@ -355,11 +417,19 @@ const getPageByPath = async (companyId, path) => {
       .lean();
 
     const resolvedMeta = pageMeta || APP_PAGES.find(item => item.path === (config?.path || path));
+    // Same users and same expansion as the page list, so the list counts and
+    // the access dialog always agree.
+    if (config) {
+      const prunedConfig = pruneConfigToEmployees(config, await loadEmployeeIdSet(companyId));
+      config = resolvedMeta?.autoFullAccess ? expandAutoFullAccessPageDoc(prunedConfig) : prunedConfig;
+    }
 
     return config ? {
-      pageKey: config.pageKey || resolvedMeta?.pageKey || '',
-      name: config.name || resolvedMeta?.name || 'Page',
-      path: config.path || resolvedMeta?.path || path,
+      // A known page keeps its own identity even when it reads a shared
+      // record, so a save from its dialog goes to this page.
+      pageKey: pageMeta?.pageKey || config.pageKey || resolvedMeta?.pageKey || '',
+      name: pageMeta?.name || config.name || resolvedMeta?.name || 'Page',
+      path: pageMeta?.path || config.path || resolvedMeta?.path || path,
       permissionPattern: resolvedMeta?.permissionPattern || null,
       permissionActions: resolvedMeta?.permissionActions || null,
       approvers: getPageUsers(config, 'approvers'),
@@ -543,9 +613,10 @@ router.get('/pages', async (req, res) => {
         if (allowed) autoFullAccessKeys.add(page.pageKey);
       }
 
+      const employeeIds = await loadEmployeeIdSet(companyId);
       const [pageSummaries, accessPages] = await Promise.all([
-        decoratePageSummaries(companyId, configs),
-        decoratePages(companyId, configs)
+        decoratePageSummaries(companyId, configs, employeeIds),
+        decoratePages(companyId, configs, employeeIds)
       ]);
       return res.json({
         success: true,
