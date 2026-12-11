@@ -11,6 +11,7 @@ const { getPaginationOptions, buildPaginationMeta } = require('../../utils/pagin
 const { REGISTER_REQUEST_PATH, getRegisterRequestAccess, getRegisterRequestBranchCondition } = require('../../utils/registerRequestAccess');
 const { hasPageAccess, isCompanyOwner: isPageOwner } = require('../../middleware/pageAccess');
 const { isSuperAdminUser } = require('../../middleware/authMiddleware');
+const { invalidateCache } = require('../../utils/inMemoryCache');
 const EMPLOYEE_DETAILS_PAGE = ['/ciisUser/emp-details'];
 
 let cascadeUserUpdate = async () => {};
@@ -1517,6 +1518,7 @@ exports.activateRegisterRequest = async (req, res) => {
       .lean();
 
     if (!updatedUser) return errorResponse(res, 409, "This registration request changed. Refresh and try again");
+    invalidateCache('pagePermissions');
     markRegistrationAccepted(res, updatedUser);
     return res.status(200).json({
       success: true,
@@ -1620,6 +1622,7 @@ exports.setRegisterRequestStatus = async (req, res) => {
       .lean();
 
     if (!updatedUser) return errorResponse(res, 409, "This registration request changed. Refresh and try again");
+    invalidateCache('pagePermissions');
     if (isActive) markRegistrationAccepted(res, updatedUser);
     return res.status(200).json({
       success: true,
@@ -2186,6 +2189,10 @@ exports.updateUser = async (req, res) => {
       }).catch(() => {});
     }
 
+    if (updateData.isActive !== undefined || branchChanged || req.body.assignedBranches !== undefined || departmentChanged || jobRoleChanged || updateData.companyRole !== undefined || updateData.role !== undefined || updateData.name !== undefined || updateData.email !== undefined) {
+      invalidateCache('pagePermissions');
+    }
+
     return successResponse(res, 200, {
       message: "User updated successfully",
       user: updatedUser
@@ -2399,6 +2406,7 @@ exports.deleteUser = async (req, res) => {
 
     
     await User.findByIdAndDelete(id);
+    invalidateCache('pagePermissions');
 
     return successResponse(res, 200, {
       message: "User deleted permanently from database",
@@ -2443,6 +2451,7 @@ exports.restoreUser = async (req, res) => {
       deletedAt: null,
       email: originalEmail
     });
+    invalidateCache('pagePermissions');
 
     return successResponse(res, 200, {
       message: "User restored successfully"

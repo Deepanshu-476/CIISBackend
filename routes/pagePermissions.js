@@ -155,6 +155,13 @@ const isClientUser = (user) => {
   return roleValues.some(value => normalizeRoleToken(value) === 'client') || Boolean(user.clientId || user.client);
 };
 
+const isInactiveEmployee = (user) => {
+  if (!user || typeof user !== 'object') return false;
+  if (user.isActive === false || user.isDeleted === true || Boolean(user.deletedAt)) return true;
+  const regStatus = normalizeSubjectKey(user.registrationStatus);
+  return regStatus === 'pending' || regStatus === 'rejected';
+};
+
 const normalizeUserAccessScopes = (items = []) => {
   if (!Array.isArray(items)) return [];
 
@@ -265,12 +272,17 @@ const fetchEmployeeIdSet = async (companyId) => {
     User.find({
       $or: [{ company: companyId }, { companyId }],
       companyRole: { $not: /^client$/i },
-      jobRole: { $not: /^client$/i }
-    }).select('_id companyRole role jobRole userType accountType clientId client').lean(),
+      jobRole: { $not: /^client$/i },
+      isActive: { $ne: false }
+    }).select('_id companyRole role jobRole userType accountType clientId client isActive isDeleted deletedAt registrationStatus').lean(),
     Client.find({ userId: { $exists: true, $ne: null } }).distinct('userId')
   ]);
   const clientIds = new Set(clientUserIds.map(id => String(id)));
-  return new Set(users.filter(user => !isClientUser(user) && !clientIds.has(String(user._id))).map(user => String(user._id)));
+  return new Set(
+    users
+      .filter(user => !isClientUser(user) && !isInactiveEmployee(user) && !clientIds.has(String(user._id)))
+      .map(user => String(user._id))
+  );
 };
 
 const pruneConfigToEmployees = (config, employeeIds) => {
@@ -502,9 +514,10 @@ const loadVisibilityContext = async (companyId) => {
     User.find({
       company: companyId,
       companyRole: { $not: /^client$/i },
-      jobRole: { $not: /^client$/i }
+      jobRole: { $not: /^client$/i },
+      isActive: { $ne: false }
     })
-      .select('_id name email jobRole companyRole branch department assignedBranches isActive')
+      .select('_id name email jobRole companyRole branch department assignedBranches isActive registrationStatus')
       .populate('branch', 'name branchCode')
       .populate('assignedBranches', 'name branchCode')
       .sort({ name: 1 })
@@ -527,7 +540,9 @@ const loadVisibilityContext = async (companyId) => {
   const roleMap = new Map();
   const clientUserIds = await Client.find({ userId: { $exists: true, $ne: null } }).distinct('userId');
   const clientUserIdSet = new Set(clientUserIds.map(id => String(id)));
-  const employeeUsers = users.filter(user => !clientUserIdSet.has(String(user._id)) && !isClientUser(user));
+  const employeeUsers = users.filter(
+    user => !clientUserIdSet.has(String(user._id)) && !isClientUser(user) && !isInactiveEmployee(user)
+  );
 
   employeeUsers.forEach(user => {
     [user.jobRole, user.companyRole].filter(Boolean).forEach(role => {
@@ -863,11 +878,13 @@ router.put('/:pageKey', isCompanyOwner, async (req, res) => {
         { companyId }
       ],
       companyRole: { $not: /^client$/i },
-      jobRole: { $not: /^client$/i }
-    }).select('_id');
+      jobRole: { $not: /^client$/i },
+      isActive: { $ne: false }
+    }).select('_id isActive registrationStatus');
 
     const validIdSet = new Set(
       validUsers
+        .filter(user => !isInactiveEmployee(user))
         .map(user => user._id.toString())
         .filter(id => !linkedClientUserIdSet.has(id))
     );
